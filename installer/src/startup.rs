@@ -259,6 +259,9 @@ mod tests {
         remove_matching_link(&path, &target, &other).unwrap();
         assert_eq!(fs::read(&path).unwrap(), original);
 
+        set_enabled_at(&path, &target, &args, false).unwrap();
+        assert!(owned_entry(&path, &target, &args, false).unwrap().is_none());
+        set_enabled_at(&path, &target, &args, true).unwrap();
         remove_matching_link(&path, &target, &args).unwrap();
         assert!(!path.exists());
         set_enabled_at(&path, &target, &args, false).unwrap();
