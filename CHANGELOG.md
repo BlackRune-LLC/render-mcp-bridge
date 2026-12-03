@@ -1,5 +1,9 @@
 # Render Bridge changelog
 
+## 0.2.1
+
+- Windows has a dedicated **Settings → Startup** page. Turn off **Start Render Bridge when I sign in** to stop the app from opening at sign-in.
+
 ## 0.2.0
 
 - Guided setup checks Python and finds the correct local ComfyUI instance. Choose an installation folder, an optional asset library and backup folder, and a separate model location.
