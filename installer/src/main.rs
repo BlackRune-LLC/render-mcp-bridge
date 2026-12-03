@@ -203,6 +203,7 @@ struct TrayPanel {
 enum SettingsTab {
     #[default]
     Appearance,
+    Startup,
     Storage,
     Advanced,
     Diagnostics,
@@ -210,8 +211,9 @@ enum SettingsTab {
 
 #[cfg(windows)]
 impl SettingsTab {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::Appearance,
+        Self::Startup,
         Self::Storage,
         Self::Advanced,
         Self::Diagnostics,
@@ -220,6 +222,7 @@ impl SettingsTab {
     fn title(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
+            Self::Startup => "Startup",
             Self::Storage => "Storage",
             Self::Advanced => "Advanced",
             Self::Diagnostics => "Diagnostics",
@@ -418,6 +421,7 @@ impl StartupSetting {
         ui.add_space(8.0);
         match self.selected {
             SettingsTab::Appearance => self.appearance(ui, appearance, data_dir),
+            SettingsTab::Startup => self.startup(ui),
             SettingsTab::Storage => self.storage(ui, installed),
             SettingsTab::Advanced => self.advanced(ui, installed),
             SettingsTab::Diagnostics => self.diagnostics(ui, installed),
@@ -465,12 +469,16 @@ impl StartupSetting {
             ui.add_space(8.0);
             theme_preview(ui);
         });
+        setup_card(ui, |ui| self.theme_editor.show(ui, data_dir));
+    }
+
+    fn startup(&mut self, ui: &mut Ui) {
         card(ui, |ui| {
             let mut enabled = self.enabled.unwrap_or_default();
             if ui
                 .add_enabled(
                     self.enabled.is_some(),
-                    egui::Checkbox::new(&mut enabled, "Start hidden when I sign in"),
+                    egui::Checkbox::new(&mut enabled, "Start Render Bridge when I sign in"),
                 )
                 .changed()
             {
@@ -484,13 +492,12 @@ impl StartupSetting {
             }
             caption(
                 ui,
-                "Open Render Bridge in the Windows tray when you sign in.",
+                "When enabled, Render Bridge opens in the Windows notification area.",
             );
             if let Some(error) = &self.error {
                 caption(ui, error);
             }
         });
-        setup_card(ui, |ui| self.theme_editor.show(ui, data_dir));
     }
 
     fn storage(&mut self, ui: &mut Ui, installed: Option<&Installed>) {
@@ -856,6 +863,11 @@ fn settings_rail_choice(
             );
             painter.line_segment([at(0.0, 3.0), at(0.0, 6.0)], stroke);
             painter.line_segment([at(-4.0, 6.0), at(4.0, 6.0)], stroke);
+        }
+        SettingsTab::Startup => {
+            painter.circle_stroke(center, 6.0, stroke);
+            painter.line_segment([at(0.0, -3.0), center], stroke);
+            painter.line_segment([center, at(3.0, 1.0)], stroke);
         }
         SettingsTab::Storage => {
             for y in [-4.0, 0.0, 4.0] {
@@ -5221,6 +5233,52 @@ mod launch_tests {
             settings_window_size(Some(egui::vec2(500.0, 432.0))),
             egui::vec2(468.0, 368.0)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn startup_settings_expose_a_sign_in_checkbox_on_compact_and_roomy_layouts() {
+        let tab = SettingsTab::ALL
+            .into_iter()
+            .find(|tab| tab.title() == "Startup")
+            .expect("Startup should have its own tab in Settings");
+        let mode = launch_mode(
+            ["--job-monitor", "--comfy-url", "http://127.0.0.1:8188"]
+                .into_iter()
+                .map(OsString::from),
+        );
+
+        for (width, rail) in [(340.0, false), (660.0, true)] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut appearance = egui::ThemePreference::Dark;
+            theme::configure_for(&ctx, appearance, None);
+            let mut setting = startup_setting(&mode).unwrap();
+            setting.selected = tab;
+            setting.enabled = Some(true);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 560.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    setting.navigation(ui, rail);
+                    setting.contents(ui, &mut appearance, None, None);
+                });
+            });
+            let update = output.platform_output.accesskit_update.unwrap();
+            assert!(update.nodes.iter().any(|(_, node)| {
+                node.role() == egui::accesskit::Role::Button && node.label() == Some("Startup")
+            }));
+            assert!(update.nodes.iter().any(|(_, node)| {
+                node.role() == egui::accesskit::Role::CheckBox
+                    && node.label() == Some("Start Render Bridge when I sign in")
+                    && node.toggled() == Some(egui::accesskit::Toggled::True)
+            }));
+        }
     }
 
     #[test]
