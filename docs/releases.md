@@ -20,7 +20,7 @@ Exercise **Models** in setup and after installation. Check inventory against the
 
 On Windows, check the candidate with Comfy Desktop and Portable separately. From **Connect**, start and verify the server, connect an actual agent, and select **Finish and keep running**. Confirm the agent can still retrieve an output after the wizard closes. Check that **Start & Verify** rejects listeners with a different installation token, backend address, or asset folders. Verify that an existing terminal-launched server with matching settings stays available and setup shows **Finish setup**.
 
-After installing dependencies, disconnect internet access and verify local startup, MCP authentication, queue status, and a file transfer against a simulated ComfyUI backend. Repeat the terminal check with an HTTP proxy configured and confirm the local backend still receives the requests directly. From a clean profile, check that opening the app and leaving it idle creates no internet requests from Render Bridge. Check intentional downloads and Update separately against the [privacy disclosure](../PRIVACY.md).
+After installing dependencies, disconnect internet access and verify local startup, MCP authentication, queue status, and a file transfer against a simulated ComfyUI backend. Repeat the terminal check with an HTTP proxy configured and confirm the local backend still receives the requests directly. From a clean profile, check that opening the app and leaving it idle creates no internet requests from Render Bridge. Check intentional downloads and Update separately against the [privacy disclosure](../PRIVACY.md) and the [outgoing network calls](../README.md#outgoing-network-calls) list, and confirm that list still matches the code.
 
 ## Windows x64
 
