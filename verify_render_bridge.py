@@ -304,6 +304,9 @@ def compare_entry(entry, client, url, token):
     return "config_matches" if matches else "token_mismatch"
 
 
+DEFAULT_SERVER_NAMES = ("render_bridge", "comfyui")
+
+
 def verify_client(client, args, token):
     conflicts = set()
     if client == "claude":
@@ -324,8 +327,12 @@ def verify_client(client, args, token):
             servers.update(profile)
     if servers is None:
         return "config_missing"
-    name = args.server_name or "comfyui"
-    if args.server_name is None:
+    name = args.server_name
+    if name is None:
+        # The documented name first, then the one older guides used.
+        name = next((key for key in DEFAULT_SERVER_NAMES
+                     if isinstance(servers.get(key), dict) and servers[key].get("url") == args.url),
+                    DEFAULT_SERVER_NAMES[0])
         preferred = servers.get(name)
         if not isinstance(preferred, dict) or preferred.get("url") != args.url:
             matches = [key for key, entry in servers.items()

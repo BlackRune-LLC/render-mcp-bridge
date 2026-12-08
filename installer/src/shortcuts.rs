@@ -191,15 +191,19 @@ pub(crate) fn remove_monitor_links(data: &Path, executable: &Path) -> Result<(),
 /// folder. Only links that exactly match what setup created for the old
 /// folder are replaced; any other file is left alone.
 #[cfg(windows)]
-pub(crate) fn repoint_moved_links(old: &Path, new: &Path) {
+pub(crate) fn repoint_moved_links(old: &Path, new: &Path) -> Vec<String> {
     use std::ffi::OsString;
     use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_Startup};
 
     let old_executable = old.join(MONITOR_DIR).join(MONITOR_EXECUTABLE);
     let new_executable = new.join(MONITOR_DIR).join(MONITOR_EXECUTABLE);
     let (Ok(old_text), Ok(new_text)) = (path_text(old), path_text(new)) else {
-        return;
+        return vec![
+            "Render Bridge shortcuts could not be updated for the new folder. Run setup again."
+                .into(),
+        ];
     };
+    let mut problems = Vec::new();
     for (folder, name, tray, description) in [
         (
             FOLDERID_Programs,
@@ -238,10 +242,15 @@ pub(crate) fn repoint_moved_links(old: &Path, new: &Path) {
             .collect();
         if !crate::startup::matches_existing_link(&link, &old_executable, &old_arguments)
             .unwrap_or(false)
-            || crate::startup::remove_matching_link(&link, &old_executable, &old_arguments).is_err()
         {
             continue;
         }
+        let failed = || {
+            format!(
+                "The shortcut {} could not be updated for the new Render Bridge folder.",
+                link.display()
+            )
+        };
         let command = arguments(new_text)
             .into_iter()
             .map(windows_argument)
@@ -252,8 +261,21 @@ pub(crate) fn repoint_moved_links(old: &Path, new: &Path) {
         } else {
             new
         };
-        let _ = write_windows_link(&link, &new_executable, directory, &command, description);
+        // Write the new link beside the old one first, so a failure keeps
+        // the old link instead of leaving none.
+        let Ok(staging) = tempfile::tempdir_in(&folder) else {
+            problems.push(failed());
+            continue;
+        };
+        let staged = staging.path().join(name);
+        if write_windows_link(&staged, &new_executable, directory, &command, description).is_err()
+            || crate::startup::remove_matching_link(&link, &old_executable, &old_arguments).is_err()
+            || std::fs::rename(&staged, &link).is_err()
+        {
+            problems.push(failed());
+        }
     }
+    problems
 }
 
 #[cfg(windows)]

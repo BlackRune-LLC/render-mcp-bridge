@@ -305,6 +305,8 @@ class VerifyTest(unittest.TestCase):
     def test_prefers_default_name_when_its_url_matches(self):
         self.write_claude(comfyui=self.claude_entry(), extra=self.claude_entry(bearer="old token"))
         self.assertEqual(self.verify("claude")["claude"], "config_matches")
+        self.write_claude(render_bridge=self.claude_entry(), comfyui=self.claude_entry(bearer="old token"))
+        self.assertEqual(self.verify("claude")["claude"], "config_matches")
 
     def test_reports_dynamic_auth_as_unverified(self):
         self.write_claude(comfyui=self.claude_entry(bearer="${RENDER_BRIDGE_MCP_TOKEN}"))

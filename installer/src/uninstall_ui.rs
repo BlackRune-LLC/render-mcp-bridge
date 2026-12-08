@@ -217,7 +217,10 @@ fn remove_temporary_copy() {
     use std::os::windows::process::CommandExt;
     // raw_arg keeps the quoting cmd expects; Rust's own quoting would escape
     // the inner quotes with backslashes, which cmd does not understand.
+    // Run from %TEMP% itself: cmd keeps its working directory open, so a
+    // cleanup started inside the folder could empty it but never remove it.
     let _ = crate::setup::quiet_command("cmd.exe")
+        .current_dir(&temporary)
         .raw_arg(format!(
             "/d /c \"ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{folder}\"\""
         ))

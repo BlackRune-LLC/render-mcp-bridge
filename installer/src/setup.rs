@@ -219,9 +219,12 @@ pub(crate) fn default_data_dir() -> Result<PathBuf, String> {
 /// when it is not the old default, when the new folder already exists, when the
 /// data folder was chosen through the environment, or when anything still has
 /// files open in it, such as a running server. The move is a single rename on
-/// the same volume, so a failure leaves the old folder intact.
+/// the same volume, so a failure leaves the old folder intact. If the saved
+/// settings cannot be rewritten for the new folder, the move is undone.
+/// Problems that leave the move in place, such as a shortcut that could not
+/// be repointed, are passed to `report`.
 #[cfg(windows)]
-pub(crate) fn relocate_legacy_install(data: &Path) -> PathBuf {
+pub(crate) fn relocate_legacy_install(data: &Path, mut report: impl FnMut(&str)) -> PathBuf {
     let keep = || data.to_path_buf();
     if data_dir_override().is_some() {
         return keep();
@@ -251,22 +254,33 @@ pub(crate) fn relocate_legacy_install(data: &Path) -> PathBuf {
     if fs::rename(&legacy, &current).is_err() {
         return keep();
     }
-    rewrite_moved_paths(&legacy, &current);
-    crate::shortcuts::repoint_moved_links(&legacy, &current);
+    if rewrite_moved_paths(&legacy, &current).is_err() {
+        // Every rewritten file was restored, so the old folder is whole again.
+        if fs::rename(&current, &legacy).is_ok() {
+            return keep();
+        }
+        report(
+            "Render Bridge moved to its new folder, but some saved settings still name the old one. Run setup again.",
+        );
+    }
+    for problem in crate::shortcuts::repoint_moved_links(data, &current) {
+        report(&problem);
+    }
     // Setup records the new folder when it installs the app there.
     let _ = crate::app_registration::unregister(&legacy);
     current
 }
 
 /// Replace references to the old data folder in the saved JSON settings of a
-/// moved installation. Only whole path prefixes are replaced.
+/// moved installation. Only whole path prefixes are replaced. On failure the
+/// files already rewritten are restored, and an error is returned.
 #[cfg(windows)]
-fn rewrite_moved_paths(old: &Path, new: &Path) {
+fn rewrite_moved_paths(old: &Path, new: &Path) -> Result<(), ()> {
     let (Ok(old_json), Ok(new_json)) = (
         serde_json::to_string(&old.to_string_lossy()),
         serde_json::to_string(&new.to_string_lossy()),
     ) else {
-        return;
+        return Err(());
     };
     // Drop the closing quote so the old path also matches as a prefix.
     let old_prefix = &old_json[..old_json.len() - 1];
@@ -284,15 +298,24 @@ fn rewrite_moved_paths(old: &Path, new: &Path) {
     if let Ok(runtime) = active_runtime(new) {
         files.push(runtime.join("settings.json"));
     }
+    let mut written: Vec<(PathBuf, String)> = Vec::new();
     for file in files {
         let Ok(text) = fs::read_to_string(&file) else {
             continue;
         };
         let rewritten = replace_path_prefix(&text, old_prefix, new_prefix);
-        if rewritten != text {
-            let _ = atomic_write(&file, rewritten.as_bytes());
+        if rewritten == text {
+            continue;
         }
+        if atomic_write(&file, rewritten.as_bytes()).is_err() {
+            for (file, original) in written {
+                let _ = atomic_write(&file, original.as_bytes());
+            }
+            return Err(());
+        }
+        written.push((file, text));
     }
+    Ok(())
 }
 
 /// Replace `old` where it starts a JSON string path, followed by the end of
@@ -1502,7 +1525,7 @@ pub fn install(
         None => data_dir()?,
     };
     #[cfg(windows)]
-    let data_dir = relocate_legacy_install(&data_dir);
+    let data_dir = relocate_legacy_install(&data_dir, &mut progress);
     create_private_dir(&data_dir)
         .map_err(|_| "Could not create the Render Bridge data directory.")?;
     let _lock = lock_install(&data_dir)?;
@@ -1582,7 +1605,7 @@ pub fn upgrade_existing(
     if !data_dir.is_absolute() || !data_dir.is_dir() {
         return Err("The existing Render Bridge data directory could not be located.".into());
     }
-    let data_dir = &relocate_legacy_install(data_dir);
+    let data_dir = &relocate_legacy_install(data_dir, &mut progress);
     let _lock = lock_install(data_dir)?;
     let port = mcp_port(data_dir)?;
     let snapshot = setup_snapshot(data_dir)?;

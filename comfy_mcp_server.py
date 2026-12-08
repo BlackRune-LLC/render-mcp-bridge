@@ -1335,7 +1335,7 @@ async def build_result(summary: dict[str, Any], images: list[dict[str, Any]], pr
 # MCP server + tools
 # ---------------------------------------------------------------------------
 mcp = MCPServer(
-    name="comfyui",
+    name="render-bridge",
     title="Render Bridge",
     instructions=(
         "Render Bridge uses a local ComfyUI instance. Call server_status for availability and queue state, "
