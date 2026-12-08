@@ -116,7 +116,6 @@ pub(crate) fn register(data: &Path, executable: &Path) -> Result<(), String> {
     key.number("NoRepair", 1)
 }
 
-/// Remove the entry for the installation in `data`, if there is one.
 /// Whether the installation in `data` has an Installed apps entry. Only
 /// 0.3.0 and newer register one, so its app understands `--uninstall`.
 pub(crate) fn is_registered(data: &Path) -> bool {
@@ -137,6 +136,7 @@ pub(crate) fn is_registered(data: &Path) -> bool {
     true
 }
 
+/// Remove the entry for the installation in `data`, if there is one.
 pub(crate) fn unregister(data: &Path) -> Result<(), String> {
     let result = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(key_path(data))) };
     if result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND {
