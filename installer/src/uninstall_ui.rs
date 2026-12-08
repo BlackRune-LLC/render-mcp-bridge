@@ -189,26 +189,37 @@ fn remove_temporary_copy() {
     };
     let temporary = std::env::temp_dir();
     let expected = folder.parent().is_some_and(|parent| {
-        parent.to_string_lossy().trim_end_matches('\').to_lowercase()
-            == temporary.to_string_lossy().trim_end_matches('\').to_lowercase()
+        parent
+            .to_string_lossy()
+            .trim_end_matches('\\')
+            .to_lowercase()
+            == temporary
+                .to_string_lossy()
+                .trim_end_matches('\\')
+                .to_lowercase()
     }) && folder
         .file_name()
         .and_then(|name| name.to_str())
         .is_some_and(|name| {
             name.starts_with(HANDOFF_PREFIX)
-                && name.chars().all(|character| character.is_ascii_alphanumeric() || character == '-' || character == '_')
+                && name.chars().all(|character| {
+                    character.is_ascii_alphanumeric() || character == '-' || character == '_'
+                })
         });
     if !expected {
         return;
     }
-    let Some(folder) = folder.to_str() else {
+    // Inside quotes, cmd reads every character literally except a quote and a
+    // percent sign, which a Windows user name can hold.
+    let Some(folder) = folder.to_str().filter(|path| !path.contains(['"', '%'])) else {
         return;
     };
-    // The folder name was checked above, so it holds no quote or shell syntax.
+    use std::os::windows::process::CommandExt;
+    // raw_arg keeps the quoting cmd expects; Rust's own quoting would escape
+    // the inner quotes with backslashes, which cmd does not understand.
     let _ = crate::setup::quiet_command("cmd.exe")
-        .args(["/d", "/c"])
-        .arg(format!(
-            "ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{folder}\""
+        .raw_arg(format!(
+            "/d /c \"ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{folder}\"\""
         ))
         .spawn();
 }

@@ -4937,7 +4937,14 @@ fn copy_row(ui: &mut Ui, title: &str, button: &str, value: &str) -> bool {
 #[cfg(windows)]
 fn app_launch_mode(mode: LaunchMode) -> LaunchMode {
     if !cfg!(render_bridge_app)
-        || !matches!(&mode, LaunchMode::Setup(SetupLaunch { config: None, directory: None, invalid: false }))
+        || !matches!(
+            &mode,
+            LaunchMode::Setup(SetupLaunch {
+                config: None,
+                directory: None,
+                invalid: false
+            })
+        )
     {
         return mode;
     }

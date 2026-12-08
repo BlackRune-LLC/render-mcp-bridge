@@ -195,7 +195,9 @@ fn user_data_base() -> Result<PathBuf, String> {
             .or_else(|| home_dir().map(|home| home.join(".local/share")))
     }
     .ok_or_else(|| {
-        format!("A user data directory could not be found. Set {DATA_DIR_VARIABLE} and reopen setup.")
+        format!(
+            "A user data directory could not be found. Set {DATA_DIR_VARIABLE} and reopen setup."
+        )
     })
 }
 
@@ -224,9 +226,8 @@ pub(crate) fn relocate_legacy_install(data: &Path) -> PathBuf {
     if data_dir_override().is_some() {
         return keep();
     }
-    let Ok(base) = user_data_base().and_then(|base| {
-        absolute(base).map_err(|_| String::new())
-    }) else {
+    let Ok(base) = user_data_base().and_then(|base| absolute(base).map_err(|_| String::new()))
+    else {
         return keep();
     };
     let legacy = base.join(LEGACY_FOLDER);
@@ -273,7 +274,10 @@ fn rewrite_moved_paths(old: &Path, new: &Path) {
         .flatten()
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "json")
+        })
         .collect();
     if let Ok(runtime) = active_runtime(new) {
         files.push(runtime.join("settings.json"));
@@ -292,6 +296,7 @@ fn rewrite_moved_paths(old: &Path, new: &Path) {
 /// Replace `old` where it starts a JSON string path, followed by the end of
 /// the string or an escaped path separator. Matching ignores ASCII case, as
 /// Windows paths do.
+#[cfg(any(windows, test))]
 fn replace_path_prefix(text: &str, old: &str, new: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let needle = old.to_ascii_lowercase();
@@ -1608,6 +1613,35 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::thread;
+
+    #[test]
+    fn moved_paths_replace_only_whole_folder_prefixes() {
+        // Build the JSON the same way the saved files and the rewrite do.
+        let prefix = |path: &str| {
+            let quoted = serde_json::to_string(path).unwrap();
+            quoted[..quoted.len() - 1].to_owned()
+        };
+        let old = prefix(r"C:\Users\A\AppData\Local\comfy-mcp");
+        let new = prefix(r"C:\Users\A\AppData\Local\Render Bridge");
+        let text = serde_json::json!({
+            "PAUSE_FLAG": r"c:\users\a\appdata\local\COMFY-MCP\gaming_mode.flag",
+            "a": r"C:\Users\A\AppData\Local\comfy-mcp",
+            "b": r"C:\Users\A\AppData\Local\comfy-mcp-backup\x",
+            "c": r"D:\C:\Users\A\AppData\Local\comfy-mcp",
+        })
+        .to_string();
+        let rewritten: Value =
+            serde_json::from_str(&replace_path_prefix(&text, &old, &new)).unwrap();
+        assert_eq!(
+            rewritten,
+            serde_json::json!({
+                "PAUSE_FLAG": r"C:\Users\A\AppData\Local\Render Bridge\gaming_mode.flag",
+                "a": r"C:\Users\A\AppData\Local\Render Bridge",
+                "b": r"C:\Users\A\AppData\Local\comfy-mcp-backup\x",
+                "c": r"D:\C:\Users\A\AppData\Local\comfy-mcp",
+            })
+        );
+    }
 
     #[test]
     fn setup_config_only_fills_missing_fields_and_preserves_an_invalid_original() {

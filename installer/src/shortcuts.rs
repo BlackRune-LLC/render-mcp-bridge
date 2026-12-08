@@ -201,7 +201,12 @@ pub(crate) fn repoint_moved_links(old: &Path, new: &Path) {
         return;
     };
     for (folder, name, tray, description) in [
-        (FOLDERID_Programs, MONITOR_LINK_NAME, false, "Open Render Bridge"),
+        (
+            FOLDERID_Programs,
+            MONITOR_LINK_NAME,
+            false,
+            "Open Render Bridge",
+        ),
         (
             FOLDERID_Desktop,
             DESKTOP_LINK_NAME,
@@ -219,19 +224,21 @@ pub(crate) fn repoint_moved_links(old: &Path, new: &Path) {
             continue;
         };
         let link = folder.join(name);
-        let arguments = |data: &str| {
+        fn link_arguments(data: &str, tray: bool) -> Vec<&str> {
             let mut arguments = vec!["--job-monitor", "--data-dir", data];
             if tray {
                 arguments.push("--start-in-tray");
             }
             arguments
-        };
-        let old_arguments: Vec<OsString> =
-            arguments(old_text).into_iter().map(OsString::from).collect();
+        }
+        let arguments = |data| link_arguments(data, tray);
+        let old_arguments: Vec<OsString> = arguments(old_text)
+            .into_iter()
+            .map(OsString::from)
+            .collect();
         if !crate::startup::matches_existing_link(&link, &old_executable, &old_arguments)
             .unwrap_or(false)
-            || crate::startup::remove_matching_link(&link, &old_executable, &old_arguments)
-                .is_err()
+            || crate::startup::remove_matching_link(&link, &old_executable, &old_arguments).is_err()
         {
             continue;
         }

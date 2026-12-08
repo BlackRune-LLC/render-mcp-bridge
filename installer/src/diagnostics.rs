@@ -126,7 +126,11 @@ mod tests {
             .output()
             .unwrap();
         assert!(!result.status.success());
-        let folder = if cfg!(windows) { "Render Bridge" } else { "render-bridge" };
+        let folder = if cfg!(windows) {
+            "Render Bridge"
+        } else {
+            "render-bridge"
+        };
         let path = root.path().join(folder).join("crash-logs/desktop.json");
         let contents = std::fs::read_to_string(path).unwrap();
         let report: serde_json::Value = serde_json::from_str(&contents).unwrap();

@@ -34,7 +34,8 @@ fn main() {
     };
     if app {
         println!("cargo:rustc-cfg=render_bridge_app");
-    } else if let Some(path) = env::var_os("RENDER_BRIDGE_APP_EXE").filter(|path| !path.is_empty()) {
+    } else if let Some(path) = env::var_os("RENDER_BRIDGE_APP_EXE").filter(|path| !path.is_empty())
+    {
         let path = PathBuf::from(path);
         assert!(
             path.is_absolute() && path.is_file(),
