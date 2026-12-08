@@ -261,17 +261,24 @@ pub(crate) fn repoint_moved_links(old: &Path, new: &Path) -> Vec<String> {
         } else {
             new
         };
-        // Write the new link beside the old one first, so a failure keeps
-        // the old link instead of leaving none.
+        // Write the new link beside the old one first and set the old one
+        // aside, so a failure restores the old link instead of leaving none.
+        // The match above already checked that the old link is ours.
         let Ok(staging) = tempfile::tempdir_in(&folder) else {
             problems.push(failed());
             continue;
         };
         let staged = staging.path().join(name);
+        let retired = staging.path().join("previous.lnk");
         if write_windows_link(&staged, &new_executable, directory, &command, description).is_err()
-            || crate::startup::remove_matching_link(&link, &old_executable, &old_arguments).is_err()
-            || std::fs::rename(&staged, &link).is_err()
+            || std::fs::rename(&link, &retired).is_err()
         {
+            problems.push(failed());
+            continue;
+        }
+        if std::fs::rename(&staged, &link).is_err() {
+            // Put the old link back; the staging folder removes the rest.
+            let _ = std::fs::rename(&retired, &link);
             problems.push(failed());
         }
     }

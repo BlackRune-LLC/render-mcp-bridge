@@ -3366,6 +3366,9 @@ impl Installer {
                 if *passed { GREEN } else { CAUTION },
             );
         }
+        for warning in &installed.warnings {
+            status(ui, "Check after setup", warning, CAUTION);
+        }
         self.show_gaming_mode(ui, &installed);
         #[cfg(windows)]
         {
@@ -5165,6 +5168,7 @@ mod launch_tests {
             attach_only: false,
             mcp_url: "http://127.0.0.1:9410/mcp".into(),
             start_command: String::new(),
+            warnings: Vec::new(),
         };
 
         assert!(matches!(ConnectClient::default(), ConnectClient::Other));
@@ -5579,6 +5583,15 @@ fn open_app() -> eframe::Result {
     #[cfg(windows)]
     let mode = {
         let mut args = args.peekable();
+        let command = args.peek().and_then(|value| value.to_str());
+        if matches!(command, Some("--apply-update" | "--finish-update")) {
+            // The app that started this one may have left its working
+            // directory in the installation folder, which would stop setup
+            // from moving a pre-0.3.0 folder to its new name.
+            if let Some(system) = python_install::system_dir() {
+                let _ = std::env::set_current_dir(system);
+            }
+        }
         match args.peek().and_then(|value| value.to_str()) {
             Some("--apply-update") => {
                 args.next();

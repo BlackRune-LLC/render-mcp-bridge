@@ -335,6 +335,7 @@ mod tests {
             attach_only: false,
             mcp_url: "http://127.0.0.1:8189/mcp".into(),
             start_command: String::new(),
+            warnings: Vec::new(),
         };
         let pipeline_target = || {
             managed_server_command(

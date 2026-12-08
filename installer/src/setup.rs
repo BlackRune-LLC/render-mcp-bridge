@@ -131,6 +131,9 @@ pub struct Installed {
     pub attach_only: bool,
     pub mcp_url: String,
     pub start_command: String,
+    /// Problems setup worked around but the user should check, such as a
+    /// shortcut it could not repoint after moving the folder.
+    pub warnings: Vec<String>,
 }
 
 impl Installed {
@@ -299,19 +302,26 @@ fn rewrite_moved_paths(old: &Path, new: &Path) -> Result<(), ()> {
         files.push(runtime.join("settings.json"));
     }
     let mut written: Vec<(PathBuf, String)> = Vec::new();
+    let restore = |written: Vec<(PathBuf, String)>| {
+        for (file, original) in written {
+            let _ = atomic_write(&file, original.as_bytes());
+        }
+        Err(())
+    };
     for file in files {
-        let Ok(text) = fs::read_to_string(&file) else {
-            continue;
+        let text = match fs::read_to_string(&file) {
+            Ok(text) => text,
+            // Only the runtime settings may be absent; anything unreadable
+            // would keep naming the old folder.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return restore(written),
         };
         let rewritten = replace_path_prefix(&text, old_prefix, new_prefix);
         if rewritten == text {
             continue;
         }
         if atomic_write(&file, rewritten.as_bytes()).is_err() {
-            for (file, original) in written {
-                let _ = atomic_write(&file, original.as_bytes());
-            }
-            return Err(());
+            return restore(written);
         }
         written.push((file, text));
     }
@@ -1179,6 +1189,7 @@ fn installation(
         attach_only: attach_only(data_dir),
         data_dir: data_dir.to_path_buf(),
         app_dir,
+        warnings: Vec::new(),
     })
 }
 
@@ -1524,8 +1535,9 @@ pub fn install(
         }
         None => data_dir()?,
     };
+    let mut warnings = Vec::new();
     #[cfg(windows)]
-    let data_dir = relocate_legacy_install(&data_dir, &mut progress);
+    let data_dir = relocate_legacy_install(&data_dir, |warning| warnings.push(warning.to_owned()));
     create_private_dir(&data_dir)
         .map_err(|_| "Could not create the Render Bridge data directory.")?;
     let _lock = lock_install(&data_dir)?;
@@ -1534,8 +1546,9 @@ pub fn install(
     let port = mcp_port(&data_dir)?;
     #[cfg(windows)]
     crate::uninstall::mark_install(&data_dir)?;
-    let (staging, installed) =
+    let (staging, mut installed) =
         stage_runtime(&data_dir, port, &settings, command, cancel, &mut progress)?;
+    installed.warnings = warnings;
     check_cancel(cancel)?;
     progress("Activating the verified Render Bridge runtime.");
     if setup_snapshot(&data_dir)? != snapshot {

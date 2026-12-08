@@ -73,7 +73,7 @@ QUEUE_WAIT_MAX_S = float(os.environ.get("QUEUE_WAIT_MAX_MIN", "240")) * 60
 IDLE_UNLOAD_S = float(os.environ.get("IDLE_UNLOAD_MIN", "10")) * 60
 COMFY_BUSY_WAIT_S = float(os.environ.get("COMFY_BUSY_WAIT_S", "60"))
 PAUSE_FLAG = Path(os.environ.get("PAUSE_FLAG", DATA_DIR / "gaming_mode.flag")).expanduser()
-PAUSED_MSG = "Gaming mode is on. ComfyUI MCP is not accepting new GPU work. Retry when gaming mode is off."
+PAUSED_MSG = "Gaming mode is on. Render Bridge is not accepting new GPU work. Retry when gaming mode is off."
 UPLOAD_SUBFOLDER = "uploads"
 UPLOAD_MAX_BYTES = int(float(os.environ.get("UPLOAD_MAX_MB", "2048")) * 1024 * 1024)
 
@@ -1267,7 +1267,9 @@ def _file_sha256(f: dict[str, Any]) -> str | None:
     if base is None:
         return None
     try:
-        return hashlib.sha256((base / f.get("subfolder", "") / f["filename"]).read_bytes()).hexdigest()
+        # Hash in chunks: outputs such as videos and models can be large.
+        with open(base / f.get("subfolder", "") / f["filename"], "rb") as fh:
+            return hashlib.file_digest(fh, "sha256").hexdigest()
     except OSError:
         return None
 
@@ -3102,6 +3104,8 @@ def glb_stats(data: bytes) -> dict[str, Any]:
         clen, ctype = struct.unpack_from("<I4s", data, off)
         chunks.append(data[off + 8: off + 8 + clen])
         off += 8 + clen
+    if not chunks:
+        raise ToolError("The GLB file has no JSON chunk.")
     g = json.loads(chunks[0])
     binb = chunks[1] if len(chunks) > 1 else b""
     acc = g.get("accessors", [])
@@ -3188,7 +3192,13 @@ async def optimize_glb(
                           "--width", str(int(texture_size)), "--height", str(int(texture_size))])
         for step in steps:
             proc = await asyncio.create_subprocess_exec(*step, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=600)
+            try:
+                out, _ = await asyncio.wait_for(proc.communicate(), timeout=600)
+            except TimeoutError:
+                # Stop the CLI so it releases the temporary files before cleanup.
+                proc.kill()
+                await proc.wait()
+                raise ToolError(f"gltf-transform {step[2]} took longer than 10 minutes and was stopped.") from None
             if proc.returncode != 0 or not Path(step[4]).exists():
                 raise ToolError(f"gltf-transform {step[2]} failed: {out.decode(errors='replace')[-1500:]}")
         result = Path(steps[-1][4]).read_bytes()

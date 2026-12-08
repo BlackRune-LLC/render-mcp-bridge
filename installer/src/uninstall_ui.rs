@@ -214,15 +214,25 @@ fn remove_temporary_copy() {
     let Some(folder) = folder.to_str().filter(|path| !path.contains(['"', '%'])) else {
         return;
     };
+    // Run from the Windows system folder, by full path: cmd keeps its working
+    // directory open, so a cleanup started inside the folder could never
+    // remove it, and %TEMP% could hold a planted program named like ping.
+    let Some(system) = crate::python_install::system_dir() else {
+        return;
+    };
+    let Some(system_text) = system
+        .to_str()
+        .filter(|path| !path.contains(['"', '%', ' ', '&']))
+    else {
+        return;
+    };
     use std::os::windows::process::CommandExt;
     // raw_arg keeps the quoting cmd expects; Rust's own quoting would escape
     // the inner quotes with backslashes, which cmd does not understand.
-    // Run from %TEMP% itself: cmd keeps its working directory open, so a
-    // cleanup started inside the folder could empty it but never remove it.
-    let _ = crate::setup::quiet_command("cmd.exe")
-        .current_dir(&temporary)
+    let _ = crate::setup::quiet_command(system.join("cmd.exe"))
+        .current_dir(&system)
         .raw_arg(format!(
-            "/d /c \"ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{folder}\"\""
+            "/d /c \"{system_text}\\PING.EXE -n 3 127.0.0.1 >nul & rmdir /s /q \"{folder}\"\""
         ))
         .spawn();
 }

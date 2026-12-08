@@ -287,6 +287,7 @@ mod tests {
             attach_only: false,
             mcp_url: "http://127.0.0.1:8190/mcp".into(),
             start_command: String::new(),
+            warnings: Vec::new(),
         };
         let mut receipt = FirstRender::default();
         assert!(!receipt.update_receipt(&ctx, Some(&installed)));

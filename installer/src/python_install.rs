@@ -64,7 +64,7 @@ try {
 exit 0
 "#;
 
-fn system_dir() -> Option<PathBuf> {
+pub(crate) fn system_dir() -> Option<PathBuf> {
     let mut buffer = [0_u16; 260];
     // The buffer is writable for the number of UTF-16 units given to Windows.
     let length = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
