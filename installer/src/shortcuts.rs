@@ -11,6 +11,12 @@ const DESKTOP_LINK_NAME: &str = "Render Bridge Gaming Mode.lnk";
 pub(crate) const MONITOR_DIR: &str = "monitor";
 #[cfg(windows)]
 const MONITOR_EXECUTABLE: &str = "RenderBridgeMonitor.exe";
+
+/// Where setup installs the app for the installation in `data`.
+#[cfg(windows)]
+pub(crate) fn monitor_executable(data: &Path) -> PathBuf {
+    data.join(MONITOR_DIR).join(MONITOR_EXECUTABLE)
+}
 #[cfg(windows)]
 const MONITOR_OWNER: &str = "render-bridge-monitor.owner";
 #[cfg(windows)]

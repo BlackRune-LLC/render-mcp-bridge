@@ -269,7 +269,12 @@ pub(crate) fn relocate_legacy_install(data: &Path, mut report: impl FnMut(&str))
     for problem in crate::shortcuts::repoint_moved_links(data, &current) {
         report(&problem);
     }
-    // Setup records the new folder when it installs the app there.
+    // Keep the app listed in Installed apps under its new folder even if the
+    // update that follows fails; setup registers it again when it finishes.
+    let monitor = crate::shortcuts::monitor_executable(&current);
+    if monitor.is_file() {
+        let _ = crate::app_registration::register(&current, &monitor);
+    }
     let _ = crate::app_registration::unregister(&legacy);
     current
 }
@@ -1535,37 +1540,56 @@ pub fn install(
         }
         None => data_dir()?,
     };
-    let mut warnings = Vec::new();
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut warnings: Vec<String> = Vec::new();
     #[cfg(windows)]
     let data_dir = relocate_legacy_install(&data_dir, |warning| warnings.push(warning.to_owned()));
-    create_private_dir(&data_dir)
-        .map_err(|_| "Could not create the Render Bridge data directory.")?;
-    let _lock = lock_install(&data_dir)?;
-    let snapshot = setup_snapshot(&data_dir)?;
-    let settings = confirm_setup_settings(&data_dir, settings)?;
-    let port = mcp_port(&data_dir)?;
-    #[cfg(windows)]
-    crate::uninstall::mark_install(&data_dir)?;
-    let (staging, mut installed) =
-        stage_runtime(&data_dir, port, &settings, command, cancel, &mut progress)?;
-    installed.warnings = warnings;
-    check_cancel(cancel)?;
-    progress("Activating the verified Render Bridge runtime.");
-    if setup_snapshot(&data_dir)? != snapshot {
-        return Err(
-            "The saved setup changed while preparing the runtime. Check ComfyUI again and retry."
-                .into(),
-        );
-    }
-    save_mcp_port(&data_dir, port)?;
-    #[cfg(windows)]
-    activate_windows_runtime(&data_dir, staging, &settings, || {
-        crate::update_handoff::replace_monitor(&installed)
-    })?;
-    #[cfg(not(windows))]
-    activate_runtime(&data_dir, staging, &settings)
-        .map_err(|_| "Could not activate the verified runtime. Retry setup.")?;
-    Ok(installed)
+    let result = (|| -> Result<Installed, String> {
+        create_private_dir(&data_dir)
+            .map_err(|_| "Could not create the Render Bridge data directory.")?;
+        let _lock = lock_install(&data_dir)?;
+        let snapshot = setup_snapshot(&data_dir)?;
+        let settings = confirm_setup_settings(&data_dir, settings)?;
+        let port = mcp_port(&data_dir)?;
+        #[cfg(windows)]
+        crate::uninstall::mark_install(&data_dir)?;
+        let (staging, mut installed) =
+            stage_runtime(&data_dir, port, &settings, command, cancel, &mut progress)?;
+        installed.warnings = warnings.clone();
+        check_cancel(cancel)?;
+        progress("Activating the verified Render Bridge runtime.");
+        if setup_snapshot(&data_dir)? != snapshot {
+            return Err(
+                "The saved setup changed while preparing the runtime. Check ComfyUI again and retry."
+                    .into(),
+            );
+        }
+        save_mcp_port(&data_dir, port)?;
+        #[cfg(windows)]
+        activate_windows_runtime(&data_dir, staging, &settings, || {
+            crate::update_handoff::replace_monitor(&installed)
+        })?;
+        #[cfg(not(windows))]
+        activate_runtime(&data_dir, staging, &settings)
+            .map_err(|_| "Could not activate the verified runtime. Retry setup.")?;
+        Ok(installed)
+    })();
+    // A failure after the move would otherwise hide what the move reported.
+    result.map_err(|error| {
+        if warnings.is_empty() {
+            error
+        } else {
+            format!(
+                "{error}
+
+{}",
+                warnings.join(
+                    "
+"
+                )
+            )
+        }
+    })
 }
 
 #[cfg(windows)]

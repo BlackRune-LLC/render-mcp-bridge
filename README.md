@@ -249,7 +249,7 @@ Ask before installing system software, model weights, or nodes, and before submi
 
 ## Outgoing network calls
 
-Render Bridge sends no telemetry, analytics, crash reports or usage data, and it never contacts a BlackRune server. Nothing below runs at start-up or on a timer: every internet connection starts from something you click or a setup step you run. When nothing is rendering and you are not using setup, the only traffic is on your own computer. [Privacy and network use](PRIVACY.md)
+Render Bridge sends no telemetry, analytics, crash reports or usage data, and it never contacts a BlackRune server. No internet connection below runs at start-up or on a timer: each one starts from something you click or a setup step you run. When nothing is rendering and you are not using setup, the only traffic is on your own computer. [Privacy and network use](PRIVACY.md)
 
 ### Internet connections
 
@@ -273,7 +273,7 @@ The update check and the Hugging Face and GitHub release downloads honor `HTTPS_
 
 ### What listens for connections
 
-The Render Bridge server listens on `127.0.0.1:8189` by default (`MCP_HOST`, `MCP_PORT`). It accepts other addresses only when you set both `MCP_ALLOW_REMOTE=1` and `PUBLIC_URLS`. `/mcp` needs the bearer token. `/files/` and `/upload/` need a signed link that expires. `/health` answers without a token and reports only whether the server and ComfyUI are up. The desktop app does not listen for connections. [Device connections](docs/connections.md#connect-from-another-device)
+The Render Bridge server listens on `127.0.0.1:8189` by default (`MCP_HOST`, `MCP_PORT`). It accepts other addresses only when you set both `MCP_ALLOW_REMOTE=1` and `PUBLIC_URLS`. `/mcp` needs the bearer token. `/files/` and `/upload/` need a signed link that expires. `/health` answers without a token. It reports whether the server is up and whether ComfyUI is up, stopped or paused, plus a session ID when the setup wizard or panel started the server. To a request that carries a challenge, which the desktop app uses to recognize its own server, it also returns the ComfyUI address and proofs computed from the token. It never returns the token or your folder paths. The desktop app does not listen for connections. [Device connections](docs/connections.md#connect-from-another-device)
 
 ## Support
 
