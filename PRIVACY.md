@@ -13,7 +13,7 @@ This describes the current Render Bridge source and installers built from it. Re
 | Project and asset history | The `provenance/` folder can contain original and effective prompts, workflow settings, seeds, input and output names, hashes, project context, copies of style reference images, and approval notes. These records remain until you remove them. |
 | Images and other assets | ComfyUI stores inputs and outputs in its configured folders. Render Bridge copies outputs to the library or backup folder you select when you request it. A synced or network folder follows the rules of the storage service you chose. |
 
-The default Render Bridge data folder is `%LOCALAPPDATA%\comfy-mcp` on Windows and `${XDG_DATA_HOME:-$HOME/.local/share}/comfy-mcp` on macOS and Linux. Setup shows the location if you choose a different folder. Make backups before removing data you want to keep. ComfyUI and your MCP client manage their own data separately. [Configuration reference](docs/configuration.md)
+The default Render Bridge data folder is `%LOCALAPPDATA%\Render Bridge` on Windows and `${XDG_DATA_HOME:-$HOME/.local/share}/render-bridge` on macOS and Linux. Installations from before 0.3.0 used `comfy-mcp` as the folder name. Setup shows the location if you choose a different folder. Make backups before removing data you want to keep. ComfyUI and your MCP client manage their own data separately. [Configuration reference](docs/configuration.md)
 
 ## Where network requests go
 

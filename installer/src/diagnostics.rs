@@ -122,11 +122,12 @@ mod tests {
             .env(FIXTURE, "1")
             .env("LOCALAPPDATA", root.path())
             .env("XDG_DATA_HOME", root.path())
-            .env("COMFY_MCP_DATA_DIR", root.path().join("custom"))
+            .env(setup::DATA_DIR_VARIABLE, root.path().join("custom"))
             .output()
             .unwrap();
         assert!(!result.status.success());
-        let path = root.path().join("comfy-mcp/crash-logs/desktop.json");
+        let folder = if cfg!(windows) { "Render Bridge" } else { "render-bridge" };
+        let path = root.path().join(folder).join("crash-logs/desktop.json");
         let contents = std::fs::read_to_string(path).unwrap();
         let report: serde_json::Value = serde_json::from_str(&contents).unwrap();
         assert_eq!(report["event"], "panic");

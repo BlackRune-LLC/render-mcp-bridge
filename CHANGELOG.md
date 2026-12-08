@@ -1,5 +1,12 @@
 # Render Bridge changelog
 
+## 0.3.0
+
+- On Windows, setup installs a separate Render Bridge app. Windows shows it as **Render Bridge** in the Start menu, notification area settings, Task Manager, and sign-in startup apps. Setup is no longer installed as the app.
+- Render Bridge appears in **Settings → Apps → Installed apps** and can be uninstalled there. Uninstall removes the program files, shortcuts, and the Installed apps entry, and keeps settings, the token, project records, and assets.
+- New installations use the `%LOCALAPPDATA%\Render Bridge` data folder, or `${XDG_DATA_HOME:-$HOME/.local/share}/render-bridge` on macOS and Linux. Updating an installation in the old default `comfy-mcp` folder on Windows moves it and repoints its shortcuts. Copy the agent setup prompt again after the move.
+- `RENDER_BRIDGE_DATA_DIR` chooses the data folder. `COMFY_MCP_DATA_DIR` still works when it is unset.
+
 ## 0.2.1
 
 - Windows has a dedicated **Settings → Startup** page. Turn off **Start Render Bridge when I sign in** to stop the app from opening at sign-in.

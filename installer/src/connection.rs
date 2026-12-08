@@ -85,7 +85,7 @@ fn managed_server_command(
         .arg(installed.app_dir.join("comfy_mcp_server.py"))
         .current_dir(&installed.app_dir)
         .stdin(Stdio::piped())
-        .env("COMFY_MCP_DATA_DIR", &installed.data_dir)
+        .env(setup::DATA_DIR_VARIABLE, &installed.data_dir)
         .env("PAUSE_FLAG", &installed.pause_flag)
         .env("COMFY_ROOT", &settings.comfy_root)
         .env("COMFY_URL", &settings.comfy_url)

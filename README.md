@@ -93,7 +93,7 @@ Use **Settings → Advanced → Open configuration file** to review the saved Co
 
 Use **Settings → Diagnostics → Open crash logs** to find local Render Bridge crash reports on Windows. [Local crash logs](docs/configuration.md#local-crash-logs)
 
-To repair or uninstall an existing Windows setup, run the setup wizard again. [Windows installation, repair, and removal](docs/configuration.md#windows-installation-repair-and-removal)
+To repair an existing Windows setup, run the setup wizard again. To uninstall, use **Settings → Apps → Installed apps** or the setup wizard. [Windows installation, repair, and removal](docs/configuration.md#windows-installation-repair-and-removal)
 
 #### Build the desktop installer
 
@@ -177,7 +177,7 @@ Set `COMFY_INPUT_DIR` and `COMFY_OUTPUT_DIR` before starting the server if the s
 
 ### Verify the server
 
-Leave both processes running and check `http://127.0.0.1:8189/health`. Both `mcp` and `comfyui` should report `ok`. On first run, Render Bridge creates a bearer token. Its default path is `%LOCALAPPDATA%\comfy-mcp\token.txt` on Windows or `${XDG_DATA_HOME:-$HOME/.local/share}/comfy-mcp/token.txt` on macOS and Linux. Keep the token in the server's private token file and your MCP client's user-scope config.
+Leave both processes running and check `http://127.0.0.1:8189/health`. Both `mcp` and `comfyui` should report `ok`. On first run, Render Bridge creates a bearer token. Its default path is `%LOCALAPPDATA%\Render Bridge\token.txt` on Windows or `${XDG_DATA_HOME:-$HOME/.local/share}/render-bridge/token.txt` on macOS and Linux. Installations from before 0.3.0 keep `comfy-mcp` as the folder name until they move. Keep the token in the server's private token file and your MCP client's user-scope config.
 
 For custom ComfyUI folders, a different local port, or signed links for other devices, see the [configuration reference](docs/configuration.md).
 
@@ -224,7 +224,7 @@ python3 setup_render_bridge.py gaming-mode status
 python3 setup_render_bridge.py gaming-mode off
 ```
 
-For manual setup, use `comfy_mcp_server.py gaming-mode on|off|status` with the virtual environment's Python and the same `COMFY_URL` and `COMFY_MCP_DATA_DIR` settings as the running server.
+For manual setup, use `comfy_mcp_server.py gaming-mode on|off|status` with the virtual environment's Python and the same `COMFY_URL` and `RENDER_BRIDGE_DATA_DIR` settings as the running server.
 
 The pause persists across restarts. Check `server_status` from your MCP client to confirm it, then turn Gaming Mode off when you are ready to generate again. If Render Bridge is stopped while the queue clears, start it or run `gaming-mode on` again to request the unload.
 

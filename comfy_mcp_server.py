@@ -32,7 +32,8 @@ from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 from setup_render_bridge import (
-    DEFAULT_URL, asset_folders_proof, atomic_text, backend_url, default_data_dir, enable_crash_reports,
+    DEFAULT_URL, asset_folders_proof, atomic_text, backend_url, data_dir_override, default_data_dir,
+    enable_crash_reports,
 )
 
 if __name__ == "__main__":
@@ -48,7 +49,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 from starlette.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 
-DATA_DIR = Path(os.environ.get("COMFY_MCP_DATA_DIR", default_data_dir())).expanduser()
+DATA_DIR = Path(data_dir_override() or default_data_dir()).expanduser()
 try:
     COMFY_URL = backend_url(os.environ.get("COMFY_URL", DEFAULT_URL))
 except ValueError as exc:

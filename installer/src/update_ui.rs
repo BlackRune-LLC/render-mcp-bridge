@@ -251,7 +251,9 @@ fn start_installer(data: &Path, release: &Release, staging: StagedInstaller) -> 
 
 enum ApplyEvent {
     Progress(String),
-    Done(Result<(), String>),
+    /// The installation folder after the update. A pre-0.3.0 default folder
+    /// may have moved to the current default name.
+    Done(Result<PathBuf, String>),
 }
 
 struct ApplyWindow {
@@ -300,7 +302,7 @@ impl ApplyWindow {
                         },
                         update_handoff::replace_monitor,
                     )
-                    .map(|_| ())
+                    .map(|installed| installed.data_dir)
                 });
                 let _ = send.send(ApplyEvent::Done(result));
                 ctx.request_repaint();
@@ -333,7 +335,12 @@ impl eframe::App for ApplyWindow {
                 Ok(ApplyEvent::Done(result)) => {
                     self.worker = None;
                     match result {
-                        Ok(()) => self.reopen(ctx),
+                        Ok(data) => {
+                            if let Some((target, _)) = &mut self.target {
+                                *target = data;
+                            }
+                            self.reopen(ctx);
+                        }
                         Err(error) => self.error = Some(error),
                     }
                 }

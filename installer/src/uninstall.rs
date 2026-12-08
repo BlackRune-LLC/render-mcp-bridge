@@ -402,7 +402,10 @@ pub(crate) fn uninstall(data: &Path) -> Result<(), String> {
     if let Some(monitor) = &install.monitor {
         shortcuts::remove_monitor_links(&install.data, &monitor.executable)?;
     }
-    install.remove_files()
+    install.remove_files()?;
+    // Keep the Installed apps entry until the files are gone, so a failed
+    // removal can be retried from Windows Settings.
+    crate::app_registration::unregister(&install.data)
 }
 
 fn under_directory(image: &Path, directory: &Path) -> bool {
@@ -416,7 +419,7 @@ fn under_directory(image: &Path, directory: &Path) -> bool {
             .is_some_and(|rest| rest.starts_with('\\'))
 }
 
-fn verify_stopped(data: &Path) -> Result<(), String> {
+pub(crate) fn verify_stopped(data: &Path) -> Result<(), String> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};

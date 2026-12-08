@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod app_registration;
 mod artwork;
 mod asset_folders;
 mod asset_ui;
@@ -4930,6 +4932,29 @@ fn copy_row(ui: &mut Ui, title: &str, button: &str, value: &str) -> bool {
     clicked
 }
 
+/// The installed app opened without arguments, for example from a pinned
+/// taskbar button, shows its own installation rather than setup.
+#[cfg(windows)]
+fn app_launch_mode(mode: LaunchMode) -> LaunchMode {
+    if !cfg!(render_bridge_app)
+        || !matches!(&mode, LaunchMode::Setup(SetupLaunch { config: None, directory: None, invalid: false }))
+    {
+        return mode;
+    }
+    let data = std::env::current_exe().ok().and_then(|executable| {
+        let data = executable.parent()?.parent()?.to_path_buf();
+        update_handoff::is_installed_monitor(&data).then_some(data)
+    });
+    match data {
+        Some(data) => LaunchMode::Controls {
+            target: MonitorTarget::Installation(data),
+            start_hidden: false,
+            start_server: false,
+        },
+        None => mode,
+    }
+}
+
 fn launch_mode(mut args: impl Iterator<Item = std::ffi::OsString>) -> LaunchMode {
     let first = args.next();
     if first
@@ -5515,6 +5540,9 @@ fn main() -> std::process::ExitCode {
     }
     #[cfg(windows)]
     {
+        if command.as_deref() == Some(std::ffi::OsStr::new("--uninstall")) {
+            return uninstall_ui::run_from_installed_apps(args);
+        }
         if command.as_deref() == Some(std::ffi::OsStr::new("--start-attached-if-enabled")) {
             let installed = args
                 .next()
@@ -5562,7 +5590,7 @@ fn open_app() -> eframe::Result {
                     start_server: false,
                 }
             }
-            _ => launch_mode(args),
+            _ => app_launch_mode(launch_mode(args)),
         }
     };
     #[cfg(not(windows))]

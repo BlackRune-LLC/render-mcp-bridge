@@ -121,11 +121,24 @@ fn launch_monitor(installed: &Installed, option: Option<&str>) -> Result<(), Str
     Ok(())
 }
 
+/// The Render Bridge app program, built separately from setup so Windows
+/// lists it under its own name. A development build of setup without an
+/// embedded app installs a copy of itself, as releases before 0.3.0 did.
+#[cfg(all(windows, render_bridge_embedded_app))]
+static EMBEDDED_APP: &[u8] = include_bytes!(env!("RENDER_BRIDGE_APP_EXE"));
+
 #[cfg(windows)]
 pub(crate) fn install_current_monitor(data: &Path) -> Result<PathBuf, String> {
-    let source = std::env::current_exe()
-        .map_err(|_| "The running Render Bridge app could not be located.")?;
-    install_monitor_from(data, &source)
+    #[cfg(render_bridge_embedded_app)]
+    {
+        install_monitor_image(data, EMBEDDED_APP)
+    }
+    #[cfg(not(render_bridge_embedded_app))]
+    {
+        let source = std::env::current_exe()
+            .map_err(|_| "The running Render Bridge app could not be located.")?;
+        install_monitor_from(data, &source)
+    }
 }
 
 #[cfg(windows)]
@@ -174,6 +187,68 @@ pub(crate) fn remove_monitor_links(data: &Path, executable: &Path) -> Result<(),
     Ok(())
 }
 
+/// Point the Render Bridge shortcuts of a moved installation at its new
+/// folder. Only links that exactly match what setup created for the old
+/// folder are replaced; any other file is left alone.
+#[cfg(windows)]
+pub(crate) fn repoint_moved_links(old: &Path, new: &Path) {
+    use std::ffi::OsString;
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_Startup};
+
+    let old_executable = old.join(MONITOR_DIR).join(MONITOR_EXECUTABLE);
+    let new_executable = new.join(MONITOR_DIR).join(MONITOR_EXECUTABLE);
+    let (Ok(old_text), Ok(new_text)) = (path_text(old), path_text(new)) else {
+        return;
+    };
+    for (folder, name, tray, description) in [
+        (FOLDERID_Programs, MONITOR_LINK_NAME, false, "Open Render Bridge"),
+        (
+            FOLDERID_Desktop,
+            DESKTOP_LINK_NAME,
+            false,
+            "Check ComfyUI jobs and control Render Bridge Gaming Mode",
+        ),
+        (
+            FOLDERID_Startup,
+            MONITOR_LINK_NAME,
+            true,
+            "Start Render Bridge hidden in the notification area",
+        ),
+    ] {
+        let Ok(folder) = windows_known_folder(&folder, "") else {
+            continue;
+        };
+        let link = folder.join(name);
+        let arguments = |data: &str| {
+            let mut arguments = vec!["--job-monitor", "--data-dir", data];
+            if tray {
+                arguments.push("--start-in-tray");
+            }
+            arguments
+        };
+        let old_arguments: Vec<OsString> =
+            arguments(old_text).into_iter().map(OsString::from).collect();
+        if !crate::startup::matches_existing_link(&link, &old_executable, &old_arguments)
+            .unwrap_or(false)
+            || crate::startup::remove_matching_link(&link, &old_executable, &old_arguments)
+                .is_err()
+        {
+            continue;
+        }
+        let command = arguments(new_text)
+            .into_iter()
+            .map(windows_argument)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let directory = if tray {
+            new_executable.parent().unwrap_or(new)
+        } else {
+            new
+        };
+        let _ = write_windows_link(&link, &new_executable, directory, &command, description);
+    }
+}
+
 #[cfg(windows)]
 fn app_menu_link_at(programs: &Path, data: &Path, executable: &Path) -> Result<PathBuf, String> {
     let destination = programs.join(MONITOR_LINK_NAME);
@@ -200,7 +275,15 @@ fn app_menu_link_at(programs: &Path, data: &Path, executable: &Path) -> Result<P
 }
 
 #[cfg(windows)]
+#[cfg_attr(render_bridge_embedded_app, allow(dead_code))]
 fn install_monitor_from(data: &Path, source: &Path) -> Result<PathBuf, String> {
+    let image =
+        std::fs::read(source).map_err(|_| "Could not install the Render Bridge monitor.")?;
+    install_monitor_image(data, &image)
+}
+
+#[cfg(windows)]
+fn install_monitor_image(data: &Path, image: &[u8]) -> Result<PathBuf, String> {
     use std::fs;
 
     const PREPARE: &str = "Could not prepare the Render Bridge monitor folder.";
@@ -224,10 +307,9 @@ fn install_monitor_from(data: &Path, source: &Path) -> Result<PathBuf, String> {
     verify_monitor_directory(&directory)?;
 
     let executable = directory.join(MONITOR_EXECUTABLE);
-    let mut setup = fs::File::open(source).map_err(|_| WRITE)?;
     let exists = match fs::symlink_metadata(&executable) {
         Ok(metadata) if metadata.is_file() && !is_reparse(&metadata) => {
-            if same_contents(&mut setup, &executable, metadata.len()).map_err(|_| WRITE)? {
+            if same_contents(image, &executable, metadata.len()).map_err(|_| WRITE)? {
                 return Ok(executable);
             }
             true
@@ -237,7 +319,7 @@ fn install_monitor_from(data: &Path, source: &Path) -> Result<PathBuf, String> {
         Err(_) => return Err(WRITE.into()),
     };
     let mut staged = NamedTempFile::new_in(directory).map_err(|_| WRITE)?;
-    io::copy(&mut setup, staged.as_file_mut()).map_err(|_| WRITE)?;
+    staged.write_all(image).map_err(|_| WRITE)?;
     staged.as_file().sync_all().map_err(|_| WRITE)?;
     if exists {
         staged.persist(&executable).map_err(|error| {
@@ -282,25 +364,19 @@ fn is_reparse(entry: &std::fs::Metadata) -> bool {
 }
 
 #[cfg(windows)]
-fn same_contents(setup: &mut std::fs::File, executable: &Path, length: u64) -> io::Result<bool> {
-    use std::io::{Read, Seek};
+fn same_contents(image: &[u8], executable: &Path, length: u64) -> io::Result<bool> {
+    use std::io::Read;
 
-    if setup.metadata()?.len() != length {
+    if image.len() as u64 != length {
         return Ok(false);
     }
     let mut current = std::fs::File::open(executable)?;
-    let mut original = [0; 8192];
     let mut installed = [0; 8192];
-    let mut remaining = length;
-    while remaining != 0 {
-        let count = remaining.min(original.len() as u64) as usize;
-        setup.read_exact(&mut original[..count])?;
-        current.read_exact(&mut installed[..count])?;
-        if original[..count] != installed[..count] {
-            setup.rewind()?;
+    for expected in image.chunks(installed.len()) {
+        current.read_exact(&mut installed[..expected.len()])?;
+        if installed[..expected.len()] != *expected {
             return Ok(false);
         }
-        remaining -= count as u64;
     }
     Ok(true)
 }

@@ -162,22 +162,155 @@ fn resolve_path(path: &Path) -> io::Result<PathBuf> {
     absolute(path)
 }
 
+/// Environment variable that chooses the Render Bridge data folder.
+pub(crate) const DATA_DIR_VARIABLE: &str = "RENDER_BRIDGE_DATA_DIR";
+/// Name read before 0.3.0. It is still honored when the new name is unset.
+const LEGACY_DATA_DIR_VARIABLE: &str = "COMFY_MCP_DATA_DIR";
+#[cfg(windows)]
+const DEFAULT_FOLDER: &str = "Render Bridge";
+#[cfg(not(windows))]
+const DEFAULT_FOLDER: &str = "render-bridge";
+/// Default folder name used before 0.3.0.
+const LEGACY_FOLDER: &str = "comfy-mcp";
+
+fn data_dir_override() -> Option<PathBuf> {
+    environment_path(DATA_DIR_VARIABLE).or_else(|| environment_path(LEGACY_DATA_DIR_VARIABLE))
+}
+
 pub(crate) fn data_dir() -> Result<PathBuf, String> {
-    let path = environment_path("COMFY_MCP_DATA_DIR").map_or_else(default_data_dir, Ok)?;
+    let path = match data_dir_override() {
+        Some(path) => path,
+        None => default_data_dir()?,
+    };
     resolve_path(&path)
         .map_err(|_| "The Render Bridge user data directory could not be resolved.".into())
 }
 
-pub(crate) fn default_data_dir() -> Result<PathBuf, String> {
-    let base = if cfg!(windows) {
+fn user_data_base() -> Result<PathBuf, String> {
+    if cfg!(windows) {
         environment_path("LOCALAPPDATA")
             .or_else(|| home_dir().map(|home| home.join("AppData/Local")))
     } else {
         environment_path("XDG_DATA_HOME")
             .or_else(|| home_dir().map(|home| home.join(".local/share")))
     }
-    .ok_or("A user data directory could not be found. Set COMFY_MCP_DATA_DIR and reopen setup.")?;
-    Ok(base.join("comfy-mcp"))
+    .ok_or_else(|| {
+        format!("A user data directory could not be found. Set {DATA_DIR_VARIABLE} and reopen setup.")
+    })
+}
+
+/// The data folder for a new installation, or the pre-0.3.0 folder while it
+/// is still the only one present, so an older installation keeps working.
+pub(crate) fn default_data_dir() -> Result<PathBuf, String> {
+    let base = user_data_base()?;
+    let current = base.join(DEFAULT_FOLDER);
+    let legacy = base.join(LEGACY_FOLDER);
+    if !current.exists() && legacy.is_dir() {
+        return Ok(legacy);
+    }
+    Ok(current)
+}
+
+/// Move an installation in the pre-0.3.0 default folder to the current default.
+///
+/// Returns the folder to use from now on. The installation stays where it is
+/// when it is not the old default, when the new folder already exists, when the
+/// data folder was chosen through the environment, or when anything still has
+/// files open in it, such as a running server. The move is a single rename on
+/// the same volume, so a failure leaves the old folder intact.
+#[cfg(windows)]
+pub(crate) fn relocate_legacy_install(data: &Path) -> PathBuf {
+    let keep = || data.to_path_buf();
+    if data_dir_override().is_some() {
+        return keep();
+    }
+    let Ok(base) = user_data_base().and_then(|base| {
+        absolute(base).map_err(|_| String::new())
+    }) else {
+        return keep();
+    };
+    let legacy = base.join(LEGACY_FOLDER);
+    let current = base.join(DEFAULT_FOLDER);
+    let same = |left: &Path, right: &Path| {
+        left.to_string_lossy().to_lowercase() == right.to_string_lossy().to_lowercase()
+    };
+    if !same(data, &legacy)
+        || fs::symlink_metadata(&current).is_ok()
+        || !crate::uninstall::is_owned(&legacy)
+        || crate::uninstall::verify_stopped(&legacy).is_err()
+    {
+        return keep();
+    }
+    // Hold the install lock while checking, then release it: an open handle
+    // inside the folder would make Windows refuse the rename.
+    match lock_install(&legacy) {
+        Ok(lock) => drop(lock),
+        Err(_) => return keep(),
+    }
+    if fs::rename(&legacy, &current).is_err() {
+        return keep();
+    }
+    rewrite_moved_paths(&legacy, &current);
+    crate::shortcuts::repoint_moved_links(&legacy, &current);
+    current
+}
+
+/// Replace references to the old data folder in the saved JSON settings of a
+/// moved installation. Only whole path prefixes are replaced.
+#[cfg(windows)]
+fn rewrite_moved_paths(old: &Path, new: &Path) {
+    let (Ok(old_json), Ok(new_json)) = (
+        serde_json::to_string(&old.to_string_lossy()),
+        serde_json::to_string(&new.to_string_lossy()),
+    ) else {
+        return;
+    };
+    // Drop the closing quote so the old path also matches as a prefix.
+    let old_prefix = &old_json[..old_json.len() - 1];
+    let new_prefix = &new_json[..new_json.len() - 1];
+    let mut files: Vec<PathBuf> = fs::read_dir(new)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "json"))
+        .collect();
+    if let Ok(runtime) = active_runtime(new) {
+        files.push(runtime.join("settings.json"));
+    }
+    for file in files {
+        let Ok(text) = fs::read_to_string(&file) else {
+            continue;
+        };
+        let rewritten = replace_path_prefix(&text, old_prefix, new_prefix);
+        if rewritten != text {
+            let _ = atomic_write(&file, rewritten.as_bytes());
+        }
+    }
+}
+
+/// Replace `old` where it starts a JSON string path, followed by the end of
+/// the string or an escaped path separator. Matching ignores ASCII case, as
+/// Windows paths do.
+fn replace_path_prefix(text: &str, old: &str, new: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    let needle = old.to_ascii_lowercase();
+    let mut result = String::with_capacity(text.len());
+    let mut position = 0;
+    while let Some(found) = lower[position..].find(&needle) {
+        let start = position + found;
+        let end = start + needle.len();
+        result.push_str(&text[position..start]);
+        let rest = &text[end..];
+        if rest.starts_with('"') || rest.starts_with("\\\\") || rest.starts_with('/') {
+            result.push_str(new);
+        } else {
+            result.push_str(&text[start..end]);
+        }
+        position = end;
+    }
+    result.push_str(&text[position..]);
+    result
 }
 
 fn read_settings(directory: &Path) -> Option<Settings> {
@@ -926,13 +1059,13 @@ fn start_command(
     let pause = console_quote(pause_flag)?;
     if cfg!(windows) {
         Ok(format!(
-            "$env:COMFY_MCP_DATA_DIR = {data}; $env:MCP_HOST = '127.0.0.1'; \
+            "$env:RENDER_BRIDGE_DATA_DIR = {data}; $env:MCP_HOST = '127.0.0.1'; \
              $env:MCP_PORT = '{port}'; $env:MCP_TOKEN_FILE = {token}; \
              $env:PAUSE_FLAG = {pause}; & {program} {script} start"
         ))
     } else {
         Ok(format!(
-            "COMFY_MCP_DATA_DIR={data} MCP_HOST='127.0.0.1' MCP_PORT='{port}' \
+            "RENDER_BRIDGE_DATA_DIR={data} MCP_HOST='127.0.0.1' MCP_PORT='{port}' \
              MCP_TOKEN_FILE={token} PAUSE_FLAG={pause} {program} {script} start"
         ))
     }
@@ -1086,7 +1219,7 @@ pub(crate) fn rotate_token(installed: &Installed) -> Result<(), String> {
             .current_dir(&installed.app_dir)
             .arg(installed.app_dir.join(LAUNCHER))
             .args(["rotate-token", "--confirm"])
-            .env("COMFY_MCP_DATA_DIR", &installed.data_dir)
+            .env(DATA_DIR_VARIABLE, &installed.data_dir)
             .env("MCP_HOST", "127.0.0.1")
             .env("MCP_PORT", port.to_string())
             .env("MCP_TOKEN_FILE", &installed.token_path),
@@ -1292,7 +1425,7 @@ fn stage_runtime(
     run_install_stage(
         quiet_command(&python)
             .current_dir(&installed.app_dir)
-            .env("COMFY_MCP_DATA_DIR", smoke_data.path())
+            .env(DATA_DIR_VARIABLE, smoke_data.path())
             .env("MCP_TOKEN_FILE", smoke_data.path().join("token.txt"))
             .env("PAUSE_FLAG", smoke_data.path().join(GAMING_FLAG))
             .env("MCP_PORT", port.to_string())
@@ -1361,6 +1494,8 @@ pub fn install(
         }
         None => data_dir()?,
     };
+    #[cfg(windows)]
+    let data_dir = relocate_legacy_install(&data_dir);
     create_private_dir(&data_dir)
         .map_err(|_| "Could not create the Render Bridge data directory.")?;
     let _lock = lock_install(&data_dir)?;
@@ -1440,6 +1575,7 @@ pub fn upgrade_existing(
     if !data_dir.is_absolute() || !data_dir.is_dir() {
         return Err("The existing Render Bridge data directory could not be located.".into());
     }
+    let data_dir = &relocate_legacy_install(data_dir);
     let _lock = lock_install(data_dir)?;
     let port = mcp_port(data_dir)?;
     let snapshot = setup_snapshot(data_dir)?;

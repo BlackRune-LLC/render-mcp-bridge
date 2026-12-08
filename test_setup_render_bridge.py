@@ -32,14 +32,32 @@ class InstallRuntimeTest(unittest.TestCase):
         self.assertEqual(setup.load_settings(self.previous / "settings.json"), self.settings)
         self.assertEqual((self.data / "token.txt").read_text(encoding="utf-8"), "fixture-token")
 
+    def test_default_data_folder_keeps_an_older_installation_until_it_moves(self):
+        local = self.data / "local profile"
+        folder = "Render Bridge" if os.name == "nt" else "render-bridge"
+        with patch.dict(os.environ, {"LOCALAPPDATA": str(local), "XDG_DATA_HOME": str(local)}):
+            self.assertEqual(setup.default_data_dir(), local / folder)
+            (local / "comfy-mcp").mkdir(parents=True)
+            self.assertEqual(setup.default_data_dir(), local / "comfy-mcp")
+            (local / folder).mkdir()
+            self.assertEqual(setup.default_data_dir(), local / folder)
+
+    def test_new_data_folder_variable_takes_precedence_over_the_old_name(self):
+        new, old = self.data / "new", self.data / "old"
+        with patch.dict(os.environ, {"RENDER_BRIDGE_DATA_DIR": str(new), "COMFY_MCP_DATA_DIR": str(old)}):
+            self.assertEqual(setup.data_dir(), new.resolve())
+        with patch.dict(os.environ, {"COMFY_MCP_DATA_DIR": str(old)}):
+            os.environ.pop("RENDER_BRIDGE_DATA_DIR", None)
+            self.assertEqual(setup.data_dir(), old.resolve())
+
     def test_unexpected_installer_crash_reports_only_safe_fields_in_the_default_location(self):
         local = self.data / "local profile"
         custom = self.data / "custom runtime"
         custom.mkdir()
         custom.joinpath("runtime-marker").write_text("retain", encoding="utf-8")
-        override = {"LOCALAPPDATA": str(local), "XDG_DATA_HOME": str(local), "COMFY_MCP_DATA_DIR": str(custom)}
+        override = {"LOCALAPPDATA": str(local), "XDG_DATA_HOME": str(local), "RENDER_BRIDGE_DATA_DIR": str(custom)}
         message = f"fixture confidential token and absolute folder {custom}"
-        logs = local / "comfy-mcp" / "crash-logs"
+        logs = local / ("Render Bridge" if os.name == "nt" else "render-bridge") / "crash-logs"
         with patch.dict(os.environ, override), contextlib.redirect_stderr(io.StringIO()) as stderr:
             setup.record_crash("server", RuntimeError(message))
             original_server_log = (logs / "server.json").read_bytes()
@@ -82,7 +100,7 @@ class InstallRuntimeTest(unittest.TestCase):
             self.assertEqual(setup.launch(self.data / "settings.json", ["gaming-mode", "status"]), 0)
         self.assertEqual(run.call_args.args[0][0], str(python))
         self.assertEqual(run.call_args.kwargs["env"]["COMFY_URL"], updated["COMFY_URL"])
-        self.assertEqual(run.call_args.kwargs["env"]["COMFY_MCP_DATA_DIR"], str(self.data))
+        self.assertEqual(run.call_args.kwargs["env"]["RENDER_BRIDGE_DATA_DIR"], str(self.data))
 
         previous_python = setup.venv_python(self.previous)
         previous_python.parent.mkdir(parents=True)
@@ -166,7 +184,7 @@ class InstallRuntimeTest(unittest.TestCase):
             setup.install_runtime(self.data, preferences)
         smoke = stages.call_args.args[4]
         self.assertEqual(Path(smoke["PAUSE_FLAG"]),
-                         Path(smoke["COMFY_MCP_DATA_DIR"]) / "gaming_mode.flag")
+                         Path(smoke["RENDER_BRIDGE_DATA_DIR"]) / "gaming_mode.flag")
         self.assertFalse(Path(smoke["PAUSE_FLAG"]).exists())
         self.assertEqual(shared_flag.read_text(encoding="utf-8"), "fixture paused")
         self.assertEqual(setup.load_settings(setup.active_runtime(self.data) / "settings.json"), preferences)
