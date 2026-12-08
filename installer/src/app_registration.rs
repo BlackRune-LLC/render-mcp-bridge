@@ -8,8 +8,8 @@ use std::path::Path;
 
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
-    REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+    REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows::core::HSTRING;
 
@@ -117,6 +117,26 @@ pub(crate) fn register(data: &Path, executable: &Path) -> Result<(), String> {
 }
 
 /// Remove the entry for the installation in `data`, if there is one.
+/// Whether the installation in `data` has an Installed apps entry. Only
+/// 0.3.0 and newer register one, so its app understands `--uninstall`.
+pub(crate) fn is_registered(data: &Path) -> bool {
+    let mut key = HKEY::default();
+    let result = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(key_path(data)),
+            None,
+            KEY_READ,
+            &mut key,
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return false;
+    }
+    let _ = unsafe { RegCloseKey(key) };
+    true
+}
+
 pub(crate) fn unregister(data: &Path) -> Result<(), String> {
     let result = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(key_path(data))) };
     if result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND {
