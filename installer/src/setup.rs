@@ -253,6 +253,8 @@ pub(crate) fn relocate_legacy_install(data: &Path) -> PathBuf {
     }
     rewrite_moved_paths(&legacy, &current);
     crate::shortcuts::repoint_moved_links(&legacy, &current);
+    // Setup records the new folder when it installs the app there.
+    let _ = crate::app_registration::unregister(&legacy);
     current
 }
 
