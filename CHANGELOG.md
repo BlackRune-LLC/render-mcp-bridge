@@ -1,6 +1,6 @@
 # Render Bridge changelog
 
-## Unreleased
+## 0.4.1
 
 - On Windows, the update window's **Install signed build** is now **Install unsigned build** and installs the release build. Release builds are unsigned, so the old button always failed. It still checks that the download's size and SHA-256 match the GitHub release and that no jobs are running, and a signature that is present but does not verify still stops the install. Updating from 0.4.0 still takes the manual download once.
 - On Windows, setup's **Connect** page has **Open Render Bridge now**, on by default. When setup closes, it opens the Render Bridge app, or brings it forward if it is already running, so the app runs right after an install or update.
