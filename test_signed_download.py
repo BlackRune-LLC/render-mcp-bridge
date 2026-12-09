@@ -183,9 +183,12 @@ class UsedUploadLinkTests(unittest.TestCase):
             with (
                 patch.object(bridge, "UPLOADS_USED_FILE", used),
                 patch.object(bridge, "_uploads_used", {}),
+                patch.object(bridge, "_uploads_finished", {}),
                 patch.object(bridge, "_uploads_used_loaded", False),
             ):
                 bridge._load_uploads_used()
                 self.assertIn("live", bridge._uploads_used)
                 self.assertNotIn("old", bridge._uploads_used)
+                # A reloaded link is kept in the next save too.
+                self.assertIn("live", bridge._uploads_finished)
             self.assertEqual(list(Path(directory).iterdir()), [used])

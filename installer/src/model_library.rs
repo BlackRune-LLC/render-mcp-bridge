@@ -384,7 +384,12 @@ fn in_shell_folder(path: &Path) -> bool {
         FOLDERID_CommonPrograms, FOLDERID_CommonStartup, FOLDERID_Desktop, FOLDERID_Programs,
         FOLDERID_Startup, FOLDERID_Windows,
     };
-    let path = path.to_string_lossy().to_lowercase();
+    // Compare canonical forms: the candidate comes from fs::canonicalize
+    // (a verbatim path), Windows reports known folders in the plain form,
+    // and either may use short names or a redirected location.
+    let Ok(path) = fs::canonicalize(path) else {
+        return true;
+    };
     [
         FOLDERID_Startup,
         FOLDERID_CommonStartup,
@@ -395,14 +400,8 @@ fn in_shell_folder(path: &Path) -> bool {
     ]
     .iter()
     .filter_map(|id| crate::shortcuts::windows_known_folder(id, "").ok())
-    .any(|folder| {
-        let folder = folder.to_string_lossy().to_lowercase();
-        let folder = folder.trim_end_matches(std::path::MAIN_SEPARATOR);
-        path == folder
-            || path
-                .strip_prefix(folder)
-                .is_some_and(|rest| rest.starts_with(std::path::MAIN_SEPARATOR))
-    })
+    .filter_map(|folder| fs::canonicalize(folder).ok())
+    .any(|folder| path.starts_with(folder))
 }
 
 #[cfg(not(windows))]
@@ -513,6 +512,19 @@ mod tests {
             ..Library::default()
         };
         assert!(missing.destination(None, &paired, &pack()[2]).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn shell_folders_are_never_model_folders() {
+        use windows::Win32::UI::Shell::FOLDERID_Startup;
+        let startup = crate::shortcuts::windows_known_folder(&FOLDERID_Startup, "").unwrap();
+        // The same form destination() produces for a reported folder.
+        let reported = category_location(&startup).unwrap();
+        assert!(in_shell_folder(&reported));
+        assert!(!external_folder_allowed(&reported));
+        let temp = tempfile::tempdir().unwrap();
+        assert!(!in_shell_folder(temp.path()));
     }
 
     #[test]

@@ -1310,7 +1310,15 @@ async def record_asset(tool: str, summary: dict[str, Any], files: list[dict[str,
     """log_asset, with the output files hashed on a worker thread.
 
     Outputs such as videos and models can be large; hashing them on the event loop would stall every other request."""
-    hashes = await asyncio.to_thread(lambda: {_rel_path(f): _file_sha256(f) for f in files})
+    hashes = None
+    try:
+        hashes = await asyncio.to_thread(lambda: {_rel_path(f): _file_sha256(f) for f in files})
+    except asyncio.CancelledError:
+        # Keep the record of what was made, then let the cancellation through.
+        log_asset(tool, summary, files)
+        raise
+    except Exception as e:  # noqa: BLE001  a record must never fail a finished render
+        log(f"hashing outputs for the asset record failed: {e!r}")
     return log_asset(tool, summary, files, hashes=hashes)
 
 
@@ -4160,6 +4168,10 @@ _uploads_used: dict[str, float] = {}  # signature -> expiry: each upload link wo
 # Used links are saved until they expire, so a restart does not make them work again.
 UPLOADS_USED_FILE = DATA_DIR / "uploads-used.json"
 _uploads_used_loaded = False
+# Links whose upload finished; only these are saved. One save at a time, so an
+# older copy never lands after a newer one.
+_uploads_finished: dict[str, float] = {}
+_uploads_save_lock = asyncio.Lock()
 
 
 def _load_uploads_used() -> None:
@@ -4179,6 +4191,7 @@ def _load_uploads_used() -> None:
         for sig, exp in saved.items():
             if isinstance(sig, str) and isinstance(exp, (int, float)) and exp >= now:
                 _uploads_used.setdefault(sig, float(exp))
+                _uploads_finished.setdefault(sig, float(exp))
 
 
 def _save_uploads_used(snapshot: dict[str, float]) -> None:
@@ -4410,7 +4423,13 @@ async def receive_signed_upload(scope: dict[str, Any], receive: Any, send: Any) 
         if e.status:
             return await reply(e.status, e.text)
         return
-    await asyncio.to_thread(_save_uploads_used, dict(_uploads_used))
+    _uploads_finished[sig] = exp
+    async with _uploads_save_lock:
+        now = time.time()
+        for s, e in list(_uploads_finished.items()):
+            if e < now:
+                del _uploads_finished[s]
+        await asyncio.to_thread(_save_uploads_used, dict(_uploads_finished))
     sha = digest.hexdigest()
     rel = f"input/{folder}/{final}"
     _log_upload(project, rel, sha, got, name)
