@@ -14,6 +14,9 @@ const MANIFEST: &str = "attached-mcp.json";
 const LAUNCHER: &str = "start_mcp_server.bat";
 const SCRIPT: &str = include_str!("attached_mcp.ps1");
 const INVALID: &str = "The attached MCP controller configuration is missing or invalid.";
+/// How long a start waits for the launcher's listener while the launcher still runs. A launcher may first wait
+/// up to a minute for Tailscale or Wi-Fi to bring up its network address after sign-in.
+const START_WAIT_SECONDS: u16 = 120;
 
 #[derive(Clone, Copy)]
 pub enum Action {
@@ -208,6 +211,7 @@ fn run_controller(data_dir: &Path, manifest: &Registration, action: Action) -> R
         .env("RB_ATTACHED_PORT", manifest.port.to_string())
         .env("RB_ATTACHED_LAUNCHER", &manifest.launcher)
         .env("RB_ATTACHED_OPERATION", operation)
+        .env("RB_ATTACHED_WAIT_SECONDS", START_WAIT_SECONDS.to_string())
         .env("RENDER_BRIDGE_PIPELINE_DATA_DIR", data_dir)
         .status()
         .map_err(|_| "Could not run the attached MCP controller.")?;
@@ -253,6 +257,14 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[test]
+    fn a_start_outlasts_a_launcher_waiting_for_its_network_address() {
+        // A launcher that waits up to 60 s for Tailscale, then starts Python, must not be stopped as failed.
+        const { assert!(START_WAIT_SECONDS >= 90 && START_WAIT_SECONDS <= 600) };
+        assert!(SCRIPT.contains("AddSeconds($wait)"));
+        assert!(!SCRIPT.contains("AddSeconds(15)"));
     }
 
     #[test]
