@@ -189,7 +189,7 @@ mod windows_download {
 
     use ring::digest::{Context, SHA256};
     use url::Url;
-    use windows::Win32::Foundation::{HANDLE, HWND, INVALID_HANDLE_VALUE};
+    use windows::Win32::Foundation::{HANDLE, HWND, INVALID_HANDLE_VALUE, TRUST_E_NOSIGNATURE};
     use windows::Win32::Security::WinTrust::{
         WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO,
         WTD_CHOICE_FILE, WTD_DISABLE_MD2_MD4, WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
@@ -366,6 +366,10 @@ mod windows_download {
         Ok(())
     }
 
+    /// Releases are unsigned, so an installer with no signature may run: its
+    /// size and SHA-256 already match the GitHub release. A signature that is
+    /// present but does not verify (a changed file, a revoked or untrusted
+    /// certificate) still stops the install.
     fn authenticode(path: &Path, file: &File) -> Result<(), String> {
         let error = "Windows could not verify the installer's Authenticode signature.";
         let path = HSTRING::from(path.as_os_str());
@@ -395,7 +399,7 @@ mod windows_download {
             let _ = WinVerifyTrust(window, &mut policy, (&raw mut trust).cast());
             status
         };
-        if status == 0 {
+        if status == 0 || status == TRUST_E_NOSIGNATURE.0 {
             Ok(())
         } else {
             Err(error.into())
@@ -499,18 +503,43 @@ mod windows_download {
             assert_eq!(output, b"abc");
         }
 
-        #[test]
-        fn an_unsigned_payload_cannot_be_staged_even_with_the_correct_hash() {
-            let payload = b"unsigned test fixture";
-            let sha256 = ring::digest::digest(&SHA256, payload);
-            let metadata = ReleaseAsset {
+        fn asset_for(payload: &[u8]) -> ReleaseAsset {
+            ReleaseAsset {
                 url: String::new(),
                 size: payload.len() as u64,
-                sha256: sha256.as_ref().try_into().unwrap(),
-            };
+                sha256: ring::digest::digest(&SHA256, payload)
+                    .as_ref()
+                    .try_into()
+                    .unwrap(),
+            }
+        }
+
+        #[test]
+        fn an_unsigned_installer_with_the_release_hash_is_staged() {
+            // This test program is an unsigned Windows executable, like a release installer.
+            let payload = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+            let staged = stage(&payload[..], &asset_for(&payload), &AtomicBool::default()).unwrap();
+            assert_eq!(std::fs::read(&staged.path).unwrap(), payload);
+        }
+
+        #[test]
+        fn a_file_windows_cannot_check_is_not_staged_even_with_the_correct_hash() {
+            // Only "no signature" is accepted; any other failed check still stops the install.
+            let payload = b"not a Windows executable";
             assert!(
-                stage(&payload[..], &metadata, &AtomicBool::default())
+                stage(&payload[..], &asset_for(payload), &AtomicBool::default())
                     .is_err_and(|error| error.contains("Authenticode"))
+            );
+        }
+
+        #[test]
+        fn an_unsigned_installer_with_another_hash_is_not_staged() {
+            let payload = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+            let mut asset = asset_for(&payload);
+            asset.sha256[0] ^= 1;
+            assert_eq!(
+                stage(&payload[..], &asset, &AtomicBool::default()).err(),
+                Some(INTEGRITY_ERROR.to_owned())
             );
         }
     }

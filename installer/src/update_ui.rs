@@ -160,14 +160,9 @@ impl UpdateDialog {
                             None => activity(ui, "Checking for updates…"),
                             Some(Ok(None)) => {}
                             Some(Ok(Some(_))) => {
-                                caption(ui, "For an unsigned build, download the installer from GitHub. Finish any jobs and exit Render Bridge from the tray. Choose the same folder when you run setup.");
+                                caption(ui, "Install unsigned build downloads the installer from this GitHub release, checks that its size and SHA-256 match the release, and runs it. Release builds are not signed, so Windows cannot name the publisher. You can also download it from GitHub and run setup with the same folder.");
                                 if let Some(reason) = blocked {
                                     caption(ui, reason);
-                                } else {
-                                    caption(
-                                        ui,
-                                        "A signed build can also be installed here.",
-                                    );
                                 }
                             }
                             Some(Err(error)) => {
@@ -185,10 +180,10 @@ impl UpdateDialog {
                 if !downloading
                     && let Some(Ok(Some(release))) = &self.result
                 {
-                    if primary(ui, "Open GitHub download", true).clicked() {
+                    install = primary(ui, "Install unsigned build", blocked.is_none()).clicked();
+                    if secondary(ui, "Open GitHub download", true).clicked() {
                         ctx.open_url(egui::OpenUrl::new_tab(&release.url));
                     }
-                    install = secondary(ui, "Install signed build", blocked.is_none()).clicked();
                 } else if matches!(self.result, Some(Err(_))) {
                     retry = primary(ui, "Check again", true).clicked();
                 }

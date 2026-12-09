@@ -1,5 +1,9 @@
 # Render Bridge changelog
 
+## Unreleased
+
+- On Windows, the update window's **Install signed build** is now **Install unsigned build** and installs the release build. Release builds are unsigned, so the old button always failed. It still checks that the download's size and SHA-256 match the GitHub release and that no jobs are running, and a signature that is present but does not verify still stops the install. Updating from 0.4.0 still takes the manual download once.
+
 ## 0.4.0
 
 - On Windows, Start or Stop for an attached server pressed while the sign-in start, another Start or Stop, or setup is still running now says the server is busy, instead of asking you to close a setup wizard.
