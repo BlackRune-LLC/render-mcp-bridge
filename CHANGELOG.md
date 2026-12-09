@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- On Windows, Start or Stop for an attached server pressed while the sign-in start, another Start or Stop, or setup is still running now says the server is busy, instead of asking you to close a setup wizard.
 - On Windows, the app's own sign-in entry also starts an attached server, so one startup entry does both. A separate `--start-attached-if-enabled` entry is no longer needed.
 - Starting an attached server now waits up to 2 minutes while its launcher runs, instead of 15 seconds. A launcher that waits for Tailscale after sign-in was stopped before it could start the server.
 - On Windows, the server the app manages can be configured without a terminal. **Settings → Server**, and **Server options** in setup, let agents on other devices connect through a private network address of this computer (a home or office network or Tailscale), and set the idle unload time, job time limit, longest queue wait, download link lifetime, and largest upload. Connect shows the network address to copy.

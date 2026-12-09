@@ -1402,6 +1402,10 @@ fn publish_runtime(directory: &Path, runtime: &Path, settings: &Settings) -> io:
     atomic_write(&directory.join(ACTIVE_RUNTIME), name.as_bytes())
 }
 
+/// The error `lock_install` returns when another task already holds the installation's lock.
+pub(crate) const INSTALL_LOCK_BUSY: &str =
+    "Could not lock the runtime for setup. Close any other setup wizard and retry.";
+
 pub(crate) fn lock_install(data_dir: &Path) -> Result<fs::File, String> {
     let mut options = OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
@@ -1424,9 +1428,7 @@ pub(crate) fn lock_install(data_dir: &Path) -> Result<fs::File, String> {
             return Err("The existing install lock is not an owned regular file.".into());
         }
     }
-    lock.try_lock().map_err(
-        |_| "Could not lock the runtime for setup. Close any other setup wizard and retry.",
-    )?;
+    lock.try_lock().map_err(|_| INSTALL_LOCK_BUSY)?;
     Ok(lock)
 }
 
