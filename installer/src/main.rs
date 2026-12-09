@@ -1330,6 +1330,9 @@ struct Installer {
     appearance: egui::ThemePreference,
     #[cfg(windows)]
     monitor_error: Option<String>,
+    /// Open the installed app when setup closes on Connect. On by default.
+    #[cfg(windows)]
+    open_app_on_close: bool,
     #[cfg(windows)]
     uninstall: uninstall_ui::UninstallDialog,
     #[cfg(windows)]
@@ -1398,6 +1401,8 @@ impl Installer {
             first_render: first_render::FirstRender::default(),
             #[cfg(windows)]
             finish_requested: false,
+            #[cfg(windows)]
+            open_app_on_close: true,
             verify_claude: false,
             verify_codex: false,
             codex_profile: String::new(),
@@ -2013,6 +2018,16 @@ impl Installer {
                 )
             })
         })
+    }
+
+    #[cfg(windows)]
+    fn app_to_open_on_exit(&self) -> Option<&Installed> {
+        app_to_open(
+            self.open_app_on_close,
+            self.controls.is_none(),
+            self.step,
+            self.installed.as_ref(),
+        )
     }
 
     #[cfg(windows)]
@@ -4193,6 +4208,11 @@ impl Installer {
                             self.first_render = first_render::FirstRender::default();
                         }
                     }
+                    #[cfg(windows)]
+                    if self.step == Step::Connect && self.installed.is_some() {
+                        ui.checkbox(&mut self.open_app_on_close, "Open Render Bridge now")
+                            .on_hover_text("Open the Render Bridge app when setup closes.");
+                    }
                     if matches!(self.step, Step::Comfy | Step::Models | Step::Install)
                         && secondary(ui, "Back", idle).clicked()
                     {
@@ -4423,6 +4443,14 @@ impl eframe::App for Installer {
         self.jobs_dialog(ctx);
         #[cfg(windows)]
         self.uninstall.show(ctx);
+    }
+
+    #[cfg(windows)]
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // A running app only brings its panel forward, so this never opens a second copy.
+        if let Some(installed) = self.app_to_open_on_exit() {
+            let _ = shortcuts::open_monitor(installed);
+        }
     }
 }
 
@@ -5342,6 +5370,19 @@ fn copy_row(ui: &mut Ui, title: &str, button: &str, value: &str) -> bool {
     clicked
 }
 
+/// Setup opens the installed app as it closes once it has an installation and
+/// reached Connect, unless "Open Render Bridge now" was cleared. The app's own
+/// window never opens a copy of itself.
+#[cfg(windows)]
+fn app_to_open(
+    open: bool,
+    setup_window: bool,
+    step: Step,
+    installed: Option<&Installed>,
+) -> Option<&Installed> {
+    installed.filter(|_| open && setup_window && step == Step::Connect)
+}
+
 /// The installed app opened without arguments, for example from a pinned
 /// taskbar button, shows its own installation rather than setup.
 #[cfg(windows)]
@@ -5603,6 +5644,35 @@ mod launch_tests {
         assert!(prompt.contains("[MCP URL reachable from this client]"));
         assert!(prompt.contains("[private token file path or secret name on this device]"));
         assert!(copied.is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_opens_the_app_only_when_it_closes_on_connect_with_the_box_checked() {
+        let data = tempfile::tempdir().unwrap();
+        let installed = Installed {
+            data_dir: data.path().into(),
+            app_dir: data.path().into(),
+            token_path: data.path().join("token.txt"),
+            pause_flag: data.path().join("gaming_mode.flag"),
+            attach_only: false,
+            mcp_url: "http://127.0.0.1:8189/mcp".into(),
+            start_command: String::new(),
+            warnings: Vec::new(),
+        };
+        let some = Some(&installed);
+        assert!(app_to_open(true, true, Step::Connect, some).is_some());
+        assert!(app_to_open(false, true, Step::Connect, some).is_none());
+        assert!(app_to_open(true, false, Step::Connect, some).is_none());
+        assert!(app_to_open(true, true, Step::Connect, None).is_none());
+        for step in [
+            Step::Prerequisites,
+            Step::Comfy,
+            Step::Models,
+            Step::Install,
+        ] {
+            assert!(app_to_open(true, true, step, some).is_none());
+        }
     }
 
     #[test]
