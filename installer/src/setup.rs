@@ -180,6 +180,12 @@ fn data_dir_override() -> Option<PathBuf> {
     environment_path(DATA_DIR_VARIABLE).or_else(|| environment_path(LEGACY_DATA_DIR_VARIABLE))
 }
 
+/// Whether RENDER_BRIDGE_DATA_DIR or COMFY_MCP_DATA_DIR chooses the folder.
+#[cfg(windows)]
+pub(crate) fn data_dir_overridden() -> bool {
+    data_dir_override().is_some()
+}
+
 pub(crate) fn data_dir() -> Result<PathBuf, String> {
     let path = match data_dir_override() {
         Some(path) => path,

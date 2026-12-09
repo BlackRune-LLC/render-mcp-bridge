@@ -349,6 +349,7 @@ pub(crate) fn existing_installations() -> Vec<PathBuf> {
             candidates.extend(crate::startup::linked_installation(&folder.join(name)));
         }
     }
+    candidates.extend(crate::setup::data_dir().ok());
     candidates.extend(crate::setup::default_data_dir().ok());
     let mut found: Vec<PathBuf> = Vec::new();
     for candidate in candidates {

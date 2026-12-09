@@ -177,10 +177,10 @@ fn matches_link(
     Ok(same_target && arguments.as_deref() == Some(expected_args))
 }
 
-/// The stored target and parsed arguments of a shortcut's bytes.
 /// A shortcut's stored target and its parsed arguments.
 type LinkContents = (PathBuf, Option<Vec<OsString>>);
 
+/// The stored target and parsed arguments of a shortcut's bytes.
 fn read_link(data: &[u8]) -> Result<Option<LinkContents>, String> {
     let _apartment = ComApartment::initialize()?;
     let mut target = vec![0; 32_768];

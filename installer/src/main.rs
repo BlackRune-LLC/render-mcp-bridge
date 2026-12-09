@@ -1364,7 +1364,8 @@ impl Installer {
                 #[cfg(windows)]
                 {
                     installer.existing_installs = shortcuts::existing_installations();
-                    if installer.installation_dir.is_none() {
+                    // A folder chosen with --data-dir or RENDER_BRIDGE_DATA_DIR wins.
+                    if installer.installation_dir.is_none() && !setup::data_dir_overridden() {
                         installer.installation_dir = installer.existing_installs.first().cloned();
                     }
                 }
