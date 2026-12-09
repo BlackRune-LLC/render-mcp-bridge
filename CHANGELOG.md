@@ -8,6 +8,8 @@
 - `RENDER_BRIDGE_DATA_DIR` chooses the data folder. `COMFY_MCP_DATA_DIR` still works when it is unset.
 - If saved settings cannot be updated for the new folder, the move is undone. A shortcut that cannot be updated keeps its old target, and setup and the update window list anything left for you to check when they finish.
 - If an uninstall stops partway, run it again from **Installed apps**.
+- On Windows, setup finds an installation already on the computer, from Installed apps or the app's shortcuts, and updates it in place by default, even in a folder you chose. It keeps that installation's settings, token, server mode, pipelines, and sign-in choice. Installing in another folder now says it creates a second installation.
+- After a move, setup names any other sign-in shortcut that still points to the old folder, such as one for an attached server.
 - The MCP server reports its name as `render-bridge`. Existing client entries keep working, whatever name they use.
 - The README lists every outgoing network call: what starts it, the host, what is sent, and how to avoid it. [Outgoing network calls](README.md#outgoing-network-calls)
 - Custom node pack downloads no longer fail on slow connections and honor proxy settings like the other downloads.

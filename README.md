@@ -81,7 +81,7 @@ In the installer built from current source, choose **Open Render Bridge** on **C
 
 1. Download `RenderBridgeSetup.exe` and its SHA-256 checksum from the [official GitHub release](https://github.com/BlackRune-LLC/render-mcp-bridge/releases/latest). Windows releases are unsigned. In PowerShell, run `Get-FileHash -Algorithm SHA256 .\RenderBridgeSetup.exe` in your download folder and compare the result with the published checksum before opening setup.
 2. Let active jobs finish, stop the Render Bridge server, and exit the Render Bridge app from its notification-area menu.
-3. Run setup, select the same ComfyUI build and Render Bridge installation folder, and choose **Install Render Bridge**. Reopen the panel and check the new version and agent connection. The update keeps your settings, ComfyUI address, and token.
+3. Run setup, select the same ComfyUI build, and choose **Install Render Bridge**. Setup selects the installation already on this computer and says **Updating your existing installation**. If it does not, choose **Update the installation in** with your folder, or set **Install folder** to it. Reopen the panel and check the new version and agent connection. The update keeps your settings, ComfyUI address, and token.
 
 The optional **Install signed build** action requires a valid Windows signature and checks the download and queue before starting the installer.
 

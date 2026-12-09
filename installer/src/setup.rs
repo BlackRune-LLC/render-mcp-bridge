@@ -1215,7 +1215,7 @@ pub fn existing_install_at(data: &Path) -> Option<Installed> {
 }
 
 #[cfg(windows)]
-fn existing_legacy_install_for_repair(data: &Path) -> bool {
+pub(crate) fn existing_legacy_install_for_repair(data: &Path) -> bool {
     let app = data.join("app");
     // The first release did not bundle the connection verifier. Recognize the
     // old layout for repair alone. It has no ownership marker for removal.
