@@ -83,7 +83,7 @@ In the installer built from current source, choose **Open Render Bridge** on **C
 2. Let active jobs finish, stop the Render Bridge server, and exit the Render Bridge app from its notification-area menu.
 3. Run setup, select the same ComfyUI build, and choose **Install Render Bridge**. Setup selects the installation already on this computer and says **Updating your existing installation**. If it does not, choose **Update the installation in** with your folder, or set **Install folder** to it. Reopen the panel and check the new version and agent connection. The update keeps your settings, ComfyUI address, and token.
 
-**Install unsigned build** in the update window downloads the installer from the GitHub release, checks that its size and SHA-256 match the release, waits for the queue to be empty, and starts setup on your installation. Release builds are not signed, so Windows cannot name the publisher; a signature that is present but does not verify still stops the install.
+**Install unsigned build** in the update window downloads the installer from the GitHub release, checks that its size and SHA-256 match the release, refuses to continue while jobs are running or queued, and starts setup on your installation. Release builds are not signed, so Windows cannot name the publisher; a signature that is present but does not verify still stops the install.
 
 #### Storage and configuration
 
