@@ -5461,6 +5461,21 @@ fn tray_key(mode: &LaunchMode) -> Option<String> {
     Some(format!("{:016x}", hash.finish()))
 }
 
+/// At sign-in, the tray app also starts a registered attached server, so one startup entry does both. It honors
+/// an explicit Stop from the tray, like `--start-attached-if-enabled`.
+#[cfg(windows)]
+fn start_attached_at_sign_in(data: &Path) {
+    let Some(installed) = setup::existing_install_at(data).filter(attached_mcp::configured) else {
+        return;
+    };
+    let _ = thread::Builder::new()
+        .name("render-bridge-sign-in-start".into())
+        .spawn(move || {
+            let _ =
+                attached_mcp::control(&installed, attached_mcp::Action::AutoStart, |_, _| Ok(()));
+        });
+}
+
 #[cfg(windows)]
 fn startup_setting(mode: &LaunchMode) -> Option<StartupSetting> {
     use std::ffi::OsString;
@@ -6157,6 +6172,13 @@ fn open_app() -> eframe::Result {
                 if start_server {
                     installer.load_controls(&creation.egui_ctx);
                     installer.start_panel_server(&creation.egui_ctx, true);
+                } else if start_hidden
+                    && let Some(data) = installer
+                        .controls
+                        .as_ref()
+                        .and_then(|controls| controls.data_dir.clone())
+                {
+                    start_attached_at_sign_in(&data);
                 }
                 installer
             };

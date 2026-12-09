@@ -129,7 +129,8 @@ try {
     $port = [int]$env:RB_ATTACHED_PORT
     $launcher = $env:RB_ATTACHED_LAUNCHER
     $operation = $env:RB_ATTACHED_OPERATION
-    if ($port -lt 1 -or $port -gt 65535 -or $operation -notin @('start', 'stop') -or
+    $wait = [int]$env:RB_ATTACHED_WAIT_SECONDS
+    if ($port -lt 1 -or $port -gt 65535 -or $operation -notin @('start', 'stop') -or $wait -lt 1 -or $wait -gt 600 -or
         -not [IO.Path]::IsPathRooted($launcher) -or [IO.Path]::GetFileName($launcher) -ne 'start_mcp_server.bat') {
         exit 1
     }
@@ -180,7 +181,8 @@ try {
             exit 3
         }
         $wrapper = $candidate
-        $until = [DateTime]::UtcNow.AddSeconds(15)
+        # A launcher may wait for its network address before it starts the server. Wait while it runs.
+        $until = [DateTime]::UtcNow.AddSeconds($wait)
         do {
             $rows = @(Find-Listener $port)
             if ($rows.Count -ne 0) {
