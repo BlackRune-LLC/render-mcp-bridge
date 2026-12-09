@@ -13,7 +13,12 @@ pub(crate) struct ServerEditor {
     loaded: Option<PathBuf>,
     options: ServerOptions,
     /// Text being typed for each number, in `LIMITS` order.
-    numbers: [String; 5],
+    numbers: [String; 7],
+    ram_fallback: bool,
+    /// The ComfyUI memory mode shown, for its launch flags: 0 normal,
+    /// 1 low VRAM, 2 reserve VRAM.
+    offload: u8,
+    reserve_gb: String,
     network: bool,
     address: String,
     unload_local_llms: bool,
@@ -112,6 +117,7 @@ impl ServerEditor {
         self.network = !options.network_address.is_empty();
         self.address = options.network_address.clone();
         self.unload_local_llms = options.unload_local_llms;
+        self.ram_fallback = options.ram_fallback.unwrap_or(true);
         self.options = options;
     }
 
@@ -131,6 +137,7 @@ impl ServerEditor {
             }
         }
         options.unload_local_llms = self.unload_local_llms;
+        options.ram_fallback = (!self.ram_fallback).then_some(false);
         if self.network {
             options.network_address = self.address.trim().to_owned();
             if options.network_address.is_empty() {
@@ -192,6 +199,8 @@ impl ServerEditor {
             #[cfg(windows)]
             self.tailscale_section(ui, port);
             ui.separator();
+            self.memory_fields(ui);
+            ui.separator();
             field_label(ui, "Local LLMs");
             ui.checkbox(
                 &mut self.unload_local_llms,
@@ -209,6 +218,9 @@ impl ServerEditor {
                 .spacing([12.0, 6.0])
                 .show(ui, |ui| {
                     for (index, (name, unit, default, ..)) in LIMITS.iter().enumerate() {
+                        if server_options::is_memory_option(name) {
+                            continue;
+                        }
                         ui.label(format!("{} ({unit})", server_options::label(name)));
                         ui.add(
                             egui::TextEdit::singleline(&mut self.numbers[index])
@@ -350,6 +362,92 @@ impl ServerEditor {
         }
     }
 
+    /// The memory safety net, the fallback to system RAM, and ComfyUI's own
+    /// memory mode.
+    fn memory_fields(&mut self, ui: &mut Ui) {
+        field_label(ui, "Memory safety net");
+        caption(
+            ui,
+            "Before each job, Render Bridge checks free GPU memory. Below the floor, it asks Ollama, LM Studio, and ComfyUI to unload models and checks again. After an out-of-memory failure it frees memory and retries once. A floor of 0 turns this off.",
+        );
+        egui::Grid::new("server-memory")
+            .num_columns(2)
+            .spacing([12.0, 6.0])
+            .show(ui, |ui| {
+                for (index, (name, unit, default, ..)) in LIMITS.iter().enumerate() {
+                    if !server_options::is_memory_option(name) {
+                        continue;
+                    }
+                    ui.label(format!("{} ({unit})", server_options::label(name)));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.numbers[index])
+                            .hint_text(format_number(*default))
+                            .desired_width(90.0),
+                    );
+                    ui.end_row();
+                }
+            });
+        ui.checkbox(
+            &mut self.ram_fallback,
+            "When the GPU is still short, run the job partly in system RAM",
+        );
+        caption(
+            ui,
+            if self.ram_fallback {
+                "The job runs slower and the agent is told why. It is refused when system RAM is below its floor too."
+            } else {
+                "A job is refused when the GPU is still short, and the agent is told why."
+            },
+        );
+        field_label(ui, "ComfyUI memory mode");
+        caption(
+            ui,
+            "ComfyUI decides how much of a model stays on the GPU and how much goes to system RAM. Render Bridge does not start ComfyUI, so add the flag below to the command that starts it. server_status shows the mode ComfyUI runs with.",
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.offload, 0, "Normal");
+            ui.selectable_value(&mut self.offload, 1, "Low VRAM (more in RAM)");
+            ui.selectable_value(&mut self.offload, 2, "Reserve VRAM for other apps");
+        });
+        let flags = match self.offload {
+            1 => "--lowvram".to_owned(),
+            2 => {
+                ui.horizontal(|ui| {
+                    ui.label("GB to leave for other apps");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.reserve_gb)
+                            .hint_text("4")
+                            .desired_width(60.0),
+                    );
+                });
+                let gb = self
+                    .reserve_gb
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|gb| gb.is_finite() && (0.0..=256.0).contains(gb))
+                    .unwrap_or(4.0);
+                format!("--reserve-vram {}", format_number(gb))
+            }
+            _ => String::new(),
+        };
+        if flags.is_empty() {
+            caption(
+                ui,
+                "Normal needs no flag: ComfyUI moves model parts to system RAM on its own when the GPU fills up.",
+            );
+        } else {
+            code_label(ui, &flags);
+            if secondary(ui, "Copy flag", true).clicked() {
+                ui.ctx().copy_text(flags);
+            }
+            caption(
+                ui,
+                "ComfyUI Portable: add it to the end of the python line in run_nvidia_gpu.bat. Comfy Desktop: set the matching VRAM option in its Settings, Server-Config. Restart ComfyUI afterwards.",
+            );
+        }
+    }
+
     /// Whether the chosen address is on this computer's Tailscale adapter.
     fn is_tailscale(&self) -> bool {
         #[cfg(windows)]
@@ -451,5 +549,19 @@ mod tests {
         reopened.numbers[0] = String::new();
         reopened.save(data.path()).unwrap();
         assert!(!data.path().join(server_options::FILE).exists());
+
+        // The RAM fallback is on unless turned off, and only "off" is saved.
+        assert!(reopened.ram_fallback);
+        reopened.ram_fallback = false;
+        reopened.numbers[5] = "3".into();
+        reopened.save(data.path()).unwrap();
+        let saved = server_options::load(data.path()).unwrap();
+        assert_eq!(saved.ram_fallback, Some(false));
+        assert_eq!(saved.min_free_vram_gb, Some(3.0));
+        let mut again = ServerEditor::default();
+        again.load(data.path());
+        assert!(!again.ram_fallback);
+        again.numbers[5] = "300".into();
+        assert!(again.save(data.path()).is_err());
     }
 }

@@ -240,6 +240,19 @@ Select the mode that is on to go back to Images mode. `server_status` reports th
 
 To go the other way automatically, select **Unload local LLM models before each image job** in **Settings → Server**, or in **Server options** during setup. Before each image job, and when you switch to Images mode, Render Bridge then asks Ollama (`127.0.0.1:11434`) and LM Studio 0.4 or newer (`127.0.0.1:1234`) to unload the models they have loaded. They load a model again on the next chat, which takes a moment. A server that is not running, or that needs its own API token, is skipped. Set `UNLOAD_LOCAL_LLMS=1` in the environment for a server you start yourself.
 
+### Memory safety net
+
+Running out of GPU memory in the middle of a job wastes the job and can leave ComfyUI in a bad state. Render Bridge checks before each job, in **Settings → Server → Memory safety net**:
+
+1. It reads free GPU memory and free system RAM from ComfyUI. If the GPU has at least **Keep this much VRAM free** (2 GB by default), the job starts.
+2. If not, it asks Ollama, LM Studio, and ComfyUI to unload their models, and checks again for up to 10 seconds.
+3. If the GPU is still short, another program is using it. With **run the job partly in system RAM** on (the default), the job runs anyway, slower, as long as at least **Keep this much RAM free** (8 GB by default) of system RAM is free, and the agent is told why. Otherwise the job is refused before anything is queued, and the agent is told to ask you to free the GPU or switch to Local LLM Mode.
+4. If ComfyUI still runs out of memory during a job, Render Bridge frees memory and runs it once more. A second failure is reported.
+
+`server_status` shows the settings and the last check under `memory_safety`, and a background job's result says when it ran in system RAM. A VRAM floor of `0` turns the safety net off. Unloading here happens only when memory is short, even if **Unload local LLM models before each image job** is off.
+
+How much of a model ComfyUI keeps on the GPU is ComfyUI's own setting, chosen when it starts. **ComfyUI memory mode** in the same panel gives the flag to add: `--lowvram` keeps more of each model in system RAM, and `--reserve-vram 4` leaves 4 GB of the GPU for other apps such as a local LLM. `server_status` reports the mode ComfyUI runs with as `comfyui_memory_mode`. Running from system RAM is slower and puts more load on it: if the computer crashes with memory errors under heavy use, run a memory test before relying on it.
+
 An already managed local MCP endpoint can share Gaming Mode with the Windows tray. Set `PAUSE_FLAG` in the installed `settings.json` to the endpoint's absolute `gaming_mode.flag` path. In the installation data folder, set `mcp-port` to the existing port and create an empty `attach-only` file. The tray follows the listener and retains its Jobs and Gaming Mode controls. Use the credentials from the existing MCP endpoint to connect your agents.
 
 On Windows, you can enable tray Start and Stop for an attached local server. In the installation data folder, add `attached-mcp.json` with a numeric `port` matching `mcp-port` and an absolute `launcher` path to the server's existing `start_mcp_server.bat`. Keep this registration in the local installation. Start uses that launcher, which must bind the registered MCP port. Stop checks that the registered launcher owns the listener, then stops the MCP service on that port. ComfyUI keeps running. If you start this service at sign-in, use `RenderBridgeMonitor.exe --start-attached-if-enabled "<installation data directory>"` so it honors an explicit Stop.
@@ -282,7 +295,7 @@ The update check and every download (GitHub releases, Hugging Face, node packs) 
 
 - **Render Bridge server to ComfyUI.** The server only talks to a ComfyUI address on this computer (`127.0.0.1`, `::1` or `localhost`). It submits jobs, reads the queue, history and models, uploads inputs and fetches outputs. Every 15 seconds it checks whether ComfyUI is idle, and after `IDLE_UNLOAD_MIN` minutes (default 10, `0` turns it off) it asks ComfyUI to unload models.
 - **Desktop app to ComfyUI and the server.** While the panel or tray monitor is open, it checks the ComfyUI queue every 2 seconds and keeps a WebSocket open to ComfyUI for job progress. It reads the server's `/health`. It looks for ComfyUI on its usual local ports.
-- **Render Bridge server to local language model servers.** Only when you turn on **Unload local LLM models before each image job**: before each image job and when you switch to Images mode, it asks Ollama at `127.0.0.1:11434` and LM Studio at `127.0.0.1:1234` which models are loaded and asks them to unload those. Nothing else is sent.
+- **Render Bridge server to local language model servers.** When you turn on **Unload local LLM models before each image job**, before each image job and when you switch to Images mode, and when the memory safety net finds the GPU short, it asks Ollama at `127.0.0.1:11434` and LM Studio at `127.0.0.1:1234` which models are loaded and asks them to unload those. Nothing else is sent.
 - **Desktop app to Tailscale.** **Settings → Server** and setup's **Server options** run Tailscale's own `tailscale status --json` on this computer to show whether it is installed and signed in, and its address. **Sign in to Tailscale** runs `tailscale login`, and **Open Tailscale** opens its app. Render Bridge never changes Tailscale's settings.
 - **Agent tools can reach further through ComfyUI.** `run_workflow` sends the graph an agent supplies to ComfyUI. If that graph uses Partner (API) nodes or custom nodes that go online, ComfyUI makes those calls, not Render Bridge. The desktop workflow test run refuses such nodes.
 

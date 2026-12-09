@@ -64,6 +64,8 @@ SERVER_OPTION_LIMITS = {
     "queue_wait_max_min": ("QUEUE_WAIT_MAX_MIN", 240, 1, 10080),
     "download_link_days": ("DOWNLOAD_LINK_DAYS", 1, 0.01, 30),
     "upload_max_mb": ("UPLOAD_MAX_MB", 2048, 1, 65536),
+    "min_free_vram_gb": ("MIN_FREE_VRAM_GB", 2, 0, 256),
+    "min_free_ram_gb": ("MIN_FREE_RAM_GB", 8, 0, 1024),
 }
 # Private networks a saved network address may be on: home and office networks, and the
 # shared range Tailscale and other private overlay networks use.
@@ -94,7 +96,7 @@ def load_server_options(path: Path) -> dict[str, Any]:
         options = None
     if not isinstance(options, dict):
         raise SystemExit(f"The server options file is not a JSON object: {path}")
-    unknown = set(options) - set(SERVER_OPTION_LIMITS) - {"network_address", "unload_local_llms"}
+    unknown = set(options) - set(SERVER_OPTION_LIMITS) - {"network_address", "unload_local_llms", "ram_fallback"}
     if unknown:
         raise SystemExit(f"The server options file has unknown settings: {', '.join(sorted(unknown))}.")
     for name, (_variable, _default, low, high) in SERVER_OPTION_LIMITS.items():
@@ -108,8 +110,9 @@ def load_server_options(path: Path) -> dict[str, Any]:
             valid = False
         if not valid:
             raise SystemExit(f"Set {name} in the server options file to a number from {low} to {high}.")
-    if not isinstance(options.get("unload_local_llms", False), bool):
-        raise SystemExit("Set unload_local_llms in the server options file to true or false.")
+    for name in ("unload_local_llms", "ram_fallback"):
+        if not isinstance(options.get(name, False), bool):
+            raise SystemExit(f"Set {name} in the server options file to true or false.")
     address = options.get("network_address", "")
     if not isinstance(address, str) or (address and not private_network_address(address)):
         raise SystemExit("Set network_address in the server options file to a private IPv4 address "
@@ -165,6 +168,12 @@ LOCAL_LLM_MARK = "local-llm"
 GPU_MODES = ("images", "local-llm", "gaming")
 UPLOAD_SUBFOLDER = "uploads"
 UPLOAD_MAX_BYTES = int(float(server_option("upload_max_mb")) * 1024 * 1024)
+# The memory safety net: before each job, the GPU should have this much free. 0 turns it off.
+MIN_FREE_VRAM_BYTES = int(float(server_option("min_free_vram_gb")) * 2**30)
+# With too little free VRAM, a job may still run partly in system RAM while this much RAM is free.
+MIN_FREE_RAM_BYTES = int(float(server_option("min_free_ram_gb")) * 2**30)
+RAM_FALLBACK = (os.environ["RAM_FALLBACK"] == "1" if "RAM_FALLBACK" in os.environ
+                else SERVER_OPTIONS.get("ram_fallback", True))
 
 
 def is_loopback(host: str) -> bool:
@@ -652,6 +661,103 @@ async def unload(reason: str) -> dict[str, Any]:
     return await gpu_info()
 
 
+COMFY_MEMORY_FLAGS = ("--gpu-only", "--highvram", "--normalvram", "--lowvram", "--novram", "--cpu")
+
+
+async def comfy_memory_mode() -> str | None:
+    """How ComfyUI was started to use VRAM and system RAM, from its launch arguments."""
+    try:
+        argv = (await _http.get("/system_stats", timeout=5)).json().get("system", {}).get("argv", [])
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return None
+    if not isinstance(argv, list):
+        return None
+    flags = [str(a) for a in argv if str(a) in COMFY_MEMORY_FLAGS]
+    mode = flags[-1].removeprefix("--") if flags else "normal (automatic)"
+    for index, arg in enumerate(argv[:-1]):
+        if arg == "--reserve-vram":
+            mode += f", {argv[index + 1]} GB reserved"
+    return mode
+
+
+class _OutOfMemory(ToolError):
+    """ComfyUI ran out of GPU or system memory while running a prompt."""
+
+
+OOM_MARKERS = ("out of memory", "outofmemory", "allocation on device", "cuda error: out of memory",
+               "not enough memory", "defaultcpuallocator: can't allocate memory")
+
+
+def _is_out_of_memory(detail: Any) -> bool:
+    text = json.dumps(detail).lower() if not isinstance(detail, str) else detail.lower()
+    return any(marker in text for marker in OOM_MARKERS)
+
+
+async def memory_stats() -> dict[str, int] | None:
+    """Free and total VRAM of ComfyUI's first GPU, and free system RAM, in bytes. None when unknown or no GPU."""
+    try:
+        stats = (await _http.get("/system_stats", timeout=5)).json()
+        system = stats.get("system", {})
+        for device in stats.get("devices", []):
+            total = int(device.get("vram_total") or 0)
+            if total > 0 and str(device.get("type", "cuda")) != "cpu":
+                return {"vram_free": int(device.get("vram_free") or 0), "vram_total": total,
+                        "ram_free": int(system.get("ram_free") or 0)}
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def _gb(value: int) -> str:
+    return f"{value / 2**30:.1f} GB"
+
+
+async def free_memory(reason: str) -> None:
+    """Free the GPU for a job: local LLM servers' models first, then ComfyUI's cached models."""
+    unloaded = await free_local_llms()
+    try:
+        await _http.post("/free", json={"unload_models": True, "free_memory": True}, timeout=10)
+    except httpx.HTTPError:
+        pass
+    _state.update(models_loaded=False, last_unload=time.time(), last_unload_reason=reason)
+    log(f"Freed memory ({reason}){': ' + ', '.join(unloaded) if unloaded else ''}")
+
+
+async def make_room() -> str | None:
+    """The memory safety net, run before each job.
+
+    When free VRAM is below MIN_FREE_VRAM_GB it frees memory and checks again for up to 10 seconds. If the GPU is
+    still short, the job runs partly in system RAM (slower) when RAM_FALLBACK is on and enough RAM is free;
+    otherwise it is refused. Returns a note for the agent when the job falls back to RAM.
+    """
+    if MIN_FREE_VRAM_BYTES <= 0:
+        return None
+    stats = await memory_stats()
+    if stats is None or stats["vram_free"] >= MIN_FREE_VRAM_BYTES:
+        return None
+    log(f"Only {_gb(stats['vram_free'])} of VRAM free, below {_gb(MIN_FREE_VRAM_BYTES)}: freeing memory.")
+    await free_memory("low VRAM before a job")
+    for _ in range(5):
+        await asyncio.sleep(2)
+        stats = await memory_stats() or stats
+        if stats["vram_free"] >= MIN_FREE_VRAM_BYTES:
+            _state["last_memory_check"] = f"Freed memory: {_gb(stats['vram_free'])} of VRAM free."
+            return None
+    short = (f"Only {_gb(stats['vram_free'])} of {_gb(stats['vram_total'])} VRAM is free after unloading models, "
+             f"below the {_gb(MIN_FREE_VRAM_BYTES)} safety floor. Another program is using the GPU.")
+    if RAM_FALLBACK and stats["ram_free"] >= MIN_FREE_RAM_BYTES:
+        note = (f"{short} The job runs with part of the model in system RAM ({_gb(stats['ram_free'])} free), "
+                "so it is slower than usual.")
+        _state["last_memory_check"] = note
+        log(note)
+        return note
+    _state["last_memory_check"] = short
+    ram = (f" System RAM is also low ({_gb(stats['ram_free'])} free, below {_gb(MIN_FREE_RAM_BYTES)})."
+           if RAM_FALLBACK else "")
+    raise ToolError(f"{short}{ram} Nothing was queued. Ask the user to close the program using the GPU, or "
+                    "switch Render Bridge to Local LLM Mode while the GPU is busy, then retry.")
+
+
 async def gpu_info() -> dict[str, Any]:
     try:
         dev = (await _http.get("/system_stats", timeout=5)).json().get("devices", [{}])[0]
@@ -781,6 +887,9 @@ def lifecycle_status() -> dict[str, Any]:
         "gaming_mode_since": since,
         "gpu_mode": gpu_mode(),
         "unload_local_llms_before_jobs": UNLOAD_LOCAL_LLMS,
+        "memory_safety": {"min_free_vram_gb": MIN_FREE_VRAM_BYTES / 2**30, "ram_fallback": RAM_FALLBACK,
+                          "min_free_ram_gb": MIN_FREE_RAM_BYTES / 2**30,
+                          "last_check": _state.get("last_memory_check")},
         "network_address": NETWORK_ADDRESS or None,
         "network_listening": _state.get("network_listening"),
     }
@@ -1241,7 +1350,19 @@ async def queue_and_wait(graph: dict[str, Any], timeout_s: int = DEFAULT_TIMEOUT
     await ensure_comfy()
     mark_activity()
     try:
-        return await _queue_and_wait(graph, timeout_s)
+        try:
+            return await _queue_and_wait(graph, timeout_s)
+        except _OutOfMemory as error:
+            if MIN_FREE_VRAM_BYTES <= 0:
+                raise
+            # One retry after freeing memory; a second failure is reported as it is.
+            log(f"{error} Freeing memory and retrying once.")
+            await free_memory("out of memory during a job")
+            await asyncio.sleep(3)
+            job = _current_job.get()
+            if job is not None:
+                job["memory"] = "ComfyUI ran out of memory; Render Bridge freed memory and retried once."
+            return await _queue_and_wait(graph, timeout_s)
     finally:
         mark_activity()  # idle timer starts when the job ends
 
@@ -1251,8 +1372,11 @@ async def _queue_and_wait(graph: dict[str, Any], timeout_s: int) -> tuple[str, d
         raise ToolError(paused_message())
     if UNLOAD_LOCAL_LLMS:
         await free_local_llms()
+    memory_note = await make_room()
     t0 = time.time()
     job = _current_job.get()
+    if job is not None and memory_note:
+        job["memory"] = memory_note
     if job is not None:
         if job["status"] != "running":
             raise asyncio.CancelledError
@@ -1314,7 +1438,8 @@ async def _queue_and_wait(graph: dict[str, Any], timeout_s: int) -> tuple[str, d
                 if status.get("status_str") == "error":
                     msgs = [m for m in status.get("messages", []) if m and m[0] == "execution_error"]
                     detail = msgs[0][1] if msgs else status
-                    raise ToolError(f"ComfyUI execution error: {json.dumps(detail)[:2000]}")
+                    error = _OutOfMemory if _is_out_of_memory(detail) else ToolError
+                    raise error(f"ComfyUI execution error: {json.dumps(detail)[:2000]}")
                 if status.get("completed", True):
                     return prompt_id, entry, time.time() - (started or t0)
             await asyncio.sleep(0.5)
@@ -3127,6 +3252,7 @@ async def server_status() -> str:
         q = (await _http.get("/queue", timeout=5)).json()
         out["queue"] = {"running": len(q.get("queue_running", [])), "pending": len(q.get("queue_pending", []))}
         out.update(await gpu_info())
+        out["comfyui_memory_mode"] = await comfy_memory_mode()
     else:
         out["models_loaded"] = False
         out["note"] = "ComfyUI is unavailable. Start the backend separately."
@@ -4201,6 +4327,8 @@ def _job_public(job: dict[str, Any]) -> dict[str, Any]:
         result["recovered"] = True
     if job.get("gpu"):
         result["gpu"] = job["gpu"]
+    if job.get("memory"):
+        result["memory"] = job["memory"]
     if job["status"] == "cancel_unknown":
         result["note"] = "ComfyUI might still be running this work. Check its queue or try cancellation again."
     return result

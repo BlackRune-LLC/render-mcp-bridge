@@ -31,7 +31,8 @@ class LoadServerOptionsTests(unittest.TestCase):
 
     def test_accepts_valid_options_and_private_addresses(self):
         for address in ("", "192.168.1.20", "10.0.0.5", "172.20.3.4", "100.101.102.103"):
-            options = {"idle_unload_min": 0, "upload_max_mb": 512, "network_address": address}
+            options = {"idle_unload_min": 0, "upload_max_mb": 512, "network_address": address,
+                       "min_free_vram_gb": 3, "min_free_ram_gb": 0, "ram_fallback": False}
             self.assertEqual(self.load(options), options)
 
     def test_refuses_unknown_out_of_range_and_public_values(self):
@@ -46,6 +47,8 @@ class LoadServerOptionsTests(unittest.TestCase):
             {"network_address": "127.0.0.1"},
             {"network_address": "fd00::1"},
             {"network_address": 5},
+            {"min_free_vram_gb": 300},
+            {"ram_fallback": "yes"},
             {"job_timeout_min": 10 ** 400},
             [],
         ):
