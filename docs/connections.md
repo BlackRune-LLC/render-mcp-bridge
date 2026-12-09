@@ -114,6 +114,67 @@ Use the same MCP address and bearer value with the fields below. Merge the entry
 
 Open a fresh session if the client needs to reload its settings, then call `server_status`. If a client requires HTTPS, use the private HTTPS setup below.
 
+## Local and subscription model apps
+
+Apps that run language models on this computer can use Render Bridge's tools too. In the app, open **Connect**, choose **Model apps**, and choose the app: Connect shows its steps and a configuration to copy with this installation's address. The configuration never contains the token: paste the contents of the private token file where the steps say, and keep it out of anything you share. Choose a model that supports tool calling. Local models plan tool calls more slowly than hosted ones, so start with `server_status` and a small render. If the language model and ComfyUI share one GPU, see [Share the GPU with local language models](../README.md#share-the-gpu-with-local-language-models).
+
+### LM Studio
+
+Use LM Studio 0.3.17 or newer. In the right sidebar, open **Program**, choose **Install**, then **Edit mcp.json**, and add this entry inside `mcpServers`. LM Studio asks before each tool call. [LM Studio MCP](https://lmstudio.ai/docs/app/mcp)
+
+```json
+"render-bridge": {
+  "url": "http://127.0.0.1:8189/mcp",
+  "headers": { "Authorization": "Bearer PASTE_TOKEN_HERE" }
+}
+```
+
+### OpenCode with Ollama or another local server
+
+OpenCode is a coding agent that can use Ollama's models. This is the OpenCode 2 configuration, saved as `opencode.json` in `.config\opencode` in your user profile. Set `RENDER_BRIDGE_TOKEN` in your user environment to the token, then start OpenCode from a new terminal and pick a model with `/models`. For LM Studio, vLLM, llama.cpp, or another OpenAI-style server, add it as a provider with that server's address ending in `/v1` instead of Ollama. [OpenCode providers](https://opencode.ai/docs/providers/) · [OpenCode MCP servers](https://opencode.ai/docs/mcp-servers/)
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "ollama": { "settings": { "baseURL": "http://127.0.0.1:11434/v1" } }
+  },
+  "mcp": {
+    "servers": {
+      "render-bridge": {
+        "type": "remote",
+        "url": "http://127.0.0.1:8189/mcp",
+        "headers": { "Authorization": "Bearer {env:RENDER_BRIDGE_TOKEN}" },
+        "oauth": false
+      }
+    }
+  }
+}
+```
+
+### Open WebUI
+
+Use Open WebUI 0.6.32 or newer, as an administrator. Open **Settings → Integrations** (**External Tools** in older versions), add a connector of type **MCP (Streamable HTTP)**, enter the MCP address, choose **Bearer**, and paste the token as the key. In a chat, turn Render Bridge on under **Tools**. If Open WebUI runs in Docker, `127.0.0.1` is the container itself: turn on network access below and use the **Network MCP endpoint**. [Open WebUI MCP](https://docs.openwebui.com/features/mcp)
+
+### Claude Desktop
+
+Claude Desktop reaches a server on this computer through the `mcp-remote` bridge, which needs Node.js 18 or newer. Open **Settings → Developer → Edit Config**, add this entry inside `mcpServers`, replace the placeholder, and restart Claude Desktop fully. The header has no space after the colon because Claude Desktop on Windows does not keep spaces inside arguments. [Connect local servers](https://modelcontextprotocol.io/docs/develop/connect-local-servers) · [mcp-remote](https://github.com/geelen/mcp-remote)
+
+```json
+"render-bridge": {
+  "command": "npx",
+  "args": ["-y", "mcp-remote", "http://127.0.0.1:8189/mcp", "--transport", "http-only",
+           "--allow-http", "--header", "Authorization:${RENDER_BRIDGE_AUTH}"],
+  "env": { "RENDER_BRIDGE_AUTH": "Bearer PASTE_TOKEN_HERE" }
+}
+```
+
+### Subscription plans
+
+- **Claude Code** signed in with a Claude plan and **Codex** signed in with a ChatGPT plan use the same configuration as with an API key: see [Claude Code](#claude-code) and [Codex](#codex).
+- **Claude Desktop** uses your Claude plan through the entry above.
+- **Custom connectors in claude.ai and ChatGPT** connect from those companies' servers, so they cannot reach `127.0.0.1` or a private address. They need a public HTTPS address, which Render Bridge does not provide. Use one of the apps above instead.
+
 ## Connect from another device
 
 Choose a LAN or private VPN route to Render Bridge from the environment running the client. Keep ComfyUI's backend API, usually on port 8188, on the render host.
@@ -123,6 +184,16 @@ Choose a LAN or private VPN route to Render Bridge from the environment running 
 On Windows, open **Settings → Server** (or **Server options** in setup), select **Let agents on other devices connect**, and choose one of this computer's private addresses: a home or office network address such as `192.168.x.x` or `10.x.x.x`, or a Tailscale `100.x.x.x` address. Setup picks the Tailscale address when there is one, and the list marks it. Save, then stop and start the server. **Connect** shows the **Network MCP endpoint**, under **This computer** and **Another device**, such as `http://192.168.1.20:8189/mcp`. Give the client that address and the same bearer token. Signed file links then use the network address first, so they work on both devices.
 
 The server keeps listening on `127.0.0.1` too, and every request still needs the token. If this computer does not have the saved address when the server starts, for example before Wi-Fi or Tailscale connects at sign-in, the server serves this computer at once and keeps trying the address, every 2 seconds for a minute and every 30 seconds after that. `server_status` reports `network_listening`, and signed links leave out the network address until it works. To keep a home network address from changing, reserve it for this computer in your router. Requests on a home or office network are not encrypted, so use one you trust, or a Tailscale address, which encrypts the connection. Other `100.x.x.x` addresses, which some internet providers use, are not Tailscale and get the same caution. If Windows asks whether Python may use the network, allow private networks only. Public addresses are refused.
+
+### Tailscale
+
+Tailscale is a free private network for your own devices. Each device signs in with the same account and gets a `100.x.x.x` address, and traffic between them is encrypted, so an agent on your laptop can reach this computer from home, work, or a phone hotspot. [Tailscale on Windows](https://tailscale.com/kb/1022/install-windows)
+
+1. On this computer, open **Settings → Server** (or **Server options** in setup). The **Tailscale** section shows whether it is installed and connected.
+2. If it is not installed, select **Install Tailscale** and approve the administrator prompt, or use **Download from tailscale.com**.
+3. Select **Sign in to Tailscale** and sign in in your browser, then **Check again**. If Tailscale is installed but off, select **Open Tailscale** and connect it.
+4. Select **Use the Tailscale address**, save, and stop and start the server.
+5. On the other device, install Tailscale and sign in with the same account. Give its agent the **Network MCP endpoint** from **Connect**, such as `http://100.101.102.103:8189/mcp`, and the token.
 
 ### SSH tunnel for one device
 

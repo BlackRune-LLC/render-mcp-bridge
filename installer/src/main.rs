@@ -16,6 +16,7 @@ mod icons;
 mod job_progress;
 mod jobs;
 mod jobs_panel;
+mod model_apps;
 mod model_download;
 mod model_library;
 mod model_ui;
@@ -34,6 +35,8 @@ mod setup;
 mod shortcuts;
 #[cfg(windows)]
 mod startup;
+#[cfg(windows)]
+mod tailscale;
 mod theme;
 #[cfg(windows)]
 mod theme_ui;
@@ -1156,6 +1159,8 @@ enum ConnectTarget {
 enum ConnectClient {
     Codex,
     Claude,
+    /// LM Studio, OpenCode, Open WebUI, or Claude Desktop.
+    Apps,
     #[default]
     Other,
 }
@@ -1165,12 +1170,15 @@ impl ConnectClient {
         match self {
             Self::Codex => Some(Client::Codex),
             Self::Claude => Some(Client::Claude),
-            Self::Other => None,
+            Self::Apps | Self::Other => None,
         }
     }
 
     fn label(self) -> &'static str {
-        self.verifier().map_or("Any agent", Client::label)
+        match self {
+            Self::Apps => "Model apps",
+            _ => self.verifier().map_or("Any agent", Client::label),
+        }
     }
 
     fn guide(self) -> &'static str {
@@ -1180,6 +1188,9 @@ impl ConnectClient {
             }
             Self::Claude => {
                 guide_url!("docs/connections.md#claude-code")
+            }
+            Self::Apps => {
+                guide_url!("docs/connections.md#local-and-subscription-model-apps")
             }
             Self::Other => CLIENT_GUIDE,
         }
@@ -1288,6 +1299,7 @@ struct Installer {
     copied: Option<&'static str>,
     connect_target: ConnectTarget,
     connect_client: ConnectClient,
+    connect_app: model_apps::ModelApp,
     connect_profile: String,
     confirm_rotation: bool,
     rotation_message: Option<String>,
@@ -1370,6 +1382,7 @@ impl Installer {
             copied: None,
             connect_target: ConnectTarget::default(),
             connect_client: ConnectClient::default(),
+            connect_app: model_apps::ModelApp::default(),
             connect_profile: String::new(),
             confirm_rotation: false,
             rotation_message: None,
@@ -2035,7 +2048,7 @@ impl Installer {
         }
     }
 
-    fn change_gaming_mode(&mut self, ctx: &egui::Context, enabled: bool) {
+    fn change_gaming_mode(&mut self, ctx: &egui::Context, mode: GpuMode) {
         if self.controls.as_ref().is_some_and(|controls| {
             controls
                 .data_dir
@@ -2059,24 +2072,26 @@ impl Installer {
             return;
         };
         self.gaming_error = None;
-        self.progress = "Updating Gaming Mode…".into();
+        self.progress = format!("Switching to {}…", mode.name());
         let ctx = ctx.clone();
         let (sender, receiver) = mpsc::channel();
         let result = thread::Builder::new()
             .name("render-bridge-gaming-mode".into())
             .spawn(move || {
-                let state = if enabled { "on" } else { "off" };
                 let succeeded = setup::quiet_command(setup::venv_python(&installed.app_dir))
                     .arg(installed.app_dir.join("setup_render_bridge.py"))
                     .args(["--data-dir"])
                     .arg(&installed.data_dir)
-                    .args(["gaming-mode", state])
+                    .args(["gpu-mode", mode.argument()])
                     .env("PAUSE_FLAG", &installed.pause_flag)
                     .current_dir(&installed.app_dir)
                     .status()
                     .is_ok_and(|status| status.success());
                 let result = succeeded.then_some(()).ok_or_else(|| {
-                    "Could not change Gaming Mode. Check the installation and try again.".into()
+                    format!(
+                        "Could not switch to {}. Check the installation and try again.",
+                        mode.name()
+                    )
                 });
                 let _ = sender.send(Event::GamingModeChanged(result));
                 ctx.request_repaint();
@@ -2938,6 +2953,56 @@ impl Installer {
         }
     }
 
+    /// Steps and a configuration to paste for an app that runs local models,
+    /// or Claude Desktop.
+    fn model_app_fields(&mut self, ui: &mut Ui, installed: &Installed) {
+        caption(
+            ui,
+            "Apps that run language models on this computer, or Claude Desktop, use Render Bridge's tools too. Choose the app:",
+        );
+        ui.horizontal_wrapped(|ui| {
+            for app in model_apps::ALL {
+                if ui
+                    .selectable_label(self.connect_app == app, app.label())
+                    .clicked()
+                {
+                    self.connect_app = app;
+                    self.copied = None;
+                }
+            }
+        });
+        let app = self.connect_app;
+        for (index, step) in app.steps().iter().enumerate() {
+            caption(ui, &format!("{}. {step}", index + 1));
+        }
+        let config = app.config(&installed.mcp_url);
+        if app == model_apps::ModelApp::OpenWebUi {
+            if connect_copy_row(ui, "Connector address", "Copy address", &config) {
+                self.copied = Some("Connector address copied.");
+            }
+        } else {
+            field_label(ui, "Configuration");
+            ui.add(
+                egui::TextEdit::multiline(&mut config.as_str())
+                    .code_editor()
+                    .desired_width(f32::INFINITY)
+                    .desired_rows(4),
+            );
+            if secondary(ui, "Copy configuration", true).clicked() {
+                ui.ctx().copy_text(config);
+                self.copied = Some("Configuration copied. Supply the token as the steps say.");
+            }
+        }
+        ui.hyperlink_to(
+            format!("{} guide", app.label()),
+            format!("{}#{}", guide_url!("docs/connections.md"), app.anchor()),
+        );
+        caption(
+            ui,
+            "Local models are slower to plan tool calls than hosted ones. If the GPU is shared, see Local LLM Mode under Jobs, and the unload option in Settings, Server.",
+        );
+    }
+
     fn installed_client_fields(&mut self, ui: &mut Ui, installed: &Installed, idle: bool) {
         card(ui, |ui| {
             theme::heading(ui, "MCP client", 18.0);
@@ -2945,6 +3010,7 @@ impl Installer {
                 for client in [
                     ConnectClient::Codex,
                     ConnectClient::Claude,
+                    ConnectClient::Apps,
                     ConnectClient::Other,
                 ] {
                     if connect_option(
@@ -2976,11 +3042,20 @@ impl Installer {
                     });
                 });
             }
-            if self.connect_client == ConnectClient::Other {
-                caption(
+            match self.connect_client {
+                ConnectClient::Codex => caption(
+                    ui,
+                    "Codex signed in with a ChatGPT plan uses the same setup as with an API key.",
+                ),
+                ConnectClient::Claude => caption(
+                    ui,
+                    "Claude Code signed in with a Claude plan uses the same setup as with an API key.",
+                ),
+                ConnectClient::Apps => self.model_app_fields(ui, installed),
+                ConnectClient::Other => caption(
                     ui,
                     "Use OpenCode, Gemini CLI, Antigravity, or another agent with authenticated Streamable HTTP.",
-                );
+                ),
             }
             ui.horizontal_wrapped(|ui| {
                 self.copied = copy_agent_prompt(ui, Some(installed), self.connect_client, true)
@@ -3625,10 +3700,15 @@ impl Installer {
     }
 
     fn show_gaming_mode(&mut self, ui: &mut Ui, installed: &Installed) {
-        if let Some(on) = gaming_mode(installed) {
-            if gaming_mode_button(ui, on, self.worker.is_none()).clicked() {
-                self.change_gaming_mode(ui.ctx(), !on);
+        if let Some(mode) = gpu_mode(installed) {
+            let idle = self.worker.is_none();
+            if let Some(next) = ui
+                .horizontal_wrapped(|ui| gpu_mode_buttons(ui, mode, idle))
+                .inner
+            {
+                self.change_gaming_mode(ui.ctx(), next);
             }
+            caption(ui, gpu_mode_caption(mode));
         } else {
             status(
                 ui,
@@ -3890,10 +3970,10 @@ impl Installer {
 
     fn job_gaming_action(&mut self, ui: &mut Ui, idle: bool) {
         if let Some(installed) = &self.installed {
-            match gaming_mode(installed) {
-                Some(on) => {
-                    if gaming_mode_button(ui, on, idle).clicked() {
-                        self.change_gaming_mode(ui.ctx(), !on);
+            match gpu_mode(installed) {
+                Some(mode) => {
+                    if let Some(next) = gpu_mode_buttons(ui, mode, idle) {
+                        self.change_gaming_mode(ui.ctx(), next);
                     }
                 }
                 None => {
@@ -4450,6 +4530,38 @@ fn bridge_status(code: &str) -> (&'static str, bool) {
     }
 }
 
+/// The Gaming Mode and Local LLM Mode switches. Returns the mode to switch to.
+fn gpu_mode_buttons(ui: &mut Ui, mode: GpuMode, enabled: bool) -> Option<GpuMode> {
+    let mut next = None;
+    if local_llm_button(ui, mode == GpuMode::LocalLlm, enabled).clicked() {
+        next = Some(gpu_mode_buttons_target(mode, GpuMode::LocalLlm));
+    }
+    if gaming_mode_button(ui, mode == GpuMode::Gaming, enabled).clicked() {
+        next = Some(gpu_mode_buttons_target(mode, GpuMode::Gaming));
+    }
+    next
+}
+
+/// Clicking a mode's button turns it on, or back to Images mode when it is on.
+fn gpu_mode_buttons_target(current: GpuMode, clicked: GpuMode) -> GpuMode {
+    if current == clicked {
+        GpuMode::Images
+    } else {
+        clicked
+    }
+}
+
+fn gpu_mode_caption(mode: GpuMode) -> &'static str {
+    match mode {
+        GpuMode::Images => "Images mode: agents can start image, video, and 3D jobs.",
+        GpuMode::LocalLlm => {
+            "Local LLM Mode: the GPU is kept for local language models. New image jobs wait until you switch it off."
+        }
+        GpuMode::Gaming => "Gaming Mode: new GPU jobs from agents wait until you switch it off.",
+    }
+}
+
+/// Whether new GPU work is paused, by Gaming Mode or Local LLM Mode.
 fn gaming_mode(installed: &Installed) -> Option<bool> {
     installed.pause_flag.try_exists().ok()
 }
@@ -4966,29 +5078,121 @@ fn server_state(ui: &mut Ui, online: bool, owned: bool, compact: bool) {
         });
 }
 
+/// What the GPU is for: image jobs, local language models, or games.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GpuMode {
+    Images,
+    LocalLlm,
+    Gaming,
+}
+
+impl GpuMode {
+    fn argument(self) -> &'static str {
+        match self {
+            Self::Images => "images",
+            Self::LocalLlm => "local-llm",
+            Self::Gaming => "gaming",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Images => "Images mode",
+            Self::LocalLlm => "Local LLM Mode",
+            Self::Gaming => "Gaming Mode",
+        }
+    }
+}
+
+/// The GPU mode the installation's pause flag records. The flag's second line
+/// names Local LLM Mode; a flag without one is Gaming Mode.
+pub(crate) fn gpu_mode(installed: &Installed) -> Option<GpuMode> {
+    use std::io::Read;
+    let file = match std::fs::File::open(&installed.pause_flag) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Some(GpuMode::Images);
+        }
+        Err(_) => return None,
+    };
+    let mut text = String::new();
+    file.take(4096).read_to_string(&mut text).ok()?;
+    Some(paused_mode(&text))
+}
+
+/// The paused mode a pause flag's text names.
+fn paused_mode(text: &str) -> GpuMode {
+    let local_llm = text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .nth(1)
+        .is_some_and(|line| line.trim() == "local-llm");
+    if local_llm {
+        GpuMode::LocalLlm
+    } else {
+        GpuMode::Gaming
+    }
+}
+
 fn gaming_mode_button(ui: &mut Ui, on: bool, enabled: bool) -> egui::Response {
+    let (response, ink) = mode_button(ui, "Gaming Mode", on, enabled);
+    let hint = if on {
+        "Allow agents to start GPU jobs again"
+    } else {
+        "Pause new GPU jobs from agents"
+    };
+    if ui.is_rect_visible(response.rect) {
+        gamepad_icon(ui, &response, ink);
+    }
+    response.on_hover_text(hint)
+}
+
+/// Keep the GPU for local language models: pause new image work and unload
+/// ComfyUI's models, like Gaming Mode.
+fn local_llm_button(ui: &mut Ui, on: bool, enabled: bool) -> egui::Response {
+    let (response, ink) = mode_button(ui, "Local LLM Mode", on, enabled);
+    if ui.is_rect_visible(response.rect) {
+        let origin = response.rect.left_center() + egui::vec2(11.0, -6.0);
+        let point = |x, y| origin + egui::vec2(x, y);
+        let stroke = Stroke::new(1.35_f32, ink);
+        let painter = ui.painter();
+        painter.rect_stroke(
+            egui::Rect::from_min_max(point(1.0, 0.5), point(17.0, 9.5)),
+            3,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        painter.line_segment([point(5.0, 9.5), point(3.5, 12.5)], stroke);
+        painter.line_segment([point(3.5, 12.5), point(8.0, 9.5)], stroke);
+        for x in [5.5, 9.0, 12.5] {
+            painter.circle_filled(point(x, 5.0), 0.85, ink);
+        }
+    }
+    response.on_hover_text(if on {
+        "Give the GPU back to image jobs"
+    } else {
+        "Keep the GPU for local language models: pause new image jobs and unload ComfyUI's models"
+    })
+}
+
+/// A switch-style button with room for a 26-point icon at its left. Returns
+/// the response and the icon's color.
+fn mode_button(ui: &mut Ui, name: &str, on: bool, enabled: bool) -> (egui::Response, Color32) {
     let ctx = ui.ctx();
-    let (label, fill, ink, border, hint) = if on {
+    let label = format!("{name} · {}", if on { "On" } else { "Off" });
+    let (fill, ink, border) = if on {
         let fill = theme::color(ctx, GREEN);
-        (
-            "Gaming Mode · On",
-            fill,
-            theme::on_fill(fill),
-            fill,
-            "Allow agents to start GPU jobs again",
-        )
+        (fill, theme::on_fill(fill), fill)
     } else {
         (
-            "Gaming Mode · Off",
             Color32::TRANSPARENT,
             theme::color(ctx, MUTED),
             theme::color(ctx, LINE).gamma_multiply(0.65),
-            "Pause new GPU jobs from agents",
         )
     };
     let mut text = egui::text::LayoutJob::default();
     text.append(
-        label,
+        &label,
         26.0,
         egui::TextFormat {
             font_id: egui::FontId::proportional(14.0),
@@ -5009,14 +5213,20 @@ fn gaming_mode_button(ui: &mut Ui, on: bool, enabled: bool) -> egui::Response {
             )
         })
         .inner;
-    if ui.is_rect_visible(response.rect) {
-        let origin = response.rect.left_center() + egui::vec2(11.0, -6.0);
-        let point = |x, y| origin + egui::vec2(x, y);
-        let ink = if enabled {
+    (
+        response,
+        if enabled {
             ink
         } else {
             ink.gamma_multiply(0.6)
-        };
+        },
+    )
+}
+
+fn gamepad_icon(ui: &Ui, response: &egui::Response, ink: Color32) {
+    {
+        let origin = response.rect.left_center() + egui::vec2(11.0, -6.0);
+        let point = |x, y| origin + egui::vec2(x, y);
         let stroke = Stroke::new(1.35_f32, ink);
         let painter = ui.painter();
         let outline = [
@@ -5046,7 +5256,6 @@ fn gaming_mode_button(ui: &mut Ui, on: bool, enabled: bool) -> egui::Response {
         painter.circle_filled(point(11.9, 4.5), 0.85, ink);
         painter.circle_filled(point(14.5, 6.3), 0.85, ink);
     }
-    response.on_hover_text(hint)
 }
 
 fn model_paths(folder: &Path) -> String {
@@ -5294,6 +5503,33 @@ fn startup_setting(mode: &LaunchMode) -> Option<StartupSetting> {
 mod launch_tests {
     use super::*;
     use std::ffi::OsString;
+
+    #[test]
+    fn pause_flag_names_local_llm_or_gaming_mode() {
+        assert_eq!(paused_mode("2026-12-08T10:00:00Z\n"), GpuMode::Gaming);
+        assert_eq!(paused_mode(""), GpuMode::Gaming);
+        assert_eq!(
+            paused_mode("\u{feff}2026-12-08T10:00:00Z\r\nlocal-llm\r\n"),
+            GpuMode::LocalLlm
+        );
+        assert_eq!(
+            paused_mode("2026-12-08T10:00:00Z\nsomething\n"),
+            GpuMode::Gaming
+        );
+        let target = gpu_mode_buttons_target;
+        assert_eq!(
+            target(GpuMode::Images, GpuMode::LocalLlm),
+            GpuMode::LocalLlm
+        );
+        assert_eq!(
+            target(GpuMode::LocalLlm, GpuMode::LocalLlm),
+            GpuMode::Images
+        );
+        assert_eq!(
+            target(GpuMode::Gaming, GpuMode::LocalLlm),
+            GpuMode::LocalLlm
+        );
+    }
 
     #[test]
     fn attached_connect_copies_the_generic_agent_prompt() {

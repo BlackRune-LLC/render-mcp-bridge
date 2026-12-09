@@ -653,6 +653,8 @@ def main(argv: list[str] | None = None) -> int:
     gaming = commands.add_parser("gaming-mode", help="Pause or resume work through the configured server.")
     gaming.add_argument("state", choices=("on", "off", "status", "toggle"))
     gaming.add_argument("--wait", action="store_true", help="Keep the shortcut's terminal open until Enter.")
+    gpu = commands.add_parser("gpu-mode", help="Choose what the GPU is for: images, local-llm, or gaming.")
+    gpu.add_argument("mode", choices=("images", "local-llm", "gaming", "status"))
     args = parser.parse_args(argv)
     if sys.version_info < MINIMUM_PYTHON:
         print("Render Bridge setup requires Python 3.11 or newer.", file=sys.stderr)
@@ -666,7 +668,8 @@ def main(argv: list[str] | None = None) -> int:
                 print("Stop Render Bridge, then run rotate-token --confirm. Existing clients must reconnect.")
                 return 1
             return launch(settings_path, ["rotate-token"])
-        server_args = ["gaming-mode", args.state] if args.command == "gaming-mode" else []
+        server_args = (["gaming-mode", args.state] if args.command == "gaming-mode"
+                       else ["gpu-mode", args.mode] if args.command == "gpu-mode" else [])
         result = launch(settings_path, server_args)
         if args.command == "gaming-mode" and args.wait and sys.stdin.isatty():
             try:

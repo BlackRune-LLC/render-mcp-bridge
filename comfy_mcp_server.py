@@ -94,7 +94,7 @@ def load_server_options(path: Path) -> dict[str, Any]:
         options = None
     if not isinstance(options, dict):
         raise SystemExit(f"The server options file is not a JSON object: {path}")
-    unknown = set(options) - set(SERVER_OPTION_LIMITS) - {"network_address"}
+    unknown = set(options) - set(SERVER_OPTION_LIMITS) - {"network_address", "unload_local_llms"}
     if unknown:
         raise SystemExit(f"The server options file has unknown settings: {', '.join(sorted(unknown))}.")
     for name, (_variable, _default, low, high) in SERVER_OPTION_LIMITS.items():
@@ -108,6 +108,8 @@ def load_server_options(path: Path) -> dict[str, Any]:
             valid = False
         if not valid:
             raise SystemExit(f"Set {name} in the server options file to a number from {low} to {high}.")
+    if not isinstance(options.get("unload_local_llms", False), bool):
+        raise SystemExit("Set unload_local_llms in the server options file to true or false.")
     address = options.get("network_address", "")
     if not isinstance(address, str) or (address and not private_network_address(address)):
         raise SystemExit("Set network_address in the server options file to a private IPv4 address "
@@ -123,6 +125,11 @@ def server_option(name: str) -> str:
     return os.environ.get(variable) or str(SERVER_OPTIONS.get(name, default))
 
 
+# Ask local LLM servers on this computer to unload their models before each image job.
+UNLOAD_LOCAL_LLMS = (os.environ["UNLOAD_LOCAL_LLMS"] == "1" if "UNLOAD_LOCAL_LLMS" in os.environ
+                     else SERVER_OPTIONS.get("unload_local_llms", False))
+OLLAMA_URL = "http://127.0.0.1:11434"
+LM_STUDIO_URL = "http://127.0.0.1:1234"
 NETWORK_ADDRESS = "" if "MCP_HOST" in os.environ else SERVER_OPTIONS.get("network_address", "")
 MCP_HOSTS = [host.strip() for host in os.environ.get("MCP_HOST", "127.0.0.1").split(",") if host.strip()]
 if NETWORK_ADDRESS:
@@ -150,6 +157,12 @@ IDLE_UNLOAD_S = float(server_option("idle_unload_min")) * 60
 COMFY_BUSY_WAIT_S = float(os.environ.get("COMFY_BUSY_WAIT_S", "60"))
 PAUSE_FLAG = Path(os.environ.get("PAUSE_FLAG", DATA_DIR / "gaming_mode.flag")).expanduser()
 PAUSED_MSG = "Gaming mode is on. Render Bridge is not accepting new GPU work. Retry when gaming mode is off."
+LOCAL_LLM_MSG = ("Local LLM mode is on: the GPU is kept for local language models, so Render Bridge is not "
+                 "accepting new image work. Ask the user to switch Render Bridge to Images mode, then retry.")
+# The second line of the pause flag names the mode that set it. A flag without
+# one, such as one made by an older version or another tool, is Gaming Mode.
+LOCAL_LLM_MARK = "local-llm"
+GPU_MODES = ("images", "local-llm", "gaming")
 UPLOAD_SUBFOLDER = "uploads"
 UPLOAD_MAX_BYTES = int(float(server_option("upload_max_mb")) * 1024 * 1024)
 
@@ -561,19 +574,38 @@ async def comfy_listening() -> bool:
     return True
 
 
-def paused_since() -> str | None:
-    """When gaming mode was switched on, or None when the server is not paused."""
+def _pause_lines() -> list[str] | None:
     try:
-        return PAUSE_FLAG.read_text(encoding="utf-8-sig").strip() or "unknown"
+        return PAUSE_FLAG.read_text(encoding="utf-8-sig").splitlines()[:2]
     except FileNotFoundError:
         return None
-    except OSError:
-        return "unknown"
+    except (OSError, UnicodeDecodeError):
+        return []
+
+
+def paused_since() -> str | None:
+    """When the GPU was set aside, or None when the server is not paused."""
+    lines = _pause_lines()
+    if lines is None:
+        return None
+    return (lines[0].strip() if lines else "") or "unknown"
+
+
+def gpu_mode() -> str:
+    """images, local-llm, or gaming."""
+    lines = _pause_lines()
+    if lines is None:
+        return "images"
+    return "local-llm" if len(lines) > 1 and lines[1].strip() == LOCAL_LLM_MARK else "gaming"
+
+
+def paused_message() -> str:
+    return LOCAL_LLM_MSG if gpu_mode() == "local-llm" else PAUSED_MSG
 
 
 def _comfy_lost(error: Exception, prompt_id: str = "") -> ToolError:
     if PAUSE_FLAG.exists() and not prompt_id:
-        return ToolError(PAUSED_MSG)
+        return ToolError(paused_message())
     prompt = f" while running prompt {prompt_id}" if prompt_id else ""
     return ToolError(f"Lost the connection to ComfyUI{prompt}: {error!r}")
 
@@ -581,14 +613,14 @@ def _comfy_lost(error: Exception, prompt_id: str = "") -> ToolError:
 async def ensure_comfy() -> None:
     """Wait for a reachable ComfyUI backend while gaming mode is off."""
     if PAUSE_FLAG.exists():
-        raise ToolError(PAUSED_MSG)
+        raise ToolError(paused_message())
     if await comfy_up():
         return
     if await comfy_listening():
         deadline = time.time() + COMFY_BUSY_WAIT_S
         while time.time() < deadline:
             if PAUSE_FLAG.exists():
-                raise ToolError(PAUSED_MSG)
+                raise ToolError(paused_message())
             if await comfy_up(timeout=10):
                 return
             if not await comfy_listening():
@@ -598,7 +630,7 @@ async def ensure_comfy() -> None:
             raise ToolError(f"ComfyUI is running but has not answered for {COMFY_BUSY_WAIT_S:g} s: it is busy with a heavy "
                             "job, or it hung. Check the backend before retrying.")
         if PAUSE_FLAG.exists():
-            raise ToolError(PAUSED_MSG)
+            raise ToolError(paused_message())
     raise ToolError("ComfyUI is unavailable. Start it separately and check COMFY_URL.")
 
 
@@ -747,6 +779,8 @@ def lifecycle_status() -> dict[str, Any]:
         "auto_start_comfy": False,
         "gaming_mode": (since := paused_since()) is not None,
         "gaming_mode_since": since,
+        "gpu_mode": gpu_mode(),
+        "unload_local_llms_before_jobs": UNLOAD_LOCAL_LLMS,
         "network_address": NETWORK_ADDRESS or None,
         "network_listening": _state.get("network_listening"),
     }
@@ -1144,6 +1178,65 @@ def _add_cutout(g: dict[str, Any], image_ref: list[Any], prefix: str) -> None:
     g["save"] = {"class_type": "SaveImage", "inputs": {"images": ["rgba", 0], "filename_prefix": prefix}}
 
 
+async def free_local_llms() -> list[str]:
+    """Ask the local LLM servers on this computer to unload their models.
+
+    Only the default loopback addresses of Ollama and LM Studio are contacted.
+    A server that is not running, or refuses, is skipped. Returns the models
+    that were asked to unload.
+    """
+    unloaded: list[str] = []
+    async with httpx.AsyncClient(timeout=httpx.Timeout(5, read=60), trust_env=False) as client:
+        try:
+            running = (await client.get(f"{OLLAMA_URL}/api/ps")).raise_for_status().json()
+            for model in running.get("models", []) if isinstance(running, dict) else []:
+                name = model.get("model") or model.get("name") if isinstance(model, dict) else None
+                if isinstance(name, str) and name:
+                    (await client.post(f"{OLLAMA_URL}/api/generate",
+                                       json={"model": name, "keep_alive": 0})).raise_for_status()
+                    unloaded.append(f"Ollama {name}")
+        except (httpx.HTTPError, ValueError):
+            pass
+        unloaded += await _free_lm_studio(client)
+    if unloaded:
+        log(f"Asked local LLM servers to unload: {', '.join(unloaded)}")
+    return unloaded
+
+
+async def _free_lm_studio(client: httpx.AsyncClient) -> list[str]:
+    """Unload LM Studio's loaded models through its REST API (LM Studio 0.4 or newer).
+
+    An LM Studio server that needs an API token refuses, and is skipped.
+    """
+    unloaded: list[str] = []
+    try:
+        listed = (await client.get(f"{LM_STUDIO_URL}/api/v1/models")).raise_for_status().json()
+        models = listed.get("models", []) if isinstance(listed, dict) else []
+        for model in models if isinstance(models, list) else []:
+            instances = model.get("loaded_instances") if isinstance(model, dict) else None
+            for instance in instances if isinstance(instances, list) else []:
+                instance_id = instance.get("id") if isinstance(instance, dict) else None
+                if isinstance(instance_id, str) and instance_id:
+                    (await client.post(f"{LM_STUDIO_URL}/api/v1/models/unload",
+                                       json={"instance_id": instance_id})).raise_for_status()
+                    unloaded.append(f"LM Studio {instance_id}")
+    except (httpx.HTTPError, ValueError):
+        pass
+    return unloaded
+
+
+async def enable_images_mode() -> None:
+    """Give the GPU back to image jobs, and free local LLMs if that is chosen."""
+    set_gaming_mode(False)
+    if UNLOAD_LOCAL_LLMS:
+        unloaded = await free_local_llms()
+        print(f"Images mode is on. Unloaded {', '.join(unloaded)}." if unloaded
+              else "Images mode is on. No local LLM models were loaded.")
+    else:
+        print("Images mode is on.")
+    await _http.aclose()
+
+
 async def queue_and_wait(graph: dict[str, Any], timeout_s: int = DEFAULT_TIMEOUT_S) -> tuple[str, dict[str, Any], float]:
     await ensure_comfy()
     mark_activity()
@@ -1155,7 +1248,9 @@ async def queue_and_wait(graph: dict[str, Any], timeout_s: int = DEFAULT_TIMEOUT
 
 async def _queue_and_wait(graph: dict[str, Any], timeout_s: int) -> tuple[str, dict[str, Any], float]:
     if PAUSE_FLAG.exists():
-        raise ToolError(PAUSED_MSG)
+        raise ToolError(paused_message())
+    if UNLOAD_LOCAL_LLMS:
+        await free_local_llms()
     t0 = time.time()
     job = _current_job.get()
     if job is not None:
@@ -3036,7 +3131,7 @@ async def server_status() -> str:
         out["models_loaded"] = False
         out["note"] = "ComfyUI is unavailable. Start the backend separately."
     if out["gaming_mode"]:
-        out["note"] = PAUSED_MSG
+        out["note"] = paused_message()
     return json.dumps(out, indent=2)
 
 
@@ -4148,7 +4243,7 @@ async def start_job(tool: str, arguments: dict[str, Any] | None = None, label: s
         label: optional note to recognise the job in list_jobs (e.g. "hero sprite v2").
     """
     if PAUSE_FLAG.exists():
-        raise ToolError(PAUSED_MSG)
+        raise ToolError(paused_message())
     fn = JOB_TOOLS.get(tool)
     if fn is None:
         raise ToolError(f"tool must be one of: {', '.join(JOB_TOOLS)}")
@@ -4711,33 +4806,44 @@ def rotate_token() -> None:
     print("Token rotated. Start Render Bridge and reconnect its MCP clients.")
 
 
-def set_gaming_mode(enabled: bool) -> None:
-    if enabled:
-        PAUSE_FLAG.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            with PAUSE_FLAG.open("x", encoding="utf-8") as flag:
-                flag.write(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + "\n")
-        except FileExistsError:
-            pass
-    else:
+def set_gaming_mode(enabled: bool, mode: str = "gaming") -> None:
+    """Set the GPU aside for gaming or local LLMs, or give it back to images."""
+    if not enabled:
         PAUSE_FLAG.unlink(missing_ok=True)
+        return
+    if gpu_mode() == mode:
+        return
+    PAUSE_FLAG.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    content = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + "\n"
+    if mode == "local-llm":
+        content += LOCAL_LLM_MARK + "\n"
+    if PAUSE_FLAG.exists():
+        # Switching between the two paused modes: replace the flag in one step.
+        atomic_text(PAUSE_FLAG, content)
+        return
+    try:
+        with PAUSE_FLAG.open("x", encoding="utf-8") as flag:
+            flag.write(content)
+    except FileExistsError:
+        pass
 
 
-async def enable_gaming_mode() -> None:
-    set_gaming_mode(True)
+async def enable_gaming_mode(mode: str = "gaming") -> None:
+    set_gaming_mode(True, mode)
     try:
         activation = _gaming_activation()
         outcome = await _gaming_unload(activation) if activation is not None else "changed"
+        name = "Local LLM mode" if mode == "local-llm" else "Gaming mode"
         if outcome == "accepted":
-            print("Gaming mode is on. ComfyUI accepted the model unload request.")
+            print(f"{name} is on. ComfyUI accepted the model unload request.")
         elif outcome == "changed":
-            print("Gaming mode changed before the unload request.")
+            print(f"{name} changed before the unload request.")
         elif outcome == "busy":
-            print("Gaming mode is on. While Render Bridge is running, it will request an unload when the ComfyUI queue is empty.")
+            print(f"{name} is on. While Render Bridge is running, it will request an unload when the ComfyUI queue is empty.")
         else:
-            print("Gaming mode is on. While Render Bridge is running, it will check the queue again before unloading models.")
+            print(f"{name} is on. While Render Bridge is running, it will check the queue again before unloading models.")
     except OSError:
-        print("Gaming mode is on. Could not confirm the model unload. Check access to the Gaming Mode flag folder.")
+        print("The GPU mode is set. Could not confirm the model unload. Check access to the Gaming Mode flag folder.")
     finally:
         await _http.aclose()
 
@@ -4797,11 +4903,20 @@ def main() -> None:
     game = commands.add_parser("gaming-mode", help="Pause or resume new GPU work through this MCP server")
     game.add_argument("state", choices=("on", "off", "status", "toggle"))
     commands.add_parser("rotate-token", help="Replace the private token after stopping this server.")
+    gpu = commands.add_parser("gpu-mode", help="Choose what the GPU is for: images, local-llm, or gaming.")
+    gpu.add_argument("mode", choices=(*GPU_MODES, "status"))
     args = parser.parse_args()
     if args.command is None:
         asyncio.run(amain())
     elif args.command == "rotate-token":
         rotate_token()
+    elif args.command == "gpu-mode":
+        if args.mode == "status":
+            print(gpu_mode())
+        elif args.mode == "images":
+            asyncio.run(enable_images_mode())
+        else:
+            asyncio.run(enable_gaming_mode(args.mode))
     elif args.state == "on" or (args.state == "toggle" and not PAUSE_FLAG.exists()):
         asyncio.run(enable_gaming_mode())
     elif args.state in ("off", "toggle"):

@@ -4,6 +4,10 @@
 
 - On Windows, the server the app manages can be configured without a terminal. **Settings → Server**, and **Server options** in setup, let agents on other devices connect through a private network address of this computer (a home or office network or Tailscale), and set the idle unload time, job time limit, longest queue wait, download link lifetime, and largest upload. Connect shows the network address to copy.
 - The options are saved in the installation's `server.json`, which every start of the server reads, from the app or from the terminal command setup shows. A limit variable or `PUBLIC_URLS` set in the environment that starts the server still wins. The app's launches and that terminal command now clear `MCP_HOST` and `MCP_ALLOW_REMOTE`, so `server.json` decides where the server listens.
+- A GPU switch next to Gaming Mode: **Local LLM Mode** keeps the GPU for language models in Ollama, LM Studio, or another app by pausing new image work and unloading ComfyUI's models. `server_status` reports `gpu_mode`, and `gpu-mode images|local-llm|gaming|status` sets it from a terminal.
+- **Unload local LLM models before each image job**, in Settings, Server, asks Ollama and LM Studio on this computer to unload their models before Render Bridge starts an image job. It is off by default.
+- Connect has a **Model apps** choice with steps and a configuration to copy for LM Studio, OpenCode with Ollama, Open WebUI, and Claude Desktop. The guide explains which subscription apps can connect.
+- Settings, Server and setup find Tailscale, install it with WinGet after administrator approval, help you sign in, and use its address for network access in one click.
 - When this computer does not have the saved network address yet, the server still starts for this computer and listens on the address once it appears.
 - The server accepts requests addressed to its saved network address or a configured `PUBLIC_URLS` host. It still refuses other `Host` headers on a loopback listener and still requires the token.
 

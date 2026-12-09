@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use eframe::egui::{self, Ui};
 
 use crate::server_options::{self, LIMITS, ServerOptions};
-use crate::{CAUTION, caption, code_label, field_label, secondary, status};
+use crate::{CAUTION, GREEN, caption, code_label, field_label, primary, secondary, status};
 
 #[derive(Default)]
 pub(crate) struct ServerEditor {
@@ -16,9 +16,63 @@ pub(crate) struct ServerEditor {
     numbers: [String; 5],
     network: bool,
     address: String,
+    unload_local_llms: bool,
     #[cfg(windows)]
     detected: Option<Vec<server_options::LocalAddress>>,
+    #[cfg(windows)]
+    tailscale: TailscalePanel,
     pub(crate) error: Option<String>,
+}
+
+/// Tailscale's state on this computer, read and changed off the interface
+/// thread.
+#[cfg(windows)]
+#[derive(Default)]
+struct TailscalePanel {
+    status: Option<crate::tailscale::Status>,
+    pending: Option<std::sync::mpsc::Receiver<(crate::tailscale::Status, Option<String>)>>,
+    /// What is running, such as "Checking Tailscale".
+    working: &'static str,
+    message: Option<String>,
+}
+
+#[cfg(windows)]
+impl TailscalePanel {
+    /// Run `job` on another thread, then read Tailscale's state again.
+    fn start(
+        &mut self,
+        ctx: &egui::Context,
+        working: &'static str,
+        job: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) {
+        if self.pending.is_some() {
+            return;
+        }
+        let (send, receive) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let message = job().err();
+            let _ = send.send((crate::tailscale::status(), message));
+            ctx.request_repaint();
+        });
+        self.pending = Some(receive);
+        self.working = working;
+        self.message = None;
+    }
+
+    fn poll(&mut self) {
+        if let Some(receive) = &self.pending {
+            match receive.try_recv() {
+                Ok((status, message)) => {
+                    self.status = Some(status);
+                    self.message = message;
+                    self.pending = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.pending = None,
+            }
+        }
+    }
 }
 
 impl ServerEditor {
@@ -57,6 +111,7 @@ impl ServerEditor {
         }
         self.network = !options.network_address.is_empty();
         self.address = options.network_address.clone();
+        self.unload_local_llms = options.unload_local_llms;
         self.options = options;
     }
 
@@ -75,6 +130,7 @@ impl ServerEditor {
                 *slot = Some(value);
             }
         }
+        options.unload_local_llms = self.unload_local_llms;
         if self.network {
             options.network_address = self.address.trim().to_owned();
             if options.network_address.is_empty() {
@@ -133,6 +189,18 @@ impl ServerEditor {
                     "PUBLIC_URLS is set in your Windows environment, so signed file links use its addresses instead of the network address.",
                 );
             }
+            #[cfg(windows)]
+            self.tailscale_section(ui, port);
+            ui.separator();
+            field_label(ui, "Local LLMs");
+            ui.checkbox(
+                &mut self.unload_local_llms,
+                "Unload local LLM models before each image job",
+            );
+            caption(
+                ui,
+                "For one GPU shared with Ollama or LM Studio on this computer. They load the model again on the next chat, which takes a moment. Local LLM Mode does the opposite: it keeps the GPU for language models.",
+            );
             ui.separator();
             field_label(ui, "Limits");
             caption(ui, "Leave a field empty to use its default.");
@@ -169,6 +237,116 @@ impl ServerEditor {
         }
         if let Some(error) = &self.error {
             status(ui, "Server options unavailable", error, CAUTION);
+        }
+    }
+
+    /// Find Tailscale, help install it or sign in, and use its address.
+    #[cfg(windows)]
+    fn tailscale_section(&mut self, ui: &mut Ui, port: u16) {
+        use crate::tailscale::{self, Status};
+
+        ui.separator();
+        field_label(ui, "Tailscale");
+        caption(
+            ui,
+            "Tailscale is a free private network for your own devices. With it, agents on your laptop or another PC reach this computer from anywhere, and the connection is encrypted.",
+        );
+        let panel = &mut self.tailscale;
+        panel.poll();
+        if panel.status.is_none() && panel.pending.is_none() {
+            panel.start(ui.ctx(), "Checking Tailscale", || Ok(()));
+        }
+        let idle = panel.pending.is_none();
+        if !idle {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(format!("{}…", panel.working));
+            });
+        }
+        let mut use_address = None;
+        match panel.status.clone() {
+            None => {}
+            Some(Status::Missing) => {
+                caption(ui, "Tailscale is not installed on this computer.");
+                ui.horizontal_wrapped(|ui| {
+                    if primary(ui, "Install Tailscale", idle).clicked() {
+                        panel.start(ui.ctx(), "Installing Tailscale", || {
+                            crate::python_install::install_package(
+                                crate::python_install::Package::Tailscale,
+                            )
+                        });
+                    }
+                    ui.hyperlink_to("Download from tailscale.com", tailscale::DOWNLOAD_URL);
+                });
+                caption(
+                    ui,
+                    "Install uses Windows Package Manager and asks for administrator approval.",
+                );
+            }
+            Some(Status::NeedsLogin { auth_url }) => {
+                caption(ui, "Tailscale is installed but not signed in.");
+                ui.horizontal_wrapped(|ui| {
+                    if primary(ui, "Sign in to Tailscale", idle).clicked() {
+                        panel.start(ui.ctx(), "Opening Tailscale sign-in", || {
+                            tailscale::start_login()?;
+                            std::thread::sleep(std::time::Duration::from_secs(3));
+                            Ok(())
+                        });
+                    }
+                    if let Some(url) = auth_url
+                        .as_deref()
+                        .filter(|url| url.starts_with("https://login.tailscale.com/"))
+                    {
+                        ui.hyperlink_to("Open the sign-in page", url);
+                    }
+                });
+                caption(
+                    ui,
+                    "Sign in in your browser with the same account you use on your other devices, then choose Check again.",
+                );
+            }
+            Some(Status::Stopped) => {
+                caption(
+                    ui,
+                    "Tailscale is installed but not connected. Open it and choose Connect.",
+                );
+                if secondary(ui, "Open Tailscale", idle).clicked() {
+                    panel.start(ui.ctx(), "Opening Tailscale", tailscale::open_app);
+                }
+            }
+            Some(Status::Running { address, name }) => {
+                let detail = match &name {
+                    Some(name) => format!("This computer is {name} at {address}."),
+                    None => format!("This computer's Tailscale address is {address}."),
+                };
+                status(ui, "Tailscale is connected", &detail, GREEN);
+                if self.network && self.address.trim() == address {
+                    caption(ui, "Network access uses this Tailscale address.");
+                } else if primary(ui, "Use the Tailscale address", true).clicked() {
+                    use_address = Some(address.clone());
+                }
+                caption(
+                    ui,
+                    &format!(
+                        "On the other device, install Tailscale and sign in with the same account. Its agent then connects to http://{address}:{port}/mcp with the connection token."
+                    ),
+                );
+            }
+            Some(Status::Unknown(problem)) => {
+                status(ui, "Tailscale did not answer", &problem, CAUTION);
+            }
+        }
+        if let Some(message) = &panel.message {
+            status(ui, "Tailscale", message, CAUTION);
+        }
+        if secondary(ui, "Check again", idle).clicked() {
+            panel.start(ui.ctx(), "Checking Tailscale", || Ok(()));
+        }
+        if let Some(address) = use_address {
+            self.network = true;
+            self.address = address;
+            // Find addresses again so the new one is marked as Tailscale.
+            self.detected = None;
         }
     }
 

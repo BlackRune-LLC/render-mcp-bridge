@@ -39,6 +39,10 @@ pub(crate) struct ServerOptions {
     /// 127.0.0.1, so agents on other devices can connect. Empty: this PC only.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub network_address: String,
+    /// Ask Ollama and LM Studio on this computer to unload their models
+    /// before each image job, so both fit on one GPU.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unload_local_llms: bool,
 }
 
 impl ServerOptions {
