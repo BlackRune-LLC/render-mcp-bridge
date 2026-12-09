@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod app_registration;
 mod artwork;
 mod asset_folders;
 mod asset_ui;
@@ -1770,7 +1772,7 @@ impl Installer {
             .name("install-python-prerequisite".into())
             .spawn(move || {
                 let result =
-                    python_install::install_latest_python().map(|()| setup::check_python(None));
+                    python_install::install_python_313().map(|()| setup::check_python(None));
                 let _ = sender.send(Event::PythonInstallFinished(result));
                 ctx.request_repaint();
             })
@@ -3364,6 +3366,9 @@ impl Installer {
                 if *passed { GREEN } else { CAUTION },
             );
         }
+        for warning in &installed.warnings {
+            status(ui, "Check after setup", warning, CAUTION);
+        }
         self.show_gaming_mode(ui, &installed);
         #[cfg(windows)]
         {
@@ -4930,6 +4935,36 @@ fn copy_row(ui: &mut Ui, title: &str, button: &str, value: &str) -> bool {
     clicked
 }
 
+/// The installed app opened without arguments, for example from a pinned
+/// taskbar button, shows its own installation rather than setup.
+#[cfg(windows)]
+fn app_launch_mode(mode: LaunchMode) -> LaunchMode {
+    if !cfg!(render_bridge_app)
+        || !matches!(
+            &mode,
+            LaunchMode::Setup(SetupLaunch {
+                config: None,
+                directory: None,
+                invalid: false
+            })
+        )
+    {
+        return mode;
+    }
+    let data = std::env::current_exe().ok().and_then(|executable| {
+        let data = executable.parent()?.parent()?.to_path_buf();
+        update_handoff::is_installed_monitor(&data).then_some(data)
+    });
+    match data {
+        Some(data) => LaunchMode::Controls {
+            target: MonitorTarget::Installation(data),
+            start_hidden: false,
+            start_server: false,
+        },
+        None => mode,
+    }
+}
+
 fn launch_mode(mut args: impl Iterator<Item = std::ffi::OsString>) -> LaunchMode {
     let first = args.next();
     if first
@@ -5133,6 +5168,7 @@ mod launch_tests {
             attach_only: false,
             mcp_url: "http://127.0.0.1:9410/mcp".into(),
             start_command: String::new(),
+            warnings: Vec::new(),
         };
 
         assert!(matches!(ConnectClient::default(), ConnectClient::Other));
@@ -5515,6 +5551,9 @@ fn main() -> std::process::ExitCode {
     }
     #[cfg(windows)]
     {
+        if command.as_deref() == Some(std::ffi::OsStr::new("--uninstall")) {
+            return uninstall_ui::run_from_installed_apps(args);
+        }
         if command.as_deref() == Some(std::ffi::OsStr::new("--start-attached-if-enabled")) {
             let installed = args
                 .next()
@@ -5544,6 +5583,15 @@ fn open_app() -> eframe::Result {
     #[cfg(windows)]
     let mode = {
         let mut args = args.peekable();
+        let command = args.peek().and_then(|value| value.to_str());
+        if matches!(command, Some("--apply-update" | "--finish-update")) {
+            // The app that started this one may have left its working
+            // directory in the installation folder, which would stop setup
+            // from moving a pre-0.3.0 folder to its new name.
+            if let Some(system) = python_install::system_dir() {
+                let _ = std::env::set_current_dir(system);
+            }
+        }
         match args.peek().and_then(|value| value.to_str()) {
             Some("--apply-update") => {
                 args.next();
@@ -5562,7 +5610,7 @@ fn open_app() -> eframe::Result {
                     start_server: false,
                 }
             }
-            _ => launch_mode(args),
+            _ => app_launch_mode(launch_mode(args)),
         }
     };
     #[cfg(not(windows))]

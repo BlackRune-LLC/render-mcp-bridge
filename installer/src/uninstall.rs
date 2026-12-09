@@ -352,9 +352,6 @@ impl Installation {
     }
 
     fn remove_files(&self) -> Result<(), String> {
-        if let Some(monitor) = &self.monitor {
-            remove_owned_entry(&self.data, &monitor.executable, false).map_err(|_| REMOVE)?;
-        }
         for runtime in &self.runtimes {
             // Remove the interpreter before any supporting files. Windows
             // rejects deletion of an executable that started after the check.
@@ -383,6 +380,11 @@ impl Installation {
             remove_owned_entry(&runtime.folder, &runtime.folder.join(RUNTIME_OWNER), false)
                 .map_err(|_| REMOVE)?;
         }
+        // The app goes last: the Installed apps entry runs it, so while any
+        // other file is left a failed removal can still be retried there.
+        if let Some(monitor) = &self.monitor {
+            remove_owned_entry(&self.data, &monitor.executable, false).map_err(|_| REMOVE)?;
+        }
         Ok(())
     }
 }
@@ -402,7 +404,10 @@ pub(crate) fn uninstall(data: &Path) -> Result<(), String> {
     if let Some(monitor) = &install.monitor {
         shortcuts::remove_monitor_links(&install.data, &monitor.executable)?;
     }
-    install.remove_files()
+    install.remove_files()?;
+    // Keep the Installed apps entry until the files are gone, so a failed
+    // removal can be retried from Windows Settings with the app still there.
+    crate::app_registration::unregister(&install.data)
 }
 
 fn under_directory(image: &Path, directory: &Path) -> bool {
@@ -416,7 +421,7 @@ fn under_directory(image: &Path, directory: &Path) -> bool {
             .is_some_and(|rest| rest.starts_with('\\'))
 }
 
-fn verify_stopped(data: &Path) -> Result<(), String> {
+pub(crate) fn verify_stopped(data: &Path) -> Result<(), String> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};

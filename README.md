@@ -4,7 +4,7 @@ A self-hosted image MCP server that lets your agents do the work in ComfyUI. You
 
 Render Bridge runs locally and sends no telemetry or crash reports to BlackRune. [Privacy and network use](PRIVACY.md)
 
-[Release notes](CHANGELOG.md) · [Support](#support)
+[Outgoing network calls](#outgoing-network-calls) · [Release notes](CHANGELOG.md) · [Support](#support)
 
 [Download for Windows x64 (unsigned)](https://github.com/BlackRune-LLC/render-mcp-bridge/releases/latest/download/RenderBridgeSetup.exe) · [Install from source](#install-from-source) · [Ask your agent to set it up](#ask-your-agent-to-set-it-up) · [Windows control panel](#windows-control-panel) · [Connect an MCP client](#connect-an-mcp-client) · [Set up your first pipeline](docs/pipelines.md#recommended-first-pipeline)
 
@@ -93,7 +93,7 @@ Use **Settings → Advanced → Open configuration file** to review the saved Co
 
 Use **Settings → Diagnostics → Open crash logs** to find local Render Bridge crash reports on Windows. [Local crash logs](docs/configuration.md#local-crash-logs)
 
-To repair or uninstall an existing Windows setup, run the setup wizard again. [Windows installation, repair, and removal](docs/configuration.md#windows-installation-repair-and-removal)
+To repair an existing Windows setup, run the setup wizard again. To uninstall, use **Settings → Apps → Installed apps** or the setup wizard. [Windows installation, repair, and removal](docs/configuration.md#windows-installation-repair-and-removal)
 
 #### Build the desktop installer
 
@@ -177,7 +177,7 @@ Set `COMFY_INPUT_DIR` and `COMFY_OUTPUT_DIR` before starting the server if the s
 
 ### Verify the server
 
-Leave both processes running and check `http://127.0.0.1:8189/health`. Both `mcp` and `comfyui` should report `ok`. On first run, Render Bridge creates a bearer token. Its default path is `%LOCALAPPDATA%\comfy-mcp\token.txt` on Windows or `${XDG_DATA_HOME:-$HOME/.local/share}/comfy-mcp/token.txt` on macOS and Linux. Keep the token in the server's private token file and your MCP client's user-scope config.
+Leave both processes running and check `http://127.0.0.1:8189/health`. Both `mcp` and `comfyui` should report `ok`. On first run, Render Bridge creates a bearer token. Its default path is `%LOCALAPPDATA%\Render Bridge\token.txt` on Windows or `${XDG_DATA_HOME:-$HOME/.local/share}/render-bridge/token.txt` on macOS and Linux. Installations from before 0.3.0 keep `comfy-mcp` as the folder name until they move. Keep the token in the server's private token file and your MCP client's user-scope config.
 
 For custom ComfyUI folders, a different local port, or signed links for other devices, see the [configuration reference](docs/configuration.md).
 
@@ -224,7 +224,7 @@ python3 setup_render_bridge.py gaming-mode status
 python3 setup_render_bridge.py gaming-mode off
 ```
 
-For manual setup, use `comfy_mcp_server.py gaming-mode on|off|status` with the virtual environment's Python and the same `COMFY_URL` and `COMFY_MCP_DATA_DIR` settings as the running server.
+For manual setup, use `comfy_mcp_server.py gaming-mode on|off|status` with the virtual environment's Python and the same `COMFY_URL` and `RENDER_BRIDGE_DATA_DIR` settings as the running server.
 
 The pause persists across restarts. Check `server_status` from your MCP client to confirm it, then turn Gaming Mode off when you are ready to generate again. If Render Bridge is stopped while the queue clears, start it or run `gaming-mode on` again to request the unload.
 
@@ -246,6 +246,34 @@ Configure a user-scoped server with Streamable HTTP using the saved MCP address 
 Call server_status to verify the MCP connection. If this session cannot reload its settings, tell me to open a fresh session and verify there. Tell me how to start and stop this installation.
 Ask before installing system software, model weights, or nodes, and before submitting a render. Leave administrator prompts and account sign-ins to me.
 ```
+
+## Outgoing network calls
+
+Render Bridge sends no telemetry, analytics, crash reports or usage data, and it never contacts a BlackRune server. No internet connection below runs at start-up or on a timer: each one starts from something you click or a setup step you run. When nothing is rendering and you are not using setup, the only traffic is on your own computer. [Privacy and network use](PRIVACY.md)
+
+### Internet connections
+
+| What you do | Who it contacts | What is sent | How to avoid or control it |
+| --- | --- | --- | --- |
+| Run setup, or apply an update (setup runs again) | The pip package index, PyPI by default (`pypi.org`, `files.pythonhosted.org`) | Package names and the versions pinned in `requirements.txt`, with pip's usual platform details (OS, CPU, Python version). | Set `PIP_INDEX_URL`, or `PIP_NO_INDEX=1` with `PIP_FIND_LINKS` for an offline wheelhouse. pip also honors proxy variables and `pip.ini`. |
+| Choose **Request administrator approval** to install Python with WinGet | Microsoft's WinGet source (`cdn.winget.microsoft.com`) and the python.org installer host | WinGet's own requests. Windows asks for administrator approval first. | Install Python yourself instead, from the link setup shows. |
+| Select **Update** in the panel | `api.github.com` (this repository's latest release) | `User-Agent: RenderBridge`. No token, no data about you or your setup. | Don't select **Update**. There is no automatic update check. |
+| Select **Install signed build** in the update window | `github.com` release download, then GitHub's asset hosts (`release-assets.githubusercontent.com`, `objects.githubusercontent.com`) | `User-Agent: RenderBridge`. The download's size and SHA-256 are checked, then its Windows signature. Windows may contact certificate revocation services for that check. | Download the installer in your browser instead. |
+| Select **Download missing files** in the Models panel | `huggingface.co` at a pinned commit, then Hugging Face's download hosts | `User-Agent: Render-Bridge` and the requested file. `HF_TOKEN`, if you set it, is sent only to `huggingface.co` and only after it refuses an anonymous request, never to download hosts. | Download models yourself; Render Bridge finds installed files locally. |
+| Stage a custom node pack for review | `codeload.github.com` (a zip of the repository and commit you enter) | The repository and commit you chose. No token. The pack's dependencies are not installed. | Don't stage packs; install nodes through ComfyUI instead. |
+| Select a documentation, download or model link | The site the link names, in your browser | Whatever your browser sends. | Don't select the link. |
+
+The update check and every download (GitHub releases, Hugging Face, node packs) honor `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`. All local connections ignore proxies. Every internet connection uses HTTPS only, with fixed hosts, checked redirects, size limits and timeouts.
+
+### Connections on your own computer
+
+- **Render Bridge server to ComfyUI.** The server only talks to a ComfyUI address on this computer (`127.0.0.1`, `::1` or `localhost`). It submits jobs, reads the queue, history and models, uploads inputs and fetches outputs. Every 15 seconds it checks whether ComfyUI is idle, and after `IDLE_UNLOAD_MIN` minutes (default 10, `0` turns it off) it asks ComfyUI to unload models.
+- **Desktop app to ComfyUI and the server.** While the panel or tray monitor is open, it checks the ComfyUI queue every 2 seconds and keeps a WebSocket open to ComfyUI for job progress. It reads the server's `/health`. It looks for ComfyUI on its usual local ports.
+- **Agent tools can reach further through ComfyUI.** `run_workflow` sends the graph an agent supplies to ComfyUI. If that graph uses Partner (API) nodes or custom nodes that go online, ComfyUI makes those calls, not Render Bridge. The desktop workflow test run refuses such nodes.
+
+### What listens for connections
+
+The Render Bridge server listens on `127.0.0.1:8189` by default (`MCP_HOST`, `MCP_PORT`). It accepts other addresses only when you set both `MCP_ALLOW_REMOTE=1` and `PUBLIC_URLS`. `/mcp` needs the bearer token. `/files/` and `/upload/` need a signed link that expires. `/health` answers without a token. It reports whether the server is up and whether ComfyUI is up, stopped or paused, plus a session ID when the setup wizard or panel started the server. To a request that carries a challenge, which the desktop app uses to recognize its own server, it also returns the ComfyUI address and proofs computed from the token. It never returns the token or your folder paths. The desktop app does not listen for connections. [Device connections](docs/connections.md#connect-from-another-device)
 
 ## Support
 

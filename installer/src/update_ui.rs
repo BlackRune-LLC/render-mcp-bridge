@@ -238,7 +238,12 @@ fn ensure_queue_idle(url: Option<&str>) -> Result<(), String> {
 }
 
 fn start_installer(data: &Path, release: &Release, staging: StagedInstaller) -> Result<(), String> {
-    setup::quiet_command(&staging.path)
+    let mut command = setup::quiet_command(&staging.path);
+    // Keep the installation folder free of open handles so setup can move it.
+    if let Some(system) = crate::python_install::system_dir() {
+        command.current_dir(system);
+    }
+    command
         .arg("--apply-update")
         .arg(data)
         .arg(process::id().to_string())
@@ -251,7 +256,12 @@ fn start_installer(data: &Path, release: &Release, staging: StagedInstaller) -> 
 
 enum ApplyEvent {
     Progress(String),
-    Done(Result<(), String>),
+    /// The installation folder after the update. A pre-0.3.0 default folder
+    /// may have moved to the current default name.
+    Moved(PathBuf),
+    /// A problem the move left behind, shown when the update finishes.
+    Warning(String),
+    Done(Result<PathBuf, String>),
 }
 
 struct ApplyWindow {
@@ -259,6 +269,8 @@ struct ApplyWindow {
     target: Option<(PathBuf, PathBuf)>,
     progress: String,
     error: Option<String>,
+    warnings: Vec<String>,
+    finished: bool,
     cancel: Arc<AtomicBool>,
 }
 
@@ -274,6 +286,8 @@ impl ApplyWindow {
             target: None,
             progress: "Waiting for Render Bridge to close…".into(),
             error: None,
+            warnings: Vec::new(),
+            finished: false,
             cancel: Arc::new(AtomicBool::new(false)),
         };
         let request = match request {
@@ -291,8 +305,16 @@ impl ApplyWindow {
             .name("apply-render-bridge-update".into())
             .spawn(move || {
                 let result = request.wait_for_previous().and_then(|()| {
+                    let report = |message: &str| {
+                        let _ = send.send(ApplyEvent::Warning(message.into()));
+                        ctx.request_repaint();
+                    };
+                    // Move an old-style folder first, so the window points at
+                    // the new folder even if the update then fails.
+                    let data_dir = setup::relocate_legacy_install(&request.data_dir, report);
+                    let _ = send.send(ApplyEvent::Moved(data_dir.clone()));
                     setup::upgrade_existing(
-                        &request.data_dir,
+                        &data_dir,
                         &cancel,
                         |message| {
                             let _ = send.send(ApplyEvent::Progress(message.into()));
@@ -300,7 +322,7 @@ impl ApplyWindow {
                         },
                         update_handoff::replace_monitor,
                     )
-                    .map(|_| ())
+                    .map(|installed| installed.data_dir)
                 });
                 let _ = send.send(ApplyEvent::Done(result));
                 ctx.request_repaint();
@@ -330,10 +352,26 @@ impl eframe::App for ApplyWindow {
         while let Some(worker) = &self.worker {
             match worker.try_recv() {
                 Ok(ApplyEvent::Progress(progress)) => self.progress = progress,
+                Ok(ApplyEvent::Moved(data)) => {
+                    if let Some((target, _)) = &mut self.target {
+                        *target = data;
+                    }
+                }
+                Ok(ApplyEvent::Warning(warning)) => self.warnings.push(warning),
                 Ok(ApplyEvent::Done(result)) => {
                     self.worker = None;
                     match result {
-                        Ok(()) => self.reopen(ctx),
+                        Ok(data) => {
+                            if let Some((target, _)) = &mut self.target {
+                                *target = data;
+                            }
+                            // Keep the window open until the warnings are read.
+                            if self.warnings.is_empty() {
+                                self.reopen(ctx);
+                            } else {
+                                self.finished = true;
+                            }
+                        }
                         Err(error) => self.error = Some(error),
                     }
                 }
@@ -375,7 +413,7 @@ impl eframe::App for ApplyWindow {
             )
             .show(ctx, |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.error.is_some() {
+                    if self.error.is_some() || self.finished {
                         if self.target.is_some() {
                             if secondary(ui, "Open Render Bridge", true).clicked() {
                                 self.reopen(ctx);
@@ -399,7 +437,11 @@ impl eframe::App for ApplyWindow {
                     utility_ui::heading(ui, UtilityIcon::Download, "Updating Render Bridge", None);
                     if let Some(error) = &self.error {
                         status(ui, "Update could not finish", error, CAUTION);
-                    } else {
+                    }
+                    for warning in &self.warnings {
+                        status(ui, "Check after the update", warning, CAUTION);
+                    }
+                    if self.error.is_none() && !self.finished {
                         crate::card(ui, |ui| {
                             activity(
                                 ui,

@@ -62,16 +62,37 @@ def asset_folders_proof(key: bytes, challenge: bytes, input_dir, output_dir) -> 
     return hmac.new(key, message, "sha256").hexdigest()
 
 
+DATA_DIR_VARIABLE = "RENDER_BRIDGE_DATA_DIR"
+# Read before 0.3.0. Still honored when the new variable is unset.
+LEGACY_DATA_DIR_VARIABLE = "COMFY_MCP_DATA_DIR"
+LEGACY_DATA_FOLDER = "comfy-mcp"
+
+
 def default_data_dir() -> Path:
+    """The data folder for a new installation.
+
+    An installation from before 0.3.0 keeps its old folder while it is the
+    only one present. The Windows app moves it during its next update.
+    """
     if os.name == "nt":
         base = os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local"
+        folder = "Render Bridge"
     else:
         base = os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share"
-    return Path(base).expanduser() / "comfy-mcp"
+        folder = "render-bridge"
+    base = Path(base).expanduser()
+    current, legacy = base / folder, base / LEGACY_DATA_FOLDER
+    if not current.exists() and legacy.is_dir():
+        return legacy
+    return current
+
+
+def data_dir_override() -> str | None:
+    return os.environ.get(DATA_DIR_VARIABLE) or os.environ.get(LEGACY_DATA_DIR_VARIABLE) or None
 
 
 def data_dir() -> Path:
-    override = os.environ.get("COMFY_MCP_DATA_DIR")
+    override = data_dir_override()
     return (Path(override).expanduser() if override else default_data_dir()).resolve()
 
 
@@ -451,7 +472,7 @@ def stage_runtime(
             run_install_stage(
                 [python, str(staging / "comfy_mcp_server.py"), "--help"],
                 staging, "Render Bridge startup check", 30,
-                {**os.environ, "COMFY_MCP_DATA_DIR": smoke, "MCP_PORT": str(port),
+                {**os.environ, DATA_DIR_VARIABLE: smoke, "MCP_PORT": str(port),
                  "MCP_TOKEN_FILE": str(Path(smoke) / "token.txt"),
                  "PAUSE_FLAG": str(Path(smoke) / GAMING_MODE_FLAG)},
             )
@@ -609,7 +630,7 @@ def launch(settings_path: Path, server_args: list[str]) -> int:
     except OSError:
         print("The saved Render Bridge MCP port could not be read.", file=sys.stderr)
         return 1
-    env = {**os.environ, **settings, "COMFY_MCP_DATA_DIR": str(settings_path.parent), "MCP_PORT": str(port)}
+    env = {**os.environ, **settings, DATA_DIR_VARIABLE: str(settings_path.parent), "MCP_PORT": str(port)}
     if (pause_flag := os.environ.get("PAUSE_FLAG")) is not None:
         env["PAUSE_FLAG"] = pause_flag
     if env.get("MCP_TOKEN_FILE"):

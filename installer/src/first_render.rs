@@ -238,11 +238,27 @@ fn check_link(installed: &Installed, prefix: &str, link: &str) -> CheckedReceipt
         .stdin
         .take()
         .is_some_and(|mut stdin| stdin.write_all(link.as_bytes()).is_ok());
-    let result = child.wait_with_output().map_err(|_| failed)?;
-    if !wrote || !result.status.success() || result.stdout.len() > MAX_RECEIPT_BYTES {
+    // Read at most one byte past the limit, so an oversized answer is never
+    // held in memory whole.
+    let mut stdout = Vec::new();
+    let read = child.stdout.take().map(|pipe| {
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(pipe, MAX_RECEIPT_BYTES as u64 + 1),
+            &mut stdout,
+        )
+    });
+    if stdout.len() > MAX_RECEIPT_BYTES {
+        let _ = child.kill();
+    }
+    let status = child.wait().map_err(|_| failed)?;
+    if !wrote
+        || !matches!(read, Some(Ok(_)))
+        || !status.success()
+        || stdout.len() > MAX_RECEIPT_BYTES
+    {
         return Err(failed);
     }
-    let answer: serde_json::Value = serde_json::from_slice(&result.stdout).map_err(|_| failed)?;
+    let answer: serde_json::Value = serde_json::from_slice(&stdout).map_err(|_| failed)?;
     match answer["first_render"].as_str() {
         Some("ok") => Ok(receipt_preview(answer["preview_rgba"].as_str())),
         Some("wrong_link") => Err("Use the matching, unexpired PNG link from this setup test."),
@@ -287,6 +303,7 @@ mod tests {
             attach_only: false,
             mcp_url: "http://127.0.0.1:8190/mcp".into(),
             start_command: String::new(),
+            warnings: Vec::new(),
         };
         let mut receipt = FirstRender::default();
         assert!(!receipt.update_receipt(&ctx, Some(&installed)));

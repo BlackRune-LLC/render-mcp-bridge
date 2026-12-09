@@ -32,7 +32,8 @@ from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 from setup_render_bridge import (
-    DEFAULT_URL, asset_folders_proof, atomic_text, backend_url, default_data_dir, enable_crash_reports,
+    DEFAULT_URL, asset_folders_proof, atomic_text, backend_url, data_dir_override, default_data_dir,
+    enable_crash_reports,
 )
 
 if __name__ == "__main__":
@@ -48,7 +49,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 from starlette.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 
-DATA_DIR = Path(os.environ.get("COMFY_MCP_DATA_DIR", default_data_dir())).expanduser()
+DATA_DIR = Path(data_dir_override() or default_data_dir()).expanduser()
 try:
     COMFY_URL = backend_url(os.environ.get("COMFY_URL", DEFAULT_URL))
 except ValueError as exc:
@@ -72,7 +73,7 @@ QUEUE_WAIT_MAX_S = float(os.environ.get("QUEUE_WAIT_MAX_MIN", "240")) * 60
 IDLE_UNLOAD_S = float(os.environ.get("IDLE_UNLOAD_MIN", "10")) * 60
 COMFY_BUSY_WAIT_S = float(os.environ.get("COMFY_BUSY_WAIT_S", "60"))
 PAUSE_FLAG = Path(os.environ.get("PAUSE_FLAG", DATA_DIR / "gaming_mode.flag")).expanduser()
-PAUSED_MSG = "Gaming mode is on. ComfyUI MCP is not accepting new GPU work. Retry when gaming mode is off."
+PAUSED_MSG = "Gaming mode is on. Render Bridge is not accepting new GPU work. Retry when gaming mode is off."
 UPLOAD_SUBFOLDER = "uploads"
 UPLOAD_MAX_BYTES = int(float(os.environ.get("UPLOAD_MAX_MB", "2048")) * 1024 * 1024)
 
@@ -1266,12 +1267,15 @@ def _file_sha256(f: dict[str, Any]) -> str | None:
     if base is None:
         return None
     try:
-        return hashlib.sha256((base / f.get("subfolder", "") / f["filename"]).read_bytes()).hexdigest()
+        # Hash in chunks: outputs such as videos and models can be large.
+        with open(base / f.get("subfolder", "") / f["filename"], "rb") as fh:
+            return hashlib.file_digest(fh, "sha256").hexdigest()
     except OSError:
         return None
 
 
-def log_asset(tool: str, summary: dict[str, Any], files: list[dict[str, Any]]) -> tuple[str | None, int | None]:
+def log_asset(tool: str, summary: dict[str, Any], files: list[dict[str, Any]],
+              hashes: dict[str, str | None] | None = None) -> tuple[str | None, int | None]:
     """Append one JSON line per tool result to provenance/assets.jsonl (never raises).
 
     Also stamps the project and context version into `summary`, so the tool result shows what it was logged under.
@@ -1293,13 +1297,31 @@ def log_asset(tool: str, summary: dict[str, Any], files: list[dict[str, Any]]) -
             "job": {"id": job["id"], "label": job["label"]} if job else None,
             "details": {k: v for k, v in summary.items() if k not in skip},
             "outputs": [_rel_path(f) for f in files],
-            "sha256": {_rel_path(f): _file_sha256(f) for f in files},
+            "sha256": hashes if hashes is not None else {_rel_path(f): _file_sha256(f) for f in files},
         }
         with open(PROVENANCE_DIR / "assets.jsonl", "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception as e:  # noqa: BLE001
         log(f"provenance log failed: {e!r}")
     return project, version
+
+
+async def record_asset(tool: str, summary: dict[str, Any], files: list[dict[str, Any]]) -> tuple[str | None, int | None]:
+    """log_asset, with the output files hashed on a worker thread.
+
+    Outputs such as videos and models can be large; hashing them on the event loop would stall every other request."""
+    # On any failure the record is written without hashes rather than hashing
+    # again here, on the event loop.
+    try:
+        hashes = await asyncio.to_thread(lambda: {_rel_path(f): _file_sha256(f) for f in files})
+    except asyncio.CancelledError:
+        # Keep the record of what was made, then let the cancellation through.
+        log_asset(tool, summary, files, hashes={})
+        raise
+    except Exception as e:  # noqa: BLE001  a record must never fail a finished render
+        log(f"hashing outputs for the asset record failed: {e!r}")
+        hashes = {}
+    return log_asset(tool, summary, files, hashes=hashes)
 
 
 async def build_result(summary: dict[str, Any], images: list[dict[str, Any]], preview: bool, max_previews: int = 4,
@@ -1310,7 +1332,7 @@ async def build_result(summary: dict[str, Any], images: list[dict[str, Any]], pr
     )
     if images:
         record = {**summary, "incomplete": True} if missing_output else summary
-        log_asset(tool or sys._getframe(1).f_code.co_name, record, images)
+        await record_asset(tool or sys._getframe(1).f_code.co_name, record, images)
     if missing_output:
         raise ToolError(f"ComfyUI finished without a saved {expected_extension.upper()} from the main save node.")
     content: list[Any] = []
@@ -1334,7 +1356,7 @@ async def build_result(summary: dict[str, Any], images: list[dict[str, Any]], pr
 # MCP server + tools
 # ---------------------------------------------------------------------------
 mcp = MCPServer(
-    name="comfyui",
+    name="render-bridge",
     title="Render Bridge",
     instructions=(
         "Render Bridge uses a local ComfyUI instance. Call server_status for availability and queue state, "
@@ -1822,7 +1844,7 @@ async def repaint_frames(
             stopped = f"Frame {i}: {e}" if isinstance(e, ToolError) else f"Frame {i}: {type(e).__name__}: {e}"
             break
         # One record per frame, written as it lands: a cancelled job or a restart keeps what was made.
-        log_asset("repaint_frames", {
+        await record_asset("repaint_frames", {
             "action": prefix, "frame": i, "frames": len(frames), "prompt_id": prompt_id, "prompt": prompt,
             "prompt_used": used, "negative_used": negative or None, "seed": seed, "fast": fast, "transparent": transparent,
             "inputs": {"frame": hashed(name, data), "references": ref_log}, "seconds": round(elapsed, 1)}, images)
@@ -1932,7 +1954,7 @@ async def run_animation(tool: str, g: dict[str, Any], summary: dict[str, Any]) -
                 await asyncio.sleep(1)
             saved = [f for f in await collect_images(entry or {}) if f["type"] == "output"]
             if saved:
-                log_asset(tool, {**summary, "prompt_id": prompt_id, "incomplete": True,
+                await record_asset(tool, {**summary, "prompt_id": prompt_id, "incomplete": True,
                                  "error": f"{type(failure).__name__}: {failure}"[:500]}, saved)
         except Exception as e:  # noqa: BLE001  the first failure is the one to report
             log(f"{tool}: could not record what a failed run saved: {e!r}")
@@ -1977,11 +1999,11 @@ async def _frames_result(tool: str, summary: dict[str, Any], entry: dict[str, An
     files = frames + ([video] if video else [])
     if len(frames) != len(saves) or video is None:
         if files:
-            log_asset(tool, {**summary, "incomplete": True}, files)
+            await record_asset(tool, {**summary, "incomplete": True}, files)
         if len(frames) != len(saves):
             raise ToolError(f"ComfyUI saved {len(frames)} of {len(saves)} requested PNG frames.")
         raise ToolError("ComfyUI finished without a saved MP4. The PNG frames are recorded as an incomplete run.")
-    log_asset(tool, summary, files)  # stamps the project into summary
+    await record_asset(tool, summary, files)  # stamps the project into summary
     # One address per frame keeps a long action's result short; "bases" lists the others.
     summary["frames"] = [{"frame": n, "filename": f["filename"], "subfolder": f["subfolder"], "type": f["type"], "url": f["url"]}
                          for n, f in enumerate(frames, start=1)]
@@ -3101,6 +3123,8 @@ def glb_stats(data: bytes) -> dict[str, Any]:
         clen, ctype = struct.unpack_from("<I4s", data, off)
         chunks.append(data[off + 8: off + 8 + clen])
         off += 8 + clen
+    if not chunks:
+        raise ToolError("The GLB file has no JSON chunk.")
     g = json.loads(chunks[0])
     binb = chunks[1] if len(chunks) > 1 else b""
     acc = g.get("accessors", [])
@@ -3187,7 +3211,13 @@ async def optimize_glb(
                           "--width", str(int(texture_size)), "--height", str(int(texture_size))])
         for step in steps:
             proc = await asyncio.create_subprocess_exec(*step, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=600)
+            try:
+                out, _ = await asyncio.wait_for(proc.communicate(), timeout=600)
+            except TimeoutError:
+                # Stop the CLI so it releases the temporary files before cleanup.
+                proc.kill()
+                await proc.wait()
+                raise ToolError(f"gltf-transform {step[2]} took longer than 10 minutes and was stopped.") from None
             if proc.returncode != 0 or not Path(step[4]).exists():
                 raise ToolError(f"gltf-transform {step[2]} failed: {out.decode(errors='replace')[-1500:]}")
         result = Path(steps[-1][4]).read_bytes()
@@ -3197,7 +3227,7 @@ async def optimize_glb(
     summary = {"source": name, "before": before, "after": after, "target_faces": target_faces,
                "texture_size": texture_size, "texture_format": texture_format, "files": [file_entry(info, "3d")],
                "download_hint": 'curl -o <file>.glb "<url>"'}
-    log_asset("optimize_glb", summary, [info])
+    await record_asset("optimize_glb", summary, [info])
     return CallToolResult(content=[TextContent(type="text", text=json.dumps(summary, indent=2))])
 
 
@@ -3310,7 +3340,7 @@ async def pack_spritesheet(
                "files": [file_entry(png_info, "sprite_sheet"), file_entry(tres_info, "godot_spriteframes"),
                          file_entry(json_info, "frame_data")],
                "godot_hint": "Save the PNG at godot_res_path and the .tres anywhere in the project; set an AnimatedSprite2D's sprite_frames to the .tres."}
-    summary["project"], summary["project_context_version"] = log_asset(
+    summary["project"], summary["project_context_version"] = await record_asset(
         "pack_spritesheet", {**summary, "frame_sources": [[r.get("subfolder", ""), r.get("filename", "uploaded")]
                                                           for a in animations for r in (a.get("frames") or [])]},
         [png_info, tres_info, json_info])
@@ -3436,7 +3466,7 @@ async def export_icons(
     summary = {"source": name, "platforms": plats, "file_count": len(written), "files_in_zip": written,
                "files": [file_entry(zip_info, "icon_zip")], "preview": "left: opaque (iOS), middle: transparent, right: Android adaptive foreground",
                "download_hint": 'curl -o icons.zip "<url>" && unzip icons.zip'}
-    log_asset("export_icons", summary, [zip_info])
+    await record_asset("export_icons", summary, [zip_info])
     return CallToolResult(content=[TextContent(type="text", text=json.dumps(summary, indent=2)), png_preview(preview, 800)])
 
 
@@ -3604,7 +3634,7 @@ async def approve_asset(
             path, digest = _resolve_asset(ref)
             picks[key].append({"file": path, "sha256": digest})
     summary: dict[str, Any] = {**picks, "notes": notes}
-    log_asset("approve_asset", summary, [])
+    await record_asset("approve_asset", summary, [])
     summary["note"] = "Recorded as the owner's selection (see asset_history)."
     return json.dumps(summary, indent=2, ensure_ascii=False)
 
@@ -4137,6 +4167,44 @@ async def cancel_job(job_id: str) -> str:
 # ---------------------------------------------------------------------------
 _WIN_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(10)), *(f"LPT{i}" for i in range(10))}
 _uploads_used: dict[str, float] = {}  # signature -> expiry: each upload link works once
+# Used links are saved until they expire, so a restart does not make them work again.
+UPLOADS_USED_FILE = DATA_DIR / "uploads-used.json"
+_uploads_used_loaded = False
+# Links whose upload finished; only these are saved. One save at a time, so an
+# older copy never lands after a newer one.
+_uploads_finished: dict[str, float] = {}
+_uploads_save_lock = asyncio.Lock()
+
+
+def _load_uploads_used() -> None:
+    global _uploads_used_loaded
+    if _uploads_used_loaded:
+        return
+    _uploads_used_loaded = True
+    try:
+        saved = json.loads(UPLOADS_USED_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as e:
+        log(f"could not read the used upload links: {e!r}")
+        return
+    if isinstance(saved, dict):
+        now = time.time()
+        for sig, exp in saved.items():
+            if isinstance(sig, str) and isinstance(exp, (int, float)) and exp >= now:
+                _uploads_used.setdefault(sig, float(exp))
+                _uploads_finished.setdefault(sig, float(exp))
+
+
+def _save_uploads_used(snapshot: dict[str, float]) -> None:
+    temporary = UPLOADS_USED_FILE.with_name(f".{UPLOADS_USED_FILE.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        UPLOADS_USED_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(json.dumps(snapshot), encoding="utf-8")
+        os.replace(temporary, UPLOADS_USED_FILE)
+    except OSError as e:
+        log(f"could not save the used upload links: {e!r}")
+        temporary.unlink(missing_ok=True)
 
 
 def _safe_filename(name: str) -> str:
@@ -4294,6 +4362,7 @@ async def receive_signed_upload(scope: dict[str, Any], receive: Any, send: Any) 
         return await reply(405, 'Send the file with a PUT, for example:  curl -sS -T "<local file>" "<this link>"')
     if exp < time.time() or not nonce or not hmac.compare_digest(sig, _upload_sig(folder, name, project, exp, nonce)):
         return await reply(403, "Upload link is invalid or expired; get a new one with upload_link.")
+    _load_uploads_used()
     if sig in _uploads_used:
         return await reply(409, "This upload link was already used; get a new one with upload_link.")
     input_root = COMFY_DIRS["input"].resolve()
@@ -4356,6 +4425,13 @@ async def receive_signed_upload(scope: dict[str, Any], receive: Any, send: Any) 
         if e.status:
             return await reply(e.status, e.text)
         return
+    _uploads_finished[sig] = exp
+    async with _uploads_save_lock:
+        now = time.time()
+        for s, e in list(_uploads_finished.items()):
+            if e < now:
+                del _uploads_finished[s]
+        await asyncio.to_thread(_save_uploads_used, dict(_uploads_finished))
     sha = digest.hexdigest()
     rel = f"input/{folder}/{final}"
     _log_upload(project, rel, sha, got, name)

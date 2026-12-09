@@ -119,7 +119,11 @@ pub fn is_installed_monitor(data: &Path) -> bool {
 }
 
 pub fn replace_monitor(installed: &Installed) -> Result<(), String> {
-    install_current_monitor(&installed.data_dir).map(drop)
+    let executable = install_current_monitor(&installed.data_dir)?;
+    // The Installed apps entry only adds a way to uninstall. A failure to
+    // record it must not undo a verified installation.
+    let _ = crate::app_registration::register(&installed.data_dir, &executable);
+    Ok(())
 }
 
 pub fn launch_installed_monitor(data: &Path, cleanup_stage: &Path) -> Result<(), String> {

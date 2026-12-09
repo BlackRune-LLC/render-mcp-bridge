@@ -46,18 +46,20 @@ To keep your runtime, shortcuts, and token when reinstalling, select the existin
 
 ## Windows installation, repair, and removal
 
-On the wizard's **Install** step, choose a **Render Bridge installation folder** or accept the default. Select an empty folder for a new install. The **Settings → Advanced** panel shows the folder for an installed copy.
+On the wizard's **Install** step, choose a **Render Bridge installation folder** or accept the default, `%LOCALAPPDATA%\Render Bridge`. Select an empty folder for a new install. The **Settings → Advanced** panel shows the folder for an installed copy. Setup installs the Render Bridge app into that folder and lists it as **Render Bridge** in the Start menu and in **Settings → Apps → Installed apps**. The setup program itself is not installed.
+
+Installations from before 0.3.0 used `%LOCALAPPDATA%\comfy-mcp`. When you update one in that default folder, setup moves it to `%LOCALAPPDATA%\Render Bridge` and repoints its Start menu, sign-in, and Gaming Mode shortcuts. Exit the tray app and stop its server first: if anything still has files open in the old folder, setup leaves the installation where it is and updates it in place. When setup or the update finishes, it lists anything it could not update, such as a shortcut. After a move, copy the agent setup prompt from **Connect** again, because the token file path changed. A sign-in task or script you set up yourself, such as one that runs `RenderBridgeMonitor.exe --start-attached-if-enabled` or `start_mcp_server.bat`, still names the old folder: point it at the new one. An installation in a folder you chose, or chosen with `RENDER_BRIDGE_DATA_DIR`, is never moved.
 
 To repair Render Bridge, exit the tray app and stop that installation's Render Bridge server. Run the standard setup wizard again, select the same ComfyUI build, and choose the same Render Bridge installation folder. Setup checks a replacement runtime before activating it.
 
-To uninstall, run the setup wizard from a location outside the installation folder. On **Prerequisites**, choose **Uninstall Render Bridge**, select the installation folder, and confirm. Close the matching tray app and stop its Render Bridge server first. The uninstaller removes the runtime and tray files it can verify and the shortcuts that still point to that installation. It preserves saved settings, the private token, project records, job history, crash reports, and ComfyUI assets. If an older installation has no ownership information, repair it in place first. Older runtime files whose ownership cannot be verified stay in the selected folder.
+To uninstall, open **Settings → Apps → Installed apps**, find **Render Bridge**, and choose **Uninstall**. You can also run the setup wizard from a location outside the installation folder, choose **Uninstall Render Bridge** on **Prerequisites**, select the installation folder, and confirm. Close the matching tray app and stop its Render Bridge server first. The uninstaller removes the runtime and tray files it can verify and the shortcuts that still point to that installation. It preserves saved settings, the private token, project records, job history, crash reports, and ComfyUI assets. If an older installation has no ownership information, repair it in place first. Older runtime files whose ownership cannot be verified stay in the selected folder.
 
 ## Local crash logs
 
 In the Windows control panel, use **Settings → Diagnostics → Open crash logs** after a report exists. You can also open the folder directly after a crash.
 
-- **Windows** `%LOCALAPPDATA%\comfy-mcp\crash-logs`
-- **macOS and Linux** `${XDG_DATA_HOME:-$HOME/.local/share}/comfy-mcp/crash-logs`
+- **Windows** `%LOCALAPPDATA%\Render Bridge\crash-logs`
+- **macOS and Linux** `${XDG_DATA_HOME:-$HOME/.local/share}/render-bridge/crash-logs`
 
 Render Bridge keeps the latest JSON report for each component in the default user data location, including when you choose another installation folder. On Windows, macOS, and Linux, the desktop app uses `desktop.json` for panics and window errors. The server and terminal installer use `server.json` and `terminal-installer.json` for unexpected Python errors at their entry points. The reports contain basic diagnostics and omit exception messages, full file paths, credentials, prompts, and memory dumps. Fatal operating system errors and forced termination can prevent a report from being written. Sending a report for support is up to you. [Privacy and network use](../PRIVACY.md)
 
@@ -74,7 +76,7 @@ Set other environment variables on the render host before starting Render Bridge
 | `COMFY_ROOT` | The ComfyUI data directory, default `~/ComfyUI` in the terminal installer and manual setup. |
 | `COMFY_INPUT_DIR`, `COMFY_OUTPUT_DIR` | Absolute folders used by the selected ComfyUI build. Default `input` and `output` under `COMFY_ROOT`. |
 | `COMFY_URL` | Loopback HTTP or HTTPS API address for ComfyUI, default `http://127.0.0.1:8188`. Set this if your build uses a different local port. |
-| `COMFY_MCP_DATA_DIR` | Choose a private runtime and data location. The desktop installer can also choose one. |
+| `RENDER_BRIDGE_DATA_DIR` | Choose a private runtime and data location. The desktop installer can also choose one. The pre-0.3.0 name `COMFY_MCP_DATA_DIR` still works when this is unset. |
 | `MCP_PORT` | MCP endpoint port, default `8189`. Setup remembers a custom port in the installation's `mcp-port` file so shortcuts and updates reuse it. To change a saved port, stop Render Bridge, edit or remove that file, and update your MCP client or tunnel. |
 | `MCP_TOKEN_FILE` | Private file containing the MCP bearer token. Keep it outside shared folders. |
 | `PUBLIC_URLS` | Comma-separated named base URLs for signed uploads and downloads. Defaults to loopback at the MCP port. Example `local=http://127.0.0.1:8189,private=https://render.example.net`. |

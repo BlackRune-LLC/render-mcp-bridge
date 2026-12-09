@@ -136,8 +136,11 @@ try {
     $root = [IO.Path]::GetDirectoryName($launcher)
     $shim = Join-Path $root '.venv\Scripts\python.exe'
     $server = Join-Path $root 'comfy_mcp_server.py'
-    $cmd = Join-Path $env:SystemRoot 'System32\cmd.exe'
-    $script:Netstat = Join-Path $env:SystemRoot 'System32\netstat.exe'
+    # The app passes the system folder Windows reports; %SystemRoot% can be changed.
+    $system = $env:RB_SYSTEM_DIR
+    if (-not [IO.Path]::IsPathRooted($system)) { exit 1 }
+    $cmd = Join-Path $system 'cmd.exe'
+    $script:Netstat = Join-Path $system 'netstat.exe'
     if (-not (Is-Regular $launcher) -or -not (Is-Regular $shim) -or -not (Is-Regular $server)) {
         exit 1
     }

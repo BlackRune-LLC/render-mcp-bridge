@@ -42,7 +42,7 @@ Verify the connection with the read-only server_status tool. If this session can
 
 ## Configure the client
 
-1. Start Render Bridge so it creates its private token file. Setup displays its path. The default is `%LOCALAPPDATA%\comfy-mcp\token.txt` on Windows or `${XDG_DATA_HOME:-$HOME/.local/share}/comfy-mcp/token.txt` on macOS and Linux.
+1. Start Render Bridge so it creates its private token file. Setup displays its path. The default is `%LOCALAPPDATA%\Render Bridge\token.txt` on Windows or `${XDG_DATA_HOME:-$HOME/.local/share}/render-bridge/token.txt` on macOS and Linux. Installations from before 0.3.0 use `comfy-mcp` as the folder name until they move.
 2. Add a user-scoped server with a unique name your client accepts, such as `render-bridge`. If an entry already points to this endpoint, keep its name. Use the Render Bridge URL ending in `/mcp`. The default on the render host is `http://127.0.0.1:8189/mcp`. For a client on another device, use the URL from [Connect from another device](#connect-from-another-device).
 3. If the client asks for a bearer token, supply the token value. If it asks for a header, use `Authorization` with value `Bearer <token>`. Give that credential to trusted agents with access to the server's tools and asset records. Keep it in the client's secret storage, environment, or private user settings.
 

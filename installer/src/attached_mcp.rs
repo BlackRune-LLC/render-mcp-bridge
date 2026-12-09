@@ -169,8 +169,13 @@ fn with_stop_setting(
 }
 
 fn powershell(script: &str) -> Result<std::process::Command, String> {
-    let system_root = std::env::var_os("SystemRoot").ok_or("Windows PowerShell is unavailable.")?;
-    let program = PathBuf::from(system_root).join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    // Ask Windows for its system folder instead of trusting %SystemRoot%,
+    // which any program the user runs could change.
+    let system = crate::python_install::system_dir().ok_or("Windows PowerShell is unavailable.")?;
+    let program = system
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
     if !program.is_file() {
         return Err("Windows PowerShell is unavailable.".into());
     }
@@ -196,7 +201,10 @@ fn run_controller(data_dir: &Path, manifest: &Registration, action: Action) -> R
         Action::Start | Action::AutoStart => "start",
         Action::Stop => "stop",
     };
+    let system =
+        crate::python_install::system_dir().ok_or("Could not run the attached MCP controller.")?;
     let status = powershell(SCRIPT)?
+        .env("RB_SYSTEM_DIR", system)
         .env("RB_ATTACHED_PORT", manifest.port.to_string())
         .env("RB_ATTACHED_LAUNCHER", &manifest.launcher)
         .env("RB_ATTACHED_OPERATION", operation)

@@ -167,3 +167,28 @@ class SignedDownloadTests(unittest.IsolatedAsyncioTestCase):
                                 send=send, receive=receive, spec_version="2.3")
         self.assertNotIn(("upstream-body", 1), events)
         self.assertIn(("upstream-closed", None), events)
+
+
+class UsedUploadLinkTests(unittest.TestCase):
+    def test_a_used_upload_link_stays_used_after_a_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            used = Path(directory) / "uploads-used.json"
+            now = time.time()
+            with (
+                patch.object(bridge, "UPLOADS_USED_FILE", used),
+                patch.object(bridge, "_uploads_used", {"live": now + 600, "old": now - 1}),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                bridge._save_uploads_used(dict(bridge._uploads_used))
+            with (
+                patch.object(bridge, "UPLOADS_USED_FILE", used),
+                patch.object(bridge, "_uploads_used", {}),
+                patch.object(bridge, "_uploads_finished", {}),
+                patch.object(bridge, "_uploads_used_loaded", False),
+            ):
+                bridge._load_uploads_used()
+                self.assertIn("live", bridge._uploads_used)
+                self.assertNotIn("old", bridge._uploads_used)
+                # A reloaded link is kept in the next save too.
+                self.assertIn("live", bridge._uploads_finished)
+            self.assertEqual(list(Path(directory).iterdir()), [used])

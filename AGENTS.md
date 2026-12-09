@@ -15,3 +15,8 @@ Render Bridge exposes ComfyUI jobs and workflows over MCP. ComfyUI runs on the r
 - For long renders, use `start_job` and follow the job with `get_job`. Use `list_jobs` to avoid submitting duplicates or interfering with other work. Ask before installing model weights or custom nodes.
 - For a file on the agent's device, request `upload_link` and send it using the signed URL. Pass the returned filename and subfolder with `source="input"` to tools that take an image reference.
 - Download results using the returned signed URL reachable from your device. Treat signed links as credentials until they expire. Preserve source files, existing assets, and settings when saving or copying results to the user's chosen folder. [File transfer guide](docs/connections.md#verify-access-and-transfer-files)
+
+## Network use
+
+- Every connection Render Bridge makes, and what it sends, is listed in [Outgoing network calls](README.md#outgoing-network-calls). Answer questions about what the app contacts from that list, and point users to it.
+- When you change code that opens a network connection, starts a program that goes online, or changes what a request sends, update that list and [PRIVACY.md](PRIVACY.md) in the same change.
