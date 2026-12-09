@@ -22,6 +22,8 @@ class MakeRoomTests(unittest.IsolatedAsyncioTestCase):
             patch.object(bridge, "_state", {}),
             patch.object(bridge, "log"),
             patch.object(bridge.asyncio, "sleep", AsyncMock()),
+            patch.object(bridge, "_queue_busy", AsyncMock(return_value=False)),
+            patch.object(bridge, "comfy_memory_mode", AsyncMock(return_value="normal (automatic)")),
         ]
         for item in self.patches:
             item.start()
@@ -41,10 +43,21 @@ class MakeRoomTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await bridge.make_room())
         self.free.assert_not_awaited()
 
-    async def test_low_vram_frees_memory_and_goes_ahead_when_it_recovers(self):
+    async def test_low_vram_frees_local_llms_only_and_goes_ahead_when_it_recovers(self):
         with self.readings(stats(1), stats(1), stats(18)):
             self.assertIsNone(await bridge.make_room())
-        self.free.assert_awaited_once()
+        self.free.assert_awaited_once_with("low VRAM before a job", comfy=False)
+
+    async def test_a_busy_comfyui_queue_is_left_alone(self):
+        with patch.object(bridge, "_queue_busy", AsyncMock(return_value=True)), self.readings(stats(0.5)):
+            self.assertIsNone(await bridge.make_room())
+        self.free.assert_not_awaited()
+
+    async def test_gpu_only_comfyui_cannot_fall_back_to_ram(self):
+        with patch.object(bridge, "comfy_memory_mode", AsyncMock(return_value="gpu-only")), \
+                self.readings(*[stats(1)] * 6), self.assertRaises(bridge.ToolError) as caught:
+            await bridge.make_room()
+        self.assertIn("--gpu-only", str(caught.exception))
 
     async def test_still_short_falls_back_to_system_ram_with_a_note(self):
         with self.readings(*[stats(1)] * 6):
@@ -69,6 +82,25 @@ class MakeRoomTests(unittest.IsolatedAsyncioTestCase):
         with self.readings(None):
             self.assertIsNone(await bridge.make_room())
         self.free.assert_not_awaited()
+
+
+class MemoryStatsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_comfyuis_own_cached_models_count_as_available(self):
+        response = unittest.mock.Mock()
+        response.json.return_value = {
+            "system": {"ram_free": 40 * GB},
+            "devices": [{"type": "cuda", "vram_total": 24 * GB, "vram_free": 1 * GB,
+                         "torch_vram_total": 20 * GB, "torch_vram_free": 0}]}
+        with patch.object(bridge._http, "get", AsyncMock(return_value=response)):
+            result = await bridge.memory_stats()
+        # 1 GB free on the device plus 20 GB ComfyUI holds: other programs use only 3 GB.
+        self.assertEqual(result, {"vram_free": 21 * GB, "vram_total": 24 * GB, "ram_free": 40 * GB})
+
+    async def test_a_cpu_only_comfyui_has_no_gpu_to_check(self):
+        response = unittest.mock.Mock()
+        response.json.return_value = {"system": {}, "devices": [{"type": "cpu", "vram_total": 0}]}
+        with patch.object(bridge._http, "get", AsyncMock(return_value=response)):
+            self.assertIsNone(await bridge.memory_stats())
 
 
 class OutOfMemoryTests(unittest.IsolatedAsyncioTestCase):

@@ -694,14 +694,20 @@ def _is_out_of_memory(detail: Any) -> bool:
 
 
 async def memory_stats() -> dict[str, int] | None:
-    """Free and total VRAM of ComfyUI's first GPU, and free system RAM, in bytes. None when unknown or no GPU."""
+    """VRAM other programs leave for ComfyUI on its first GPU, total VRAM, and free system RAM, in bytes.
+
+    ComfyUI's vram_free counts its own cached models as used. Those it frees by itself when a job needs the room,
+    so "vram_free" here adds back the memory ComfyUI's PyTorch holds: what remains used is other programs'.
+    None when unknown or there is no GPU.
+    """
     try:
         stats = (await _http.get("/system_stats", timeout=5)).json()
         system = stats.get("system", {})
         for device in stats.get("devices", []):
             total = int(device.get("vram_total") or 0)
             if total > 0 and str(device.get("type", "cuda")) != "cpu":
-                return {"vram_free": int(device.get("vram_free") or 0), "vram_total": total,
+                held = max(0, int(device.get("torch_vram_total") or 0) - int(device.get("torch_vram_free") or 0))
+                return {"vram_free": min(total, int(device.get("vram_free") or 0) + held), "vram_total": total,
                         "ram_free": int(system.get("ram_free") or 0)}
     except (httpx.HTTPError, ValueError, TypeError, AttributeError):
         pass
@@ -712,14 +718,15 @@ def _gb(value: int) -> str:
     return f"{value / 2**30:.1f} GB"
 
 
-async def free_memory(reason: str) -> None:
-    """Free the GPU for a job: local LLM servers' models first, then ComfyUI's cached models."""
+async def free_memory(reason: str, comfy: bool = True) -> None:
+    """Free the GPU for a job: local LLM servers' models, then ComfyUI's cached models when `comfy` is true."""
     unloaded = await free_local_llms()
-    try:
-        await _http.post("/free", json={"unload_models": True, "free_memory": True}, timeout=10)
-    except httpx.HTTPError:
-        pass
-    _state.update(models_loaded=False, last_unload=time.time(), last_unload_reason=reason)
+    if comfy:
+        try:
+            await _http.post("/free", json={"unload_models": True, "free_memory": True}, timeout=10)
+        except httpx.HTTPError:
+            pass
+        _state.update(models_loaded=False, last_unload=time.time(), last_unload_reason=reason)
     log(f"Freed memory ({reason}){': ' + ', '.join(unloaded) if unloaded else ''}")
 
 
@@ -732,19 +739,33 @@ async def make_room() -> str | None:
     """
     if MIN_FREE_VRAM_BYTES <= 0:
         return None
+    try:
+        if await _queue_busy():
+            # ComfyUI is running another prompt, which holds memory of its own; this job waits its turn behind it.
+            return None
+    except (httpx.HTTPError, ValueError):
+        pass
     stats = await memory_stats()
     if stats is None or stats["vram_free"] >= MIN_FREE_VRAM_BYTES:
         return None
-    log(f"Only {_gb(stats['vram_free'])} of VRAM free, below {_gb(MIN_FREE_VRAM_BYTES)}: freeing memory.")
-    await free_memory("low VRAM before a job")
+    log(f"Only {_gb(stats['vram_free'])} of VRAM is left by other programs, below {_gb(MIN_FREE_VRAM_BYTES)}: "
+        "asking local LLM servers to unload.")
+    # ComfyUI's own cache already counts as free, so only other programs' memory can help here.
+    await free_memory("low VRAM before a job", comfy=False)
     for _ in range(5):
         await asyncio.sleep(2)
         stats = await memory_stats() or stats
         if stats["vram_free"] >= MIN_FREE_VRAM_BYTES:
             _state["last_memory_check"] = f"Freed memory: {_gb(stats['vram_free'])} of VRAM free."
             return None
-    short = (f"Only {_gb(stats['vram_free'])} of {_gb(stats['vram_total'])} VRAM is free after unloading models, "
-             f"below the {_gb(MIN_FREE_VRAM_BYTES)} safety floor. Another program is using the GPU.")
+    short = (f"Other programs leave only {_gb(stats['vram_free'])} of {_gb(stats['vram_total'])} VRAM after local "
+             f"LLMs were asked to unload, below the {_gb(MIN_FREE_VRAM_BYTES)} safety floor.")
+    mode = await comfy_memory_mode() or ""
+    if RAM_FALLBACK and mode.startswith(("gpu-only", "highvram")):
+        _state["last_memory_check"] = short
+        raise ToolError(f"{short} ComfyUI runs with --{mode.split(',')[0]}, which keeps whole models on the GPU, so "
+                        "it cannot use system RAM. Nothing was queued. Ask the user to close the program using the "
+                        "GPU, or to start ComfyUI without that flag, then retry.")
     if RAM_FALLBACK and stats["ram_free"] >= MIN_FREE_RAM_BYTES:
         note = (f"{short} The job runs with part of the model in system RAM ({_gb(stats['ram_free'])} free), "
                 "so it is slower than usual.")

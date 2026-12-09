@@ -244,10 +244,10 @@ To go the other way automatically, select **Unload local LLM models before each 
 
 Running out of GPU memory in the middle of a job wastes the job and can leave ComfyUI in a bad state. Render Bridge checks before each job, in **Settings → Server → Memory safety net**:
 
-1. It reads free GPU memory and free system RAM from ComfyUI. If the GPU has at least **Keep this much VRAM free** (2 GB by default), the job starts.
-2. If not, it asks Ollama, LM Studio, and ComfyUI to unload their models, and checks again for up to 10 seconds.
-3. If the GPU is still short, another program is using it. With **run the job partly in system RAM** on (the default), the job runs anyway, slower, as long as at least **Keep this much RAM free** (8 GB by default) of system RAM is free, and the agent is told why. Otherwise the job is refused before anything is queued, and the agent is told to ask you to free the GPU or switch to Local LLM Mode.
-4. If ComfyUI still runs out of memory during a job, Render Bridge frees memory and runs it once more. A second failure is reported.
+1. It reads from ComfyUI how much GPU memory other programs leave for it, and how much system RAM is free. ComfyUI's own cached models count as free, because ComfyUI unloads them by itself when a job needs the room. If at least **Keep this much VRAM free** (2 GB by default) is left, the job starts. While ComfyUI is already running or has queued another prompt, the check is skipped and the job waits its turn.
+2. If not, it asks Ollama and LM Studio to unload their models, and checks again for up to 10 seconds.
+3. If the GPU is still short, another program is using it. With **run the job partly in system RAM** on (the default), the job runs anyway, slower, as long as at least **Keep this much RAM free** (8 GB by default) of system RAM is free, and the agent is told why. If ComfyUI was started with `--gpu-only` or `--highvram`, it cannot use system RAM, so the job is refused. Otherwise the job is refused before anything is queued and the agent is told to ask you to free the GPU or switch to Local LLM Mode.
+4. If ComfyUI still runs out of memory during a job, Render Bridge frees memory, ComfyUI's cached models included, and runs it once more. A second failure is reported.
 
 `server_status` shows the settings and the last check under `memory_safety`, and a background job's result says when it ran in system RAM. A VRAM floor of `0` turns the safety net off. Unloading here happens only when memory is short, even if **Unload local LLM models before each image job** is off.
 

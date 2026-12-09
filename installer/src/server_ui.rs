@@ -368,7 +368,7 @@ impl ServerEditor {
         field_label(ui, "Memory safety net");
         caption(
             ui,
-            "Before each job, Render Bridge checks free GPU memory. Below the floor, it asks Ollama, LM Studio, and ComfyUI to unload models and checks again. After an out-of-memory failure it frees memory and retries once. A floor of 0 turns this off.",
+            "Before each job, Render Bridge checks how much GPU memory other programs leave for ComfyUI (ComfyUI's own cached models count as free). Below the floor, it asks Ollama and LM Studio to unload and checks again. After an out-of-memory failure it frees memory, ComfyUI's cache included, and retries once. A floor of 0 turns this off.",
         );
         egui::Grid::new("server-memory")
             .num_columns(2)
