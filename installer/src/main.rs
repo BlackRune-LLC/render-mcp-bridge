@@ -5461,7 +5461,6 @@ fn tray_key(mode: &LaunchMode) -> Option<String> {
     Some(format!("{:016x}", hash.finish()))
 }
 
-#[cfg(windows)]
 /// At sign-in, the tray app also starts a registered attached server, so one startup entry does both. It honors
 /// an explicit Stop from the tray, like `--start-attached-if-enabled`.
 #[cfg(windows)]
@@ -5477,6 +5476,7 @@ fn start_attached_at_sign_in(data: &Path) {
         });
 }
 
+#[cfg(windows)]
 fn startup_setting(mode: &LaunchMode) -> Option<StartupSetting> {
     use std::ffi::OsString;
     let (flag, value, comfy_url) = match mode {
