@@ -46,6 +46,7 @@ from PIL import ImageChops, ImageFilter, ImageOps
 from mcp.server._otel import OpenTelemetryMiddleware
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 from starlette.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 
@@ -54,28 +55,103 @@ try:
     COMFY_URL = backend_url(os.environ.get("COMFY_URL", DEFAULT_URL))
 except ValueError as exc:
     raise SystemExit(f"Invalid COMFY_URL. {exc}") from None
+SERVER_OPTIONS_FILE = DATA_DIR / "server.json"
+# Options the desktop app saves for its server: name -> (variable, default, minimum, maximum).
+# A variable set in the environment that starts the server wins over the file.
+SERVER_OPTION_LIMITS = {
+    "idle_unload_min": ("IDLE_UNLOAD_MIN", 10, 0, 1440),
+    "job_timeout_min": ("JOB_TIMEOUT_MIN", 15, 1, 1440),
+    "queue_wait_max_min": ("QUEUE_WAIT_MAX_MIN", 240, 1, 10080),
+    "download_link_days": ("DOWNLOAD_LINK_DAYS", 1, 0.01, 30),
+    "upload_max_mb": ("UPLOAD_MAX_MB", 2048, 1, 65536),
+}
+# Private networks a saved network address may be on: home and office networks, and the
+# shared range Tailscale and other private overlay networks use.
+NETWORK_RANGES = tuple(ipaddress.ip_network(net) for net in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"))
+
+
+def private_network_address(value: str) -> bool:
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return address.version == 4 and any(address in net for net in NETWORK_RANGES)
+
+
+def load_server_options(path: Path) -> dict[str, Any]:
+    """Read the saved server options, or {} when there is no file."""
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(64 * 1024 + 1)
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        raise SystemExit(f"The server options file could not be read: {path}") from None
+    try:
+        options = json.loads(raw) if len(raw) <= 64 * 1024 else None
+    except (UnicodeDecodeError, ValueError):
+        options = None
+    if not isinstance(options, dict):
+        raise SystemExit(f"The server options file is not a JSON object: {path}")
+    unknown = set(options) - set(SERVER_OPTION_LIMITS) - {"network_address"}
+    if unknown:
+        raise SystemExit(f"The server options file has unknown settings: {', '.join(sorted(unknown))}.")
+    for name, (_variable, _default, low, high) in SERVER_OPTION_LIMITS.items():
+        value = options.get(name)
+        if value is None:
+            continue
+        try:
+            valid = (not isinstance(value, bool) and isinstance(value, (int, float))
+                     and math.isfinite(value) and low <= value <= high)
+        except OverflowError:
+            valid = False
+        if not valid:
+            raise SystemExit(f"Set {name} in the server options file to a number from {low} to {high}.")
+    address = options.get("network_address", "")
+    if not isinstance(address, str) or (address and not private_network_address(address)):
+        raise SystemExit("Set network_address in the server options file to a private IPv4 address "
+                         "of this computer, or leave it empty.")
+    return options
+
+
+SERVER_OPTIONS = load_server_options(SERVER_OPTIONS_FILE)
+
+
+def server_option(name: str) -> str:
+    variable, default, _low, _high = SERVER_OPTION_LIMITS[name]
+    return os.environ.get(variable) or str(SERVER_OPTIONS.get(name, default))
+
+
+NETWORK_ADDRESS = "" if "MCP_HOST" in os.environ else SERVER_OPTIONS.get("network_address", "")
 MCP_HOSTS = [host.strip() for host in os.environ.get("MCP_HOST", "127.0.0.1").split(",") if host.strip()]
+if NETWORK_ADDRESS:
+    MCP_HOSTS.append(NETWORK_ADDRESS)
 MCP_PORT = int(os.environ.get("MCP_PORT", "8189"))
+_DEFAULT_PUBLIC_URLS = f"local=http://127.0.0.1:{MCP_PORT}"
+if NETWORK_ADDRESS:
+    # The network address also works on this computer, so it is the default link.
+    _DEFAULT_PUBLIC_URLS = f"network=http://{NETWORK_ADDRESS}:{MCP_PORT},{_DEFAULT_PUBLIC_URLS}"
 PUBLIC_URLS = {
     label.strip(): url.strip().rstrip("/")
     for label, url in (
         entry.split("=", 1)
-        for entry in os.environ.get("PUBLIC_URLS", f"local=http://127.0.0.1:{MCP_PORT}").split(",")
+        for entry in os.environ.get("PUBLIC_URLS", _DEFAULT_PUBLIC_URLS).split(",")
         if "=" in entry
     )
     if label.strip() and url.strip()
 }
 PUBLIC_URL = next(iter(PUBLIC_URLS.values()), "")
-LINK_TTL_S = float(os.environ.get("DOWNLOAD_LINK_DAYS", "1")) * 86400
+LINK_TTL_S = float(server_option("download_link_days")) * 86400
 TOKEN_FILE = Path(os.environ.get("MCP_TOKEN_FILE", DATA_DIR / "token.txt")).expanduser()
-DEFAULT_TIMEOUT_S = int(float(os.environ.get("JOB_TIMEOUT_MIN", "15")) * 60)
-QUEUE_WAIT_MAX_S = float(os.environ.get("QUEUE_WAIT_MAX_MIN", "240")) * 60
-IDLE_UNLOAD_S = float(os.environ.get("IDLE_UNLOAD_MIN", "10")) * 60
+DEFAULT_TIMEOUT_S = int(float(server_option("job_timeout_min")) * 60)
+QUEUE_WAIT_MAX_S = float(server_option("queue_wait_max_min")) * 60
+IDLE_UNLOAD_S = float(server_option("idle_unload_min")) * 60
 COMFY_BUSY_WAIT_S = float(os.environ.get("COMFY_BUSY_WAIT_S", "60"))
 PAUSE_FLAG = Path(os.environ.get("PAUSE_FLAG", DATA_DIR / "gaming_mode.flag")).expanduser()
 PAUSED_MSG = "Gaming mode is on. Render Bridge is not accepting new GPU work. Retry when gaming mode is off."
 UPLOAD_SUBFOLDER = "uploads"
-UPLOAD_MAX_BYTES = int(float(os.environ.get("UPLOAD_MAX_MB", "2048")) * 1024 * 1024)
+UPLOAD_MAX_BYTES = int(float(server_option("upload_max_mb")) * 1024 * 1024)
 
 
 def is_loopback(host: str) -> bool:
@@ -87,12 +163,36 @@ def is_loopback(host: str) -> bool:
         return False
 
 
+def transport_security() -> TransportSecuritySettings | None:
+    """Accept Host and Origin headers only for this server's own addresses.
+
+    The SDK checks them only when the first listen address is loopback, and then
+    allows loopback names alone, which would refuse clients that reach a saved
+    network address or a configured public URL. Keep its choice to check, and
+    add those addresses.
+    """
+    if not is_loopback(MCP_HOSTS[0]):
+        return None
+    names = {"127.0.0.1", "localhost", "[::1]"}
+    for value in [*MCP_HOSTS, *(urlsplit(url).hostname or "" for url in PUBLIC_URLS.values())]:
+        if value and value not in ("0.0.0.0", "::"):
+            names.add(f"[{value}]" if ":" in value else value)
+    names = sorted(names)
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[*names, *(f"{name}:*" for name in names)],
+        allowed_origins=[f"{scheme}://{name}{port}" for scheme in ("http", "https")
+                         for name in names for port in ("", ":*")],
+    )
+
+
 def validate_server_settings() -> None:
     if not math.isfinite(IDLE_UNLOAD_S) or IDLE_UNLOAD_S < 0:
         raise SystemExit("Set IDLE_UNLOAD_MIN to a finite non-negative number of minutes.")
     if not MCP_HOSTS or not 1 <= MCP_PORT <= 65535:
         raise SystemExit("Set MCP_HOST and MCP_PORT to valid listen addresses and a port.")
-    if any(not is_loopback(host) for host in MCP_HOSTS):
+    if any(not is_loopback(host) for host in MCP_HOSTS if host != NETWORK_ADDRESS):
+        # A network address saved in the server options is the owner's opt-in.
         if os.environ.get("MCP_ALLOW_REMOTE") != "1":
             raise SystemExit("Set MCP_ALLOW_REMOTE=1 to listen beyond loopback. Use a private tunnel or TLS proxy.")
         if "PUBLIC_URLS" not in os.environ:
@@ -647,6 +747,8 @@ def lifecycle_status() -> dict[str, Any]:
         "auto_start_comfy": False,
         "gaming_mode": (since := paused_since()) is not None,
         "gaming_mode_since": since,
+        "network_address": NETWORK_ADDRESS or None,
+        "network_listening": _state.get("network_listening"),
     }
 
 
@@ -1154,11 +1256,12 @@ def comfy_view_url(img: dict[str, Any]) -> str:
     return f"{COMFY_URL}/view?{q}"
 
 
-def signed_url(img: dict[str, Any], base: str = PUBLIC_URL) -> str:
+def signed_url(img: dict[str, Any], base: str | None = None) -> str:
     """Public download URL served by this MCP server: /files/<name>?subfolder&type&exp&sig (no auth header needed)."""
     filename, subfolder, ftype = img["filename"], img.get("subfolder", ""), img.get("type", "output")
     exp = int(time.time() + LINK_TTL_S)
     q = urlencode({"subfolder": subfolder, "type": ftype, "exp": exp, "sig": _link_sig(filename, subfolder, ftype, exp)})
+    base = PUBLIC_URL if base is None else base
     return f"{base}/files/{quote(filename)}?{q}"
 
 
@@ -4490,6 +4593,79 @@ class BearerAuth:
         await self.app(scope, receive, send)
 
 
+NETWORK_WAIT_S = 60
+# The saved network link, shown to agents only while the server listens there.
+_NETWORK_URL = PUBLIC_URLS.get("network") if NETWORK_ADDRESS and "PUBLIC_URLS" not in os.environ else None
+
+
+def _show_network_link(shown: bool) -> None:
+    global PUBLIC_URL
+    if _NETWORK_URL is None:
+        return
+    others = {label: url for label, url in PUBLIC_URLS.items() if label != "network"}
+    PUBLIC_URLS.clear()
+    if shown:
+        PUBLIC_URLS["network"] = _NETWORK_URL
+    PUBLIC_URLS.update(others)
+    PUBLIC_URL = next(iter(PUBLIC_URLS.values()), "")
+
+
+def _bind_network_socket(port: int) -> socket.socket | None:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    try:
+        sock.bind((NETWORK_ADDRESS, port))
+    except OSError as exc:
+        sock.close()
+        _state["network_error"] = str(exc)
+        return None
+    return sock
+
+
+async def serve_network_address(app: Any, port: int, main: uvicorn.Server) -> None:
+    """Listen on the saved network address once this computer has it.
+
+    At sign-in, Wi-Fi or Tailscale may not have its address yet, and another
+    network may hand out a different one. The server serves this computer
+    meanwhile and keeps trying: every 2 seconds for a minute, then every 30.
+    """
+    _state["network_listening"] = False
+    _show_network_link(False)
+    started = time.monotonic()
+    warned = False
+    while (sock := _bind_network_socket(port)) is None:
+        if not warned and time.monotonic() - started >= NETWORK_WAIT_S:
+            log(f"Not listening on {NETWORK_ADDRESS}:{port} yet ({_state.get('network_error')}). "
+                "Other devices can connect once this computer has that address; still trying.")
+            warned = True
+        for _ in range(30 if warned else 2):
+            if main.should_exit:
+                return
+            await asyncio.sleep(1)
+    # The main server runs the app's lifespan (the MCP session manager), which runs once.
+    server = uvicorn.Server(uvicorn.Config(app, host=NETWORK_ADDRESS, port=port, log_level="info",
+                                           access_log=False, timeout_graceful_shutdown=1, lifespan="off"))
+
+    async def follow_main() -> None:
+        while not main.should_exit:
+            await asyncio.sleep(0.5)
+        server.should_exit = True
+
+    follower = asyncio.create_task(follow_main())
+    _state["network_listening"] = True
+    _state.pop("network_error", None)
+    _show_network_link(True)
+    log(f"Render Bridge listening on {NETWORK_ADDRESS} at port {port} for other devices.")
+    try:
+        await server.serve(sockets=[sock])
+    finally:
+        follower.cancel()
+        sock.close()
+        _state["network_listening"] = False
+        _show_network_link(False)
+
+
 def bind_listen_sockets(hosts: list[str], port: int) -> list[socket.socket]:
     """One listening socket per address, exclusive on Windows (no other process can bind that exact address and port)."""
     socks: list[socket.socket] = []
@@ -4514,7 +4690,8 @@ def rotate_token() -> None:
         raise SystemExit("Set MCP_HOST and MCP_PORT to the stopped server's listen addresses and port.")
     # Reserve the configured listener while replacing its credential, so a
     # concurrent server startup cannot read the previous token and then bind.
-    sockets = bind_listen_sockets(MCP_HOSTS, MCP_PORT)
+    # The saved network address may be absent while the server is stopped.
+    sockets = bind_listen_sockets([host for host in MCP_HOSTS if host != NETWORK_ADDRESS], MCP_PORT)
     try:
         metadata = TOKEN_FILE.lstat()
         if not stat.S_ISREG(metadata.st_mode) or (
@@ -4567,8 +4744,9 @@ async def enable_gaming_mode() -> None:
 
 async def amain() -> None:
     validate_server_settings()
-    app = mcp.streamable_http_app(stateless_http=True, host=MCP_HOSTS[0], max_request_body_size=64 * 1024 * 1024)
-    sockets = bind_listen_sockets(MCP_HOSTS, MCP_PORT)
+    app = mcp.streamable_http_app(stateless_http=True, host=MCP_HOSTS[0], transport_security=transport_security(),
+                                  max_request_body_size=64 * 1024 * 1024)
+    sockets = bind_listen_sockets([host for host in MCP_HOSTS if host != NETWORK_ADDRESS], MCP_PORT)
     try:
         token = load_token()
     except BaseException:
@@ -4576,7 +4754,7 @@ async def amain() -> None:
             sock.close()
         raise
     _restore_jobs()
-    log(f"Render Bridge listening on {', '.join(MCP_HOSTS)} at port {MCP_PORT}.")
+    log(f"Render Bridge listening on {', '.join(h for h in MCP_HOSTS if h != NETWORK_ADDRESS)} at port {MCP_PORT}.")
     # Signed upload and download URLs include their own credentials in query strings.
     managed = bool(os.environ.get("RENDER_BRIDGE_MANAGED_ID"))
     server = uvicorn.Server(uvicorn.Config(
@@ -4595,11 +4773,19 @@ async def amain() -> None:
 
         threading.Thread(target=stop_on_wizard_exit, daemon=True).start()
     watcher = asyncio.create_task(idle_watcher())
+    network = (asyncio.create_task(serve_network_address(BearerAuth(app, token), MCP_PORT, server))
+               if NETWORK_ADDRESS else None)
     try:
         await server.serve(sockets=sockets)
     finally:
+        server.should_exit = True
         watcher.cancel()
         await asyncio.gather(watcher, return_exceptions=True)
+        if network is not None:
+            try:
+                await asyncio.wait_for(network, 5)
+            except (asyncio.TimeoutError, Exception):
+                pass
         await _http.aclose()
         for sock in sockets:
             sock.close()

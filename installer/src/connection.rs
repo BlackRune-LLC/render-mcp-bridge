@@ -74,6 +74,11 @@ impl RunningBridge {
     }
 }
 
+/// Listen variables cleared for the app's launches, so the installation's
+/// server.json decides where its server listens. Limits and PUBLIC_URLS set
+/// in the environment still win over server.json, as the docs say.
+pub(crate) const SERVER_VARIABLES: [&str; 2] = ["MCP_HOST", "MCP_ALLOW_REMOTE"];
+
 fn managed_server_command(
     installed: &Installed,
     settings: &setup::Settings,
@@ -91,7 +96,6 @@ fn managed_server_command(
         .env("COMFY_URL", &settings.comfy_url)
         .env("COMFY_INPUT_DIR", setup::folder(settings, "input"))
         .env("COMFY_OUTPUT_DIR", setup::folder(settings, "output"))
-        .env("MCP_HOST", "127.0.0.1")
         .env("MCP_PORT", port.to_string())
         .env("MCP_TOKEN_FILE", &installed.token_path)
         .env("RENDER_BRIDGE_MANAGED_ID", id)
@@ -100,6 +104,10 @@ fn managed_server_command(
             if cfg!(windows) { "1" } else { "0" },
         )
         .env_remove(PIPELINE_DATA_DIR);
+    // The installation's server.json decides where a managed server listens.
+    for variable in SERVER_VARIABLES {
+        command.env_remove(variable);
+    }
     #[cfg(windows)]
     if crate::shortcuts::existing_monitor_executable(&installed.data_dir).is_ok() {
         command.env(PIPELINE_DATA_DIR, &installed.data_dir);
