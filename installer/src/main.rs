@@ -4210,8 +4210,8 @@ impl Installer {
                     }
                     #[cfg(windows)]
                     if self.step == Step::Connect && self.installed.is_some() {
-                        ui.checkbox(&mut self.open_app_on_close, "Open Render Bridge now"
-                        ).on_hover_text("Open the Render Bridge app when setup closes.");
+                        ui.checkbox(&mut self.open_app_on_close, "Open Render Bridge now")
+                            .on_hover_text("Open the Render Bridge app when setup closes.");
                     }
                     if matches!(self.step, Step::Comfy | Step::Models | Step::Install)
                         && secondary(ui, "Back", idle).clicked()
