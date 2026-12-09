@@ -5665,7 +5665,12 @@ mod launch_tests {
         assert!(app_to_open(false, true, Step::Connect, some).is_none());
         assert!(app_to_open(true, false, Step::Connect, some).is_none());
         assert!(app_to_open(true, true, Step::Connect, None).is_none());
-        for step in [Step::Prerequisites, Step::Comfy, Step::Models, Step::Install] {
+        for step in [
+            Step::Prerequisites,
+            Step::Comfy,
+            Step::Models,
+            Step::Install,
+        ] {
             assert!(app_to_open(true, true, step, some).is_none());
         }
     }
