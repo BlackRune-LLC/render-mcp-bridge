@@ -1,6 +1,6 @@
 # Render Bridge changelog
 
-## Unreleased
+## 0.4.0
 
 - On Windows, Start or Stop for an attached server pressed while the sign-in start, another Start or Stop, or setup is still running now says the server is busy, instead of asking you to close a setup wizard.
 - On Windows, the app's own sign-in entry also starts an attached server, so one startup entry does both. A separate `--start-attached-if-enabled` entry is no longer needed.

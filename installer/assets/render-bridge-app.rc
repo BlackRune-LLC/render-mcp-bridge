@@ -3,8 +3,8 @@
 101 ICON "render-bridge.ico"
 
 1 VERSIONINFO
-FILEVERSION 0,3,0,0
-PRODUCTVERSION 0,3,0,0
+FILEVERSION 0,4,0,0
+PRODUCTVERSION 0,4,0,0
 FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
 FILEFLAGS 0
 FILEOS VOS_NT_WINDOWS32
@@ -17,12 +17,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "BlackRune LLC\0"
             VALUE "FileDescription", "Render Bridge\0"
-            VALUE "FileVersion", "0.3.0\0"
+            VALUE "FileVersion", "0.4.0\0"
             VALUE "InternalName", "render-bridge\0"
             VALUE "LegalCopyright", "Copyright (c) 2026 BlackRune LLC\0"
             VALUE "OriginalFilename", "RenderBridgeMonitor.exe\0"
             VALUE "ProductName", "Render Bridge\0"
-            VALUE "ProductVersion", "0.3.0\0"
+            VALUE "ProductVersion", "0.4.0\0"
         END
     END
     BLOCK "VarFileInfo"
