@@ -74,6 +74,18 @@ impl RunningBridge {
     }
 }
 
+/// Variables the server reads that the installation's server.json sets.
+pub(crate) const SERVER_VARIABLES: [&str; 8] = [
+    "MCP_HOST",
+    "MCP_ALLOW_REMOTE",
+    "PUBLIC_URLS",
+    "IDLE_UNLOAD_MIN",
+    "JOB_TIMEOUT_MIN",
+    "QUEUE_WAIT_MAX_MIN",
+    "DOWNLOAD_LINK_DAYS",
+    "UPLOAD_MAX_MB",
+];
+
 fn managed_server_command(
     installed: &Installed,
     settings: &setup::Settings,
@@ -91,7 +103,6 @@ fn managed_server_command(
         .env("COMFY_URL", &settings.comfy_url)
         .env("COMFY_INPUT_DIR", setup::folder(settings, "input"))
         .env("COMFY_OUTPUT_DIR", setup::folder(settings, "output"))
-        .env("MCP_HOST", "127.0.0.1")
         .env("MCP_PORT", port.to_string())
         .env("MCP_TOKEN_FILE", &installed.token_path)
         .env("RENDER_BRIDGE_MANAGED_ID", id)
@@ -100,6 +111,11 @@ fn managed_server_command(
             if cfg!(windows) { "1" } else { "0" },
         )
         .env_remove(PIPELINE_DATA_DIR);
+    // The installation's server.json decides these for a managed server, so
+    // the app's own environment cannot change where it listens.
+    for variable in SERVER_VARIABLES {
+        command.env_remove(variable);
+    }
     #[cfg(windows)]
     if crate::shortcuts::existing_monitor_executable(&installed.data_dir).is_ok() {
         command.env(PIPELINE_DATA_DIR, &installed.data_dir);

@@ -89,4 +89,6 @@ Set other environment variables on the render host before starting Render Bridge
 | `PAUSE_FLAG`, `PROVENANCE_DIR` | Optional local paths for Gaming Mode state and asset provenance. |
 | `COMFY_3D_WORKFLOW`, `GLTF_TRANSFORM_CLI` | Optional 3D workflow and GLB processing integrations. |
 
+On Windows, **Settings → Server** saves the network address and the idle unload, job time, queue wait, upload size, and download link options in the installation's `server.json`. The server reads that file at every start, from the app or the terminal command setup shows; a variable from the table set in the environment that starts it wins. Fields left empty use the defaults above. A `server.json` with an unknown setting, a value out of range, or a network address that is not a private IPv4 address stops the server with a message saying which.
+
 Use `server_status` after a restart to check the backend, queue, and idle timeout. Verify a remote connection on the device where the client runs. [Remote connections](connections.md#connect-from-another-device)

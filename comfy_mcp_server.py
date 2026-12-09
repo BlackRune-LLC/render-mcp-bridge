@@ -46,6 +46,7 @@ from PIL import ImageChops, ImageFilter, ImageOps
 from mcp.server._otel import OpenTelemetryMiddleware
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 from starlette.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 
@@ -54,28 +55,97 @@ try:
     COMFY_URL = backend_url(os.environ.get("COMFY_URL", DEFAULT_URL))
 except ValueError as exc:
     raise SystemExit(f"Invalid COMFY_URL. {exc}") from None
+SERVER_OPTIONS_FILE = DATA_DIR / "server.json"
+# Options the desktop app saves for its server: name -> (variable, default, minimum, maximum).
+# A variable set in the environment that starts the server wins over the file.
+SERVER_OPTION_LIMITS = {
+    "idle_unload_min": ("IDLE_UNLOAD_MIN", 10, 0, 1440),
+    "job_timeout_min": ("JOB_TIMEOUT_MIN", 15, 1, 1440),
+    "queue_wait_max_min": ("QUEUE_WAIT_MAX_MIN", 240, 1, 10080),
+    "download_link_days": ("DOWNLOAD_LINK_DAYS", 1, 0.01, 30),
+    "upload_max_mb": ("UPLOAD_MAX_MB", 2048, 1, 65536),
+}
+# Private networks a saved network address may be on: home and office networks, and the
+# shared range Tailscale and other private overlay networks use.
+NETWORK_RANGES = tuple(ipaddress.ip_network(net) for net in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"))
+
+
+def private_network_address(value: str) -> bool:
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    return address.version == 4 and any(address in net for net in NETWORK_RANGES)
+
+
+def load_server_options(path: Path) -> dict[str, Any]:
+    """Read the saved server options, or {} when there is no file."""
+    try:
+        with path.open("rb") as handle:
+            raw = handle.read(64 * 1024 + 1)
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        raise SystemExit(f"The server options file could not be read: {path}") from None
+    try:
+        options = json.loads(raw) if len(raw) <= 64 * 1024 else None
+    except (UnicodeDecodeError, ValueError):
+        options = None
+    if not isinstance(options, dict):
+        raise SystemExit(f"The server options file is not a JSON object: {path}")
+    unknown = set(options) - set(SERVER_OPTION_LIMITS) - {"network_address"}
+    if unknown:
+        raise SystemExit(f"The server options file has unknown settings: {', '.join(sorted(unknown))}.")
+    for name, (_variable, _default, low, high) in SERVER_OPTION_LIMITS.items():
+        value = options.get(name)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
+                                  or not math.isfinite(value) or not low <= value <= high):
+            raise SystemExit(f"Set {name} in the server options file to a number from {low} to {high}.")
+    address = options.get("network_address", "")
+    if not isinstance(address, str) or (address and not private_network_address(address)):
+        raise SystemExit("Set network_address in the server options file to a private IPv4 address "
+                         "of this computer, or leave it empty.")
+    return options
+
+
+SERVER_OPTIONS = load_server_options(SERVER_OPTIONS_FILE)
+
+
+def server_option(name: str) -> str:
+    variable, default, _low, _high = SERVER_OPTION_LIMITS[name]
+    return os.environ.get(variable) or str(SERVER_OPTIONS.get(name, default))
+
+
+NETWORK_ADDRESS = "" if "MCP_HOST" in os.environ else SERVER_OPTIONS.get("network_address", "")
 MCP_HOSTS = [host.strip() for host in os.environ.get("MCP_HOST", "127.0.0.1").split(",") if host.strip()]
+if NETWORK_ADDRESS:
+    MCP_HOSTS.append(NETWORK_ADDRESS)
 MCP_PORT = int(os.environ.get("MCP_PORT", "8189"))
+_DEFAULT_PUBLIC_URLS = f"local=http://127.0.0.1:{MCP_PORT}"
+if NETWORK_ADDRESS:
+    # The network address also works on this computer, so it is the default link.
+    _DEFAULT_PUBLIC_URLS = f"network=http://{NETWORK_ADDRESS}:{MCP_PORT},{_DEFAULT_PUBLIC_URLS}"
 PUBLIC_URLS = {
     label.strip(): url.strip().rstrip("/")
     for label, url in (
         entry.split("=", 1)
-        for entry in os.environ.get("PUBLIC_URLS", f"local=http://127.0.0.1:{MCP_PORT}").split(",")
+        for entry in os.environ.get("PUBLIC_URLS", _DEFAULT_PUBLIC_URLS).split(",")
         if "=" in entry
     )
     if label.strip() and url.strip()
 }
 PUBLIC_URL = next(iter(PUBLIC_URLS.values()), "")
-LINK_TTL_S = float(os.environ.get("DOWNLOAD_LINK_DAYS", "1")) * 86400
+LINK_TTL_S = float(server_option("download_link_days")) * 86400
 TOKEN_FILE = Path(os.environ.get("MCP_TOKEN_FILE", DATA_DIR / "token.txt")).expanduser()
-DEFAULT_TIMEOUT_S = int(float(os.environ.get("JOB_TIMEOUT_MIN", "15")) * 60)
-QUEUE_WAIT_MAX_S = float(os.environ.get("QUEUE_WAIT_MAX_MIN", "240")) * 60
-IDLE_UNLOAD_S = float(os.environ.get("IDLE_UNLOAD_MIN", "10")) * 60
+DEFAULT_TIMEOUT_S = int(float(server_option("job_timeout_min")) * 60)
+QUEUE_WAIT_MAX_S = float(server_option("queue_wait_max_min")) * 60
+IDLE_UNLOAD_S = float(server_option("idle_unload_min")) * 60
 COMFY_BUSY_WAIT_S = float(os.environ.get("COMFY_BUSY_WAIT_S", "60"))
 PAUSE_FLAG = Path(os.environ.get("PAUSE_FLAG", DATA_DIR / "gaming_mode.flag")).expanduser()
 PAUSED_MSG = "Gaming mode is on. Render Bridge is not accepting new GPU work. Retry when gaming mode is off."
 UPLOAD_SUBFOLDER = "uploads"
-UPLOAD_MAX_BYTES = int(float(os.environ.get("UPLOAD_MAX_MB", "2048")) * 1024 * 1024)
+UPLOAD_MAX_BYTES = int(float(server_option("upload_max_mb")) * 1024 * 1024)
 
 
 def is_loopback(host: str) -> bool:
@@ -87,12 +157,36 @@ def is_loopback(host: str) -> bool:
         return False
 
 
+def transport_security() -> TransportSecuritySettings | None:
+    """Accept Host and Origin headers only for this server's own addresses.
+
+    The SDK checks them only when the first listen address is loopback, and then
+    allows loopback names alone, which would refuse clients that reach a saved
+    network address or a configured public URL. Keep its choice to check, and
+    add those addresses.
+    """
+    if not is_loopback(MCP_HOSTS[0]):
+        return None
+    names = {"127.0.0.1", "localhost", "[::1]"}
+    for value in [*MCP_HOSTS, *(urlsplit(url).hostname or "" for url in PUBLIC_URLS.values())]:
+        if value and value not in ("0.0.0.0", "::"):
+            names.add(f"[{value}]" if ":" in value else value)
+    names = sorted(names)
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[*names, *(f"{name}:*" for name in names)],
+        allowed_origins=[f"{scheme}://{name}{port}" for scheme in ("http", "https")
+                         for name in names for port in ("", ":*")],
+    )
+
+
 def validate_server_settings() -> None:
     if not math.isfinite(IDLE_UNLOAD_S) or IDLE_UNLOAD_S < 0:
         raise SystemExit("Set IDLE_UNLOAD_MIN to a finite non-negative number of minutes.")
     if not MCP_HOSTS or not 1 <= MCP_PORT <= 65535:
         raise SystemExit("Set MCP_HOST and MCP_PORT to valid listen addresses and a port.")
-    if any(not is_loopback(host) for host in MCP_HOSTS):
+    if any(not is_loopback(host) for host in MCP_HOSTS if host != NETWORK_ADDRESS):
+        # A network address saved in the server options is the owner's opt-in.
         if os.environ.get("MCP_ALLOW_REMOTE") != "1":
             raise SystemExit("Set MCP_ALLOW_REMOTE=1 to listen beyond loopback. Use a private tunnel or TLS proxy.")
         if "PUBLIC_URLS" not in os.environ:
@@ -4567,7 +4661,8 @@ async def enable_gaming_mode() -> None:
 
 async def amain() -> None:
     validate_server_settings()
-    app = mcp.streamable_http_app(stateless_http=True, host=MCP_HOSTS[0], max_request_body_size=64 * 1024 * 1024)
+    app = mcp.streamable_http_app(stateless_http=True, host=MCP_HOSTS[0], transport_security=transport_security(),
+                                  max_request_body_size=64 * 1024 * 1024)
     sockets = bind_listen_sockets(MCP_HOSTS, MCP_PORT)
     try:
         token = load_token()

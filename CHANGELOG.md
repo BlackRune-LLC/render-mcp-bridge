@@ -1,5 +1,11 @@
 # Render Bridge changelog
 
+## Unreleased
+
+- On Windows, the server the app manages can be configured without a terminal. **Settings → Server**, and **Server options** in setup, let agents on other devices connect through a private network address of this computer (a home or office network or Tailscale), and set the idle unload time, job time limit, longest queue wait, download link lifetime, and largest upload. Connect shows the network address to copy.
+- The options are saved in the installation's `server.json`, which every start of the server reads, from the app or from the terminal command setup shows. A variable set in the environment that starts the server still wins.
+- The server accepts requests addressed to its saved network address or a configured `PUBLIC_URLS` host. It still refuses other `Host` headers on a loopback listener and still requires the token.
+
 ## 0.3.0
 
 - On Windows, setup installs a separate Render Bridge app. Windows shows it as **Render Bridge** in the Start menu, notification area settings, Task Manager, and sign-in startup apps. Setup is no longer installed as the app.

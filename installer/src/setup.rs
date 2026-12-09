@@ -1110,18 +1110,33 @@ fn start_command(
     let script = console_quote(&app_dir.join(LAUNCHER))?;
     let token = console_quote(token_path)?;
     let pause = console_quote(pause_flag)?;
+    // Clear what the installation's server.json sets, as the app does, so
+    // the terminal server listens where the app's server would.
     if cfg!(windows) {
+        let clear = crate::connection::SERVER_VARIABLES
+            .map(|variable| format!("Env:{variable}"))
+            .join(", ");
         Ok(format!(
-            "$env:RENDER_BRIDGE_DATA_DIR = {data}; $env:MCP_HOST = '127.0.0.1'; \
+            "Remove-Item {clear} -ErrorAction Ignore; \
+             $env:RENDER_BRIDGE_DATA_DIR = {data}; \
              $env:MCP_PORT = '{port}'; $env:MCP_TOKEN_FILE = {token}; \
              $env:PAUSE_FLAG = {pause}; & {program} {script} start"
         ))
     } else {
+        let clear = crate::connection::SERVER_VARIABLES
+            .map(|variable| format!("-u {variable}"))
+            .join(" ");
         Ok(format!(
-            "RENDER_BRIDGE_DATA_DIR={data} MCP_HOST='127.0.0.1' MCP_PORT='{port}' \
+            "env {clear} RENDER_BRIDGE_DATA_DIR={data} MCP_PORT='{port}' \
              MCP_TOKEN_FILE={token} PAUSE_FLAG={pause} {program} {script} start"
         ))
     }
+}
+
+/// The port saved for the installation in `data_dir`, or the default.
+#[cfg(windows)]
+pub(crate) fn saved_mcp_port(data_dir: &Path) -> u16 {
+    mcp_port_with_env(data_dir, None).unwrap_or(DEFAULT_MCP_PORT)
 }
 
 fn mcp_port(data_dir: &Path) -> Result<u16, String> {
@@ -2108,14 +2123,16 @@ mod tests {
         let token = data.join("a friend's token file");
         let flag = data.join(GAMING_FLAG);
         let command = start_command(data, &app, &venv_python(&app), &token, &flag, 19189).unwrap();
-        assert!(!command.contains("PUBLIC_URLS"));
+        // It clears the listen variables so server.json decides, and sets none.
+        assert!(!command.contains("PUBLIC_URLS=") && !command.contains("$env:PUBLIC_URLS"));
         if cfg!(windows) {
-            assert!(command.contains("$env:MCP_HOST = '127.0.0.1'"));
+            assert!(command.starts_with("Remove-Item Env:MCP_HOST, "));
+            assert!(!command.contains("$env:MCP_HOST"));
             assert!(command.contains("$env:MCP_PORT = '19189'"));
             assert!(command.contains("$env:MCP_TOKEN_FILE = 'account''s local data"));
             assert!(command.contains("a friend''s token file'"));
         } else {
-            assert!(command.contains("MCP_HOST='127.0.0.1'"));
+            assert!(command.starts_with("env -u MCP_HOST "));
             assert!(command.contains("MCP_PORT='19189'"));
             assert!(command.contains("MCP_TOKEN_FILE='account'\"'\"'s local data"));
             assert!(command.contains("a friend'\"'\"'s token file'"));

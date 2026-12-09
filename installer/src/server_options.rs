@@ -1,0 +1,273 @@
+//! Options for the Render Bridge server the app manages, saved as
+//! `server.json` in the installation folder. The server reads the same file
+//! (`load_server_options` in `comfy_mcp_server.py`) and applies the same
+//! limits; a variable set in the environment that starts it wins.
+
+use std::fs;
+use std::io::{self, Read};
+use std::net::Ipv4Addr;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+pub(crate) const FILE: &str = "server.json";
+const MAX_BYTES: u64 = 64 * 1024;
+
+/// Name, unit, default, minimum and maximum, in the server's order.
+pub(crate) const LIMITS: [(&str, &str, f64, f64, f64); 5] = [
+    ("idle_unload_min", "minutes", 10.0, 0.0, 1440.0),
+    ("job_timeout_min", "minutes", 15.0, 1.0, 1440.0),
+    ("queue_wait_max_min", "minutes", 240.0, 1.0, 10080.0),
+    ("download_link_days", "days", 1.0, 0.01, 30.0),
+    ("upload_max_mb", "MiB", 2048.0, 1.0, 65536.0),
+];
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ServerOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_unload_min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_timeout_min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_wait_max_min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_link_days: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_max_mb: Option<f64>,
+    /// A private IPv4 address of this computer to listen on as well as
+    /// 127.0.0.1, so agents on other devices can connect. Empty: this PC only.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub network_address: String,
+}
+
+impl ServerOptions {
+    pub(crate) fn value(&self, name: &str) -> Option<f64> {
+        match name {
+            "idle_unload_min" => self.idle_unload_min,
+            "job_timeout_min" => self.job_timeout_min,
+            "queue_wait_max_min" => self.queue_wait_max_min,
+            "download_link_days" => self.download_link_days,
+            "upload_max_mb" => self.upload_max_mb,
+            _ => None,
+        }
+    }
+
+    pub(crate) fn value_mut(&mut self, name: &str) -> Option<&mut Option<f64>> {
+        match name {
+            "idle_unload_min" => Some(&mut self.idle_unload_min),
+            "job_timeout_min" => Some(&mut self.job_timeout_min),
+            "queue_wait_max_min" => Some(&mut self.queue_wait_max_min),
+            "download_link_days" => Some(&mut self.download_link_days),
+            "upload_max_mb" => Some(&mut self.upload_max_mb),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        for (name, _, _, low, high) in LIMITS {
+            if let Some(value) = self.value(name)
+                && !(value.is_finite() && (low..=high).contains(&value))
+            {
+                return Err(format!(
+                    "{} must be a number from {low} to {high}.",
+                    label(name)
+                ));
+            }
+        }
+        if !self.network_address.is_empty() && !private_network_address(&self.network_address) {
+            return Err("Choose a private IPv4 address of this computer for network access, such as 192.168.x.x, 10.x.x.x, or a Tailscale 100.x.x.x address.".into());
+        }
+        Ok(())
+    }
+}
+
+/// A readable name for an option.
+pub(crate) fn label(name: &str) -> &'static str {
+    match name {
+        "idle_unload_min" => "Unload models after idle",
+        "job_timeout_min" => "Job time limit",
+        "queue_wait_max_min" => "Longest queue wait",
+        "download_link_days" => "Download links last",
+        "upload_max_mb" => "Largest upload",
+        _ => "Setting",
+    }
+}
+
+/// Home and office networks, and the shared range Tailscale uses.
+pub(crate) fn private_network_address(value: &str) -> bool {
+    let Ok(address) = value.parse::<Ipv4Addr>() else {
+        return false;
+    };
+    let [a, b, ..] = address.octets();
+    a == 10
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 100 && (64..=127).contains(&b))
+}
+
+pub(crate) fn load(data: &Path) -> Result<ServerOptions, String> {
+    let unreadable = || "The server options file could not be read.".to_owned();
+    let file = match fs::File::open(data.join(FILE)) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(ServerOptions::default());
+        }
+        Err(_) => return Err(unreadable()),
+    };
+    let mut content = Vec::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut content)
+        .map_err(|_| unreadable())?;
+    if content.len() as u64 > MAX_BYTES {
+        return Err(unreadable());
+    }
+    let options: ServerOptions = serde_json::from_slice(&content).map_err(|_| {
+        "The server options file is not valid. Save the server options again.".to_owned()
+    })?;
+    options.validate()?;
+    Ok(options)
+}
+
+pub(crate) fn save(data: &Path, options: &ServerOptions) -> Result<(), String> {
+    options.validate()?;
+    let path = data.join(FILE);
+    if *options == ServerOptions::default() {
+        return match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err("The server options could not be saved.".into()),
+        };
+    }
+    let mut content = serde_json::to_vec_pretty(options)
+        .map_err(|_| "The server options could not be saved.".to_owned())?;
+    content.push(b'\n');
+    crate::setup::atomic_write(&path, &content)
+        .map_err(|_| "The server options could not be saved.".into())
+}
+
+/// The address other devices use, when network access is on.
+pub(crate) fn network_mcp_url(options: &ServerOptions, port: u16) -> Option<String> {
+    (!options.network_address.is_empty())
+        .then(|| format!("http://{}:{port}/mcp", options.network_address))
+}
+
+/// IPv4 addresses of this computer's network adapters that are private.
+#[cfg(windows)]
+pub(crate) fn local_private_addresses() -> Vec<String> {
+    use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size: u32 = 16 * 1024;
+    let mut buffer: Vec<u64>;
+    let mut attempts = 0;
+    loop {
+        buffer = vec![0; (size as usize).div_ceil(8)];
+        let result = unsafe {
+            GetAdaptersAddresses(
+                u32::from(AF_INET.0),
+                flags,
+                None,
+                Some(buffer.as_mut_ptr().cast()),
+                &mut size,
+            )
+        };
+        if result == ERROR_BUFFER_OVERFLOW.0 && attempts < 3 {
+            attempts += 1;
+            continue;
+        }
+        if result != 0 {
+            return Vec::new();
+        }
+        break;
+    }
+    let mut found = Vec::new();
+    // The list lives in `buffer`, which outlives this walk.
+    let mut adapter = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+    unsafe {
+        while let Some(current) = adapter.as_ref() {
+            if current.OperStatus == IfOperStatusUp {
+                let mut unicast = current.FirstUnicastAddress;
+                while let Some(entry) = unicast.as_ref() {
+                    let socket = entry.Address.lpSockaddr;
+                    if !socket.is_null() && (*socket).sa_family == AF_INET {
+                        let address = &*socket.cast::<SOCKADDR_IN>();
+                        let ip = Ipv4Addr::from(u32::from_be(address.sin_addr.S_un.S_addr));
+                        let text = ip.to_string();
+                        if private_network_address(&text) && !found.contains(&text) {
+                            found.push(text);
+                        }
+                    }
+                    unicast = entry.Next;
+                }
+            }
+            adapter = current.Next;
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saves_only_changed_options_and_reads_them_back() {
+        let data = tempfile::tempdir().unwrap();
+        assert_eq!(load(data.path()).unwrap(), ServerOptions::default());
+        let options = ServerOptions {
+            idle_unload_min: Some(0.0),
+            network_address: "192.168.1.20".into(),
+            ..ServerOptions::default()
+        };
+        save(data.path(), &options).unwrap();
+        let text = fs::read_to_string(data.path().join(FILE)).unwrap();
+        assert!(text.contains("idle_unload_min") && !text.contains("upload_max_mb"));
+        assert_eq!(load(data.path()).unwrap(), options);
+        save(data.path(), &ServerOptions::default()).unwrap();
+        assert!(!data.path().join(FILE).exists());
+    }
+
+    #[test]
+    fn refuses_public_addresses_and_out_of_range_values() {
+        for address in [
+            "8.8.8.8",
+            "0.0.0.0",
+            "127.0.0.1",
+            "172.32.0.1",
+            "100.128.0.1",
+            "fd00::1",
+            "x",
+        ] {
+            let options = ServerOptions {
+                network_address: address.into(),
+                ..ServerOptions::default()
+            };
+            assert!(options.validate().is_err(), "{address}");
+        }
+        for address in [
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.0.9",
+            "100.64.0.1",
+            "100.127.255.1",
+        ] {
+            assert!(private_network_address(address), "{address}");
+        }
+        let options = ServerOptions {
+            download_link_days: Some(31.0),
+            ..ServerOptions::default()
+        };
+        assert!(options.validate().is_err());
+        let data = tempfile::tempdir().unwrap();
+        fs::write(data.path().join(FILE), br#"{"mcp_host":"0.0.0.0"}"#).unwrap();
+        assert!(load(data.path()).is_err());
+        assert!(save(data.path(), &options).is_err());
+    }
+}

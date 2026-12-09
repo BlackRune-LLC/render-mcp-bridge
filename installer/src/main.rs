@@ -27,6 +27,9 @@ mod pipeline_command;
 mod pipeline_ui;
 #[cfg(windows)]
 mod python_install;
+mod server_options;
+#[cfg(windows)]
+mod server_ui;
 mod setup;
 mod shortcuts;
 #[cfg(windows)]
@@ -207,16 +210,18 @@ enum SettingsTab {
     Appearance,
     Startup,
     Storage,
+    Server,
     Advanced,
     Diagnostics,
 }
 
 #[cfg(windows)]
 impl SettingsTab {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Appearance,
         Self::Startup,
         Self::Storage,
+        Self::Server,
         Self::Advanced,
         Self::Diagnostics,
     ];
@@ -226,6 +231,7 @@ impl SettingsTab {
             Self::Appearance => "Appearance",
             Self::Startup => "Startup",
             Self::Storage => "Storage",
+            Self::Server => "Server",
             Self::Advanced => "Advanced",
             Self::Diagnostics => "Diagnostics",
         }
@@ -248,6 +254,7 @@ struct StartupSetting {
     model_destination: Option<PathBuf>,
     model_destination_changed: bool,
     diagnostics: SettingsDiagnostics,
+    server: server_ui::ServerEditor,
 }
 
 #[cfg(windows)]
@@ -265,6 +272,7 @@ impl StartupSetting {
             installed.and_then(|installed| model_library::load_destination(&installed.data_dir));
         if let Some(installed) = installed {
             self.assets.load(&installed.data_dir);
+            self.server.reload(&installed.data_dir);
         }
         match startup::enabled(&self.executable, &self.arguments) {
             Ok(enabled) => {
@@ -425,6 +433,7 @@ impl StartupSetting {
             SettingsTab::Appearance => self.appearance(ui, appearance, data_dir),
             SettingsTab::Startup => self.startup(ui),
             SettingsTab::Storage => self.storage(ui, installed),
+            SettingsTab::Server => self.server(ui, installed),
             SettingsTab::Advanced => self.advanced(ui, installed),
             SettingsTab::Diagnostics => self.diagnostics(ui, installed),
         }
@@ -619,6 +628,37 @@ impl StartupSetting {
                 }
             });
             ui.hyperlink_to("Server and model settings", SETTINGS_GUIDE);
+        });
+    }
+
+    fn server(&mut self, ui: &mut Ui, installed: Option<&Installed>) {
+        let Some(installed) = installed else {
+            caption(
+                ui,
+                "Open a saved Render Bridge installation to change its server options.",
+            );
+            return;
+        };
+        self.server.load(&installed.data_dir);
+        if installed.attach_only {
+            caption(
+                ui,
+                "This installation attaches to a server you start yourself. These options apply when that server uses this installation folder and does not set the same variables itself.",
+            );
+        }
+        card(ui, |ui| {
+            self.server.fields(ui, mcp_port_of(installed), true)
+        });
+        caption(ui, "Saved options apply the next time the server starts.");
+        ui.horizontal_wrapped(|ui| {
+            let changed = self.server.changed();
+            if primary(ui, "Save server options", changed).clicked() {
+                self.message = Some(
+                    self.server
+                        .save(&installed.data_dir)
+                        .map(|()| "Server options saved. Stop and start the server to use them."),
+                );
+            }
         });
     }
 
@@ -880,6 +920,11 @@ fn settings_rail_choice(
                     egui::StrokeKind::Inside,
                 );
             }
+        }
+        SettingsTab::Server => {
+            painter.circle_stroke(center, 6.5, stroke);
+            painter.line_segment([at(-6.5, 0.0), at(6.5, 0.0)], stroke);
+            painter.line_segment([at(0.0, -6.5), at(0.0, 6.5)], stroke);
         }
         SettingsTab::Advanced => {
             for (x, y) in [(-3.0, -4.0), (3.0, 4.0)] {
@@ -1214,6 +1259,8 @@ struct Installer {
     installation_dir: Option<PathBuf>,
     /// Installations already on this computer, found when setup opens.
     existing_installs: Vec<PathBuf>,
+    #[cfg(windows)]
+    server_editor: server_ui::ServerEditor,
     install_assets: asset_ui::AssetEditor,
     model_manager: model_ui::ModelManager,
     workspace_tab: WorkspaceTab,
@@ -1294,6 +1341,8 @@ impl Installer {
             selected_python: None,
             installation_dir: None,
             existing_installs: Vec::new(),
+            #[cfg(windows)]
+            server_editor: server_ui::ServerEditor::default(),
             install_assets: asset_ui::AssetEditor::default(),
             model_manager: model_ui::ModelManager::default(),
             workspace_tab: WorkspaceTab::Jobs,
@@ -2129,6 +2178,18 @@ impl Installer {
         let selected_python = self.selected_python.clone();
         let selected_data_dir = self.installation_dir.clone();
         let folders = self.install_assets.folders.clone();
+        #[cfg(windows)]
+        let server = if self.server_editor.changed() {
+            match self.server_editor.edited() {
+                Ok(options) => Some(options),
+                Err(error) => {
+                    self.install_error = Some(error);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let ctx = ctx.clone();
         let (sender, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2149,7 +2210,8 @@ impl Installer {
                         &data,
                         &folders,
                     )?;
-                    let installed = setup::install(
+                    #[cfg_attr(not(windows), allow(unused_mut))]
+                    let mut installed = setup::install(
                         &settings,
                         selected_python.as_deref(),
                         selected_data_dir.as_deref(),
@@ -2160,6 +2222,14 @@ impl Installer {
                         },
                     )?;
                     asset_folders::save(&installed.data_dir, &folders)?;
+                    #[cfg(windows)]
+                    if let Some(options) = &server
+                        && let Err(error) = server_options::save(&installed.data_dir, options)
+                    {
+                        installed
+                            .warnings
+                            .push(format!("{error} Set them again in Settings, Server."));
+                    }
                     Ok(installed)
                 })();
                 let _ = sender.send(Event::Finished(result));
@@ -2293,6 +2363,8 @@ impl Installer {
                                         Err(message) => (message, false),
                                     });
                             }
+                            #[cfg(windows)]
+                            self.server_editor.reload(&installed.data_dir);
                             self.installed = Some(installed);
                             self.change_step(Step::Connect);
                         }
@@ -2919,6 +2991,17 @@ impl Installer {
             if connect_copy_row(ui, "Local MCP endpoint", "Copy address", &installed.mcp_url) {
                 self.copied = Some("MCP endpoint copied.");
             }
+            #[cfg(windows)]
+            {
+                self.server_editor.load(&installed.data_dir);
+                if let Some(url) = server_options::network_mcp_url(
+                    self.server_editor.saved(),
+                    mcp_port_of(installed),
+                ) && connect_copy_row(ui, "Network MCP endpoint", "Copy address", &url)
+                {
+                    self.copied = Some("Network MCP endpoint copied.");
+                }
+            }
             ui.collapsing("Connection details", |ui| {
                 if connect_copy_row(
                     ui,
@@ -3236,6 +3319,19 @@ impl Installer {
                 }
             });
         });
+        #[cfg(windows)]
+        if let Ok(data) = self.setup_directory() {
+            self.server_editor.load(&data);
+            let port = setup::saved_mcp_port(&data);
+            let idle = self.worker.is_none();
+            ui.collapsing("Server options", |ui| {
+                caption(
+                    ui,
+                    "Choose whether agents on other devices can connect, and the server's limits. You can change these later in Settings, Server.",
+                );
+                self.server_editor.fields(ui, port, idle);
+            });
+        }
         ui.collapsing("Selected ComfyUI build", |ui| {
             code_label(ui, &effective.comfy_url);
             caption(
@@ -4498,6 +4594,15 @@ fn setup_card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
         });
 }
 
+/// The port in an installation's MCP address.
+#[cfg(windows)]
+fn mcp_port_of(installed: &Installed) -> u16 {
+    url::Url::parse(&installed.mcp_url)
+        .ok()
+        .and_then(|address| address.port_or_known_default())
+        .unwrap_or(8189)
+}
+
 fn card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(theme::color(ui.ctx(), SURFACE))
@@ -5159,6 +5264,7 @@ fn startup_setting(mode: &LaunchMode) -> Option<StartupSetting> {
         model_destination: None,
         model_destination_changed: false,
         diagnostics: SettingsDiagnostics::default(),
+        server: server_ui::ServerEditor::default(),
     })
 }
 

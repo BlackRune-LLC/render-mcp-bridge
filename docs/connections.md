@@ -118,6 +118,12 @@ Open a fresh session if the client needs to reload its settings, then call `serv
 
 Choose a LAN or private VPN route to Render Bridge from the environment running the client. Keep ComfyUI's backend API, usually on port 8188, on the render host.
 
+### Network access from the app
+
+On Windows, open **Settings → Server** (or **Server options** in setup), select **Let agents on other devices connect**, and choose one of this computer's private addresses: a home or office network address such as `192.168.x.x` or `10.x.x.x`, or a Tailscale `100.x.x.x` address. Save, then stop and start the server. **Connect** shows the **Network MCP endpoint**, such as `http://192.168.1.20:8189/mcp`. Give the client that address and the same bearer token. Signed file links then use the network address first, so they work on both devices.
+
+The server keeps listening on `127.0.0.1` too, and every request still needs the token. Requests on a home or office network are not encrypted, so use one you trust, or a Tailscale address, which encrypts the connection. If Windows asks whether Python may use the network, allow private networks only. Public addresses are refused.
+
 ### SSH tunnel for one device
 
 If the render host already runs an SSH server reachable on your LAN or private VPN, leave Render Bridge bound to `127.0.0.1:8189`. On the client device, replace `user@render-host` with your SSH destination and keep the command running. Use the same available port at both ends so the default signed file URLs also work on the client device. [OpenSSH port forwarding](https://man.openbsd.org/ssh.1#L)
