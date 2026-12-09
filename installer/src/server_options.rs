@@ -14,13 +14,20 @@ pub(crate) const FILE: &str = "server.json";
 const MAX_BYTES: u64 = 64 * 1024;
 
 /// Name, unit, default, minimum and maximum, in the server's order.
-pub(crate) const LIMITS: [(&str, &str, f64, f64, f64); 5] = [
+pub(crate) const LIMITS: [(&str, &str, f64, f64, f64); 7] = [
     ("idle_unload_min", "minutes", 10.0, 0.0, 1440.0),
     ("job_timeout_min", "minutes", 15.0, 1.0, 1440.0),
     ("queue_wait_max_min", "minutes", 240.0, 1.0, 10080.0),
     ("download_link_days", "days", 1.0, 0.01, 30.0),
     ("upload_max_mb", "MiB", 2048.0, 1.0, 65536.0),
+    ("min_free_vram_gb", "GB", 2.0, 0.0, 256.0),
+    ("min_free_ram_gb", "GB", 8.0, 0.0, 1024.0),
 ];
+
+/// Whether an option belongs to the memory safety net.
+pub(crate) fn is_memory_option(name: &str) -> bool {
+    name.starts_with("min_free_")
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,10 +42,22 @@ pub(crate) struct ServerOptions {
     pub download_link_days: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upload_max_mb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_free_vram_gb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_free_ram_gb: Option<f64>,
+    /// Let a job run partly in system RAM when the GPU is short. Unset means
+    /// on, the server's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_fallback: Option<bool>,
     /// A private IPv4 address of this computer to listen on as well as
     /// 127.0.0.1, so agents on other devices can connect. Empty: this PC only.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub network_address: String,
+    /// Ask Ollama and LM Studio on this computer to unload their models
+    /// before each image job, so both fit on one GPU.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unload_local_llms: bool,
 }
 
 impl ServerOptions {
@@ -49,6 +68,8 @@ impl ServerOptions {
             "queue_wait_max_min" => self.queue_wait_max_min,
             "download_link_days" => self.download_link_days,
             "upload_max_mb" => self.upload_max_mb,
+            "min_free_vram_gb" => self.min_free_vram_gb,
+            "min_free_ram_gb" => self.min_free_ram_gb,
             _ => None,
         }
     }
@@ -60,6 +81,8 @@ impl ServerOptions {
             "queue_wait_max_min" => Some(&mut self.queue_wait_max_min),
             "download_link_days" => Some(&mut self.download_link_days),
             "upload_max_mb" => Some(&mut self.upload_max_mb),
+            "min_free_vram_gb" => Some(&mut self.min_free_vram_gb),
+            "min_free_ram_gb" => Some(&mut self.min_free_ram_gb),
             _ => None,
         }
     }
@@ -89,6 +112,8 @@ pub(crate) fn variable(name: &str) -> &'static str {
         "job_timeout_min" => "JOB_TIMEOUT_MIN",
         "queue_wait_max_min" => "QUEUE_WAIT_MAX_MIN",
         "download_link_days" => "DOWNLOAD_LINK_DAYS",
+        "min_free_vram_gb" => "MIN_FREE_VRAM_GB",
+        "min_free_ram_gb" => "MIN_FREE_RAM_GB",
         _ => "UPLOAD_MAX_MB",
     }
 }
@@ -101,6 +126,8 @@ pub(crate) fn label(name: &str) -> &'static str {
         "queue_wait_max_min" => "Longest queue wait",
         "download_link_days" => "Download links last",
         "upload_max_mb" => "Largest upload",
+        "min_free_vram_gb" => "Keep this much VRAM free",
+        "min_free_ram_gb" => "Keep this much RAM free",
         _ => "Setting",
     }
 }

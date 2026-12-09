@@ -14,7 +14,7 @@ ComfyUI gives you the visual workflow editor and runs models. Comfy Desktop help
 
 - **Hand a job to an agent.** Give it a prompt, image, or workflow. It can pick an installed preset, submit a background job, check progress, and retrieve the result.
 - **Move files between the agent and the render host.** Signed upload and download links move inputs and outputs. Project context and asset history stay on the host.
-- **Keep control of the GPU.** Gaming Mode pauses new Render Bridge jobs and can request a model unload when ComfyUI is idle.
+- **Keep control of the GPU.** Gaming Mode pauses new Render Bridge jobs and can request a model unload when ComfyUI is idle. Local LLM Mode does the same for language models you run on this computer, and Render Bridge can ask Ollama and LM Studio to unload theirs before an image job.
 
 Comfy Org also offers agent tools through Comfy MCP. Render Bridge focuses on a self-hosted HTTP endpoint with bearer-token authentication, signed file transfers, project records, and Gaming Mode. [Official Comfy MCP](https://github.com/Comfy-Org/comfy-mcp)
 
@@ -228,6 +228,31 @@ For manual setup, use `comfy_mcp_server.py gaming-mode on|off|status` with the v
 
 The pause persists across restarts. Check `server_status` from your MCP client to confirm it, then turn Gaming Mode off when you are ready to generate again. If Render Bridge is stopped while the queue clears, start it or run `gaming-mode on` again to request the unload.
 
+## Share the GPU with local language models
+
+One GPU rarely holds an image model and a local language model at the same time. Render Bridge has a switch for what the GPU is for, next to Gaming Mode in **Jobs** and on **Connect**:
+
+- **Images mode** (both switches off): agents can start image, video, and 3D jobs.
+- **Local LLM Mode · On**: the GPU is kept for language models in Ollama, LM Studio, or another app. Like Gaming Mode, it pauses new Render Bridge jobs and asks ComfyUI to unload its models once its queue is empty. Agents that try to render are told to ask you to switch back.
+- **Gaming Mode · On**: the same pause, for games.
+
+Select the mode that is on to go back to Images mode. `server_status` reports the mode as `gpu_mode` (`images`, `local-llm`, or `gaming`). From a terminal, run `gpu-mode images`, `gpu-mode local-llm`, `gpu-mode gaming`, or `gpu-mode status` the same way as the Gaming Mode commands above.
+
+To go the other way automatically, select **Unload local LLM models before each image job** in **Settings → Server**, or in **Server options** during setup. Before each image job, and when you switch to Images mode, Render Bridge then asks Ollama (`127.0.0.1:11434`) and LM Studio 0.4 or newer (`127.0.0.1:1234`) to unload the models they have loaded. They load a model again on the next chat, which takes a moment. A server that is not running, or that needs its own API token, is skipped. Set `UNLOAD_LOCAL_LLMS=1` in the environment for a server you start yourself.
+
+### Memory safety net
+
+Running out of GPU memory in the middle of a job wastes the job and can leave ComfyUI in a bad state. Render Bridge checks before each job, in **Settings → Server → Memory safety net**:
+
+1. It reads from ComfyUI how much GPU memory other programs leave for it, and how much system RAM is free. ComfyUI's own cached models count as free, because ComfyUI unloads them by itself when a job needs the room. If at least **Keep this much VRAM free** (2 GB by default) is left, the job starts. While ComfyUI is already running or has queued another prompt, the check is skipped and the job waits its turn.
+2. If not, it asks Ollama and LM Studio to unload their models, and checks again for up to 10 seconds.
+3. If the GPU is still short, another program is using it. With **run the job partly in system RAM** on (the default), the job runs anyway, slower, as long as at least **Keep this much RAM free** (8 GB by default) of system RAM is free, and the agent is told why. If ComfyUI was started with `--gpu-only` or `--highvram`, it cannot use system RAM, so the job is refused. Otherwise the job is refused before anything is queued and the agent is told to ask you to free the GPU or switch to Local LLM Mode.
+4. If ComfyUI still runs out of memory during a job, Render Bridge frees memory, ComfyUI's cached models included, and runs it once more. A second failure is reported.
+
+`server_status` shows the settings and the last check under `memory_safety`, and a background job's result says when it ran in system RAM. A VRAM floor of `0` turns the safety net off. Unloading here happens only when memory is short, even if **Unload local LLM models before each image job** is off.
+
+How much of a model ComfyUI keeps on the GPU is ComfyUI's own setting, chosen when it starts. **ComfyUI memory mode** in the same panel gives the flag to add: `--lowvram` keeps more of each model in system RAM, and `--reserve-vram 4` leaves 4 GB of the GPU for other apps such as a local LLM. `server_status` reports the mode ComfyUI runs with as `comfyui_memory_mode`. Running from system RAM is slower and puts more load on it: if the computer crashes with memory errors under heavy use, run a memory test before relying on it.
+
 An already managed local MCP endpoint can share Gaming Mode with the Windows tray. Set `PAUSE_FLAG` in the installed `settings.json` to the endpoint's absolute `gaming_mode.flag` path. In the installation data folder, set `mcp-port` to the existing port and create an empty `attach-only` file. The tray follows the listener and retains its Jobs and Gaming Mode controls. Use the credentials from the existing MCP endpoint to connect your agents.
 
 On Windows, you can enable tray Start and Stop for an attached local server. In the installation data folder, add `attached-mcp.json` with a numeric `port` matching `mcp-port` and an absolute `launcher` path to the server's existing `start_mcp_server.bat`. Keep this registration in the local installation. Start uses that launcher, which must bind the registered MCP port. Stop checks that the registered launcher owns the listener, then stops the MCP service on that port. ComfyUI keeps running. If you start this service at sign-in, use `RenderBridgeMonitor.exe --start-attached-if-enabled "<installation data directory>"` so it honors an explicit Stop.
@@ -256,6 +281,7 @@ Render Bridge sends no telemetry, analytics, crash reports or usage data, and it
 | What you do | Who it contacts | What is sent | How to avoid or control it |
 | --- | --- | --- | --- |
 | Run setup, or apply an update (setup runs again) | The pip package index, PyPI by default (`pypi.org`, `files.pythonhosted.org`) | Package names and the versions pinned in `requirements.txt`, with pip's usual platform details (OS, CPU, Python version). | Set `PIP_INDEX_URL`, or `PIP_NO_INDEX=1` with `PIP_FIND_LINKS` for an offline wheelhouse. pip also honors proxy variables and `pip.ini`. |
+| Select **Install Tailscale** in **Settings → Server** or setup's **Server options** | Microsoft's WinGet source (`cdn.winget.microsoft.com`) and Tailscale's installer host | WinGet's own requests for the `Tailscale.Tailscale` package. Windows asks for administrator approval first. Signing in to Tailscale happens in your browser, between you and Tailscale. | Download Tailscale yourself from the link shown, or don't use it. |
 | Choose **Request administrator approval** to install Python with WinGet | Microsoft's WinGet source (`cdn.winget.microsoft.com`) and the python.org installer host | WinGet's own requests. Windows asks for administrator approval first. | Install Python yourself instead, from the link setup shows. |
 | Select **Update** in the panel | `api.github.com` (this repository's latest release) | `User-Agent: RenderBridge`. No token, no data about you or your setup. | Don't select **Update**. There is no automatic update check. |
 | Select **Install signed build** in the update window | `github.com` release download, then GitHub's asset hosts (`release-assets.githubusercontent.com`, `objects.githubusercontent.com`) | `User-Agent: RenderBridge`. The download's size and SHA-256 are checked, then its Windows signature. Windows may contact certificate revocation services for that check. | Download the installer in your browser instead. |
@@ -269,6 +295,8 @@ The update check and every download (GitHub releases, Hugging Face, node packs) 
 
 - **Render Bridge server to ComfyUI.** The server only talks to a ComfyUI address on this computer (`127.0.0.1`, `::1` or `localhost`). It submits jobs, reads the queue, history and models, uploads inputs and fetches outputs. Every 15 seconds it checks whether ComfyUI is idle, and after `IDLE_UNLOAD_MIN` minutes (default 10, `0` turns it off) it asks ComfyUI to unload models.
 - **Desktop app to ComfyUI and the server.** While the panel or tray monitor is open, it checks the ComfyUI queue every 2 seconds and keeps a WebSocket open to ComfyUI for job progress. It reads the server's `/health`. It looks for ComfyUI on its usual local ports.
+- **Render Bridge server to local language model servers.** When you turn on **Unload local LLM models before each image job**, before each image job and when you switch to Images mode, and when the memory safety net finds the GPU short, it asks Ollama at `127.0.0.1:11434` and LM Studio at `127.0.0.1:1234` which models are loaded and asks them to unload those. Nothing else is sent.
+- **Desktop app to Tailscale.** **Settings → Server** and setup's **Server options** run Tailscale's own `tailscale status --json` on this computer to show whether it is installed and signed in, and its address. **Sign in to Tailscale** runs `tailscale login`, and **Open Tailscale** opens its app. Render Bridge never changes Tailscale's settings.
 - **Agent tools can reach further through ComfyUI.** `run_workflow` sends the graph an agent supplies to ComfyUI. If that graph uses Partner (API) nodes or custom nodes that go online, ComfyUI makes those calls, not Render Bridge. The desktop workflow test run refuses such nodes.
 
 ### What listens for connections

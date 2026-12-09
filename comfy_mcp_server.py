@@ -64,6 +64,8 @@ SERVER_OPTION_LIMITS = {
     "queue_wait_max_min": ("QUEUE_WAIT_MAX_MIN", 240, 1, 10080),
     "download_link_days": ("DOWNLOAD_LINK_DAYS", 1, 0.01, 30),
     "upload_max_mb": ("UPLOAD_MAX_MB", 2048, 1, 65536),
+    "min_free_vram_gb": ("MIN_FREE_VRAM_GB", 2, 0, 256),
+    "min_free_ram_gb": ("MIN_FREE_RAM_GB", 8, 0, 1024),
 }
 # Private networks a saved network address may be on: home and office networks, and the
 # shared range Tailscale and other private overlay networks use.
@@ -94,7 +96,7 @@ def load_server_options(path: Path) -> dict[str, Any]:
         options = None
     if not isinstance(options, dict):
         raise SystemExit(f"The server options file is not a JSON object: {path}")
-    unknown = set(options) - set(SERVER_OPTION_LIMITS) - {"network_address"}
+    unknown = set(options) - set(SERVER_OPTION_LIMITS) - {"network_address", "unload_local_llms", "ram_fallback"}
     if unknown:
         raise SystemExit(f"The server options file has unknown settings: {', '.join(sorted(unknown))}.")
     for name, (_variable, _default, low, high) in SERVER_OPTION_LIMITS.items():
@@ -108,6 +110,9 @@ def load_server_options(path: Path) -> dict[str, Any]:
             valid = False
         if not valid:
             raise SystemExit(f"Set {name} in the server options file to a number from {low} to {high}.")
+    for name in ("unload_local_llms", "ram_fallback"):
+        if not isinstance(options.get(name, False), bool):
+            raise SystemExit(f"Set {name} in the server options file to true or false.")
     address = options.get("network_address", "")
     if not isinstance(address, str) or (address and not private_network_address(address)):
         raise SystemExit("Set network_address in the server options file to a private IPv4 address "
@@ -123,6 +128,11 @@ def server_option(name: str) -> str:
     return os.environ.get(variable) or str(SERVER_OPTIONS.get(name, default))
 
 
+# Ask local LLM servers on this computer to unload their models before each image job.
+UNLOAD_LOCAL_LLMS = (os.environ["UNLOAD_LOCAL_LLMS"] == "1" if "UNLOAD_LOCAL_LLMS" in os.environ
+                     else SERVER_OPTIONS.get("unload_local_llms", False))
+OLLAMA_URL = "http://127.0.0.1:11434"
+LM_STUDIO_URL = "http://127.0.0.1:1234"
 NETWORK_ADDRESS = "" if "MCP_HOST" in os.environ else SERVER_OPTIONS.get("network_address", "")
 MCP_HOSTS = [host.strip() for host in os.environ.get("MCP_HOST", "127.0.0.1").split(",") if host.strip()]
 if NETWORK_ADDRESS:
@@ -150,8 +160,20 @@ IDLE_UNLOAD_S = float(server_option("idle_unload_min")) * 60
 COMFY_BUSY_WAIT_S = float(os.environ.get("COMFY_BUSY_WAIT_S", "60"))
 PAUSE_FLAG = Path(os.environ.get("PAUSE_FLAG", DATA_DIR / "gaming_mode.flag")).expanduser()
 PAUSED_MSG = "Gaming mode is on. Render Bridge is not accepting new GPU work. Retry when gaming mode is off."
+LOCAL_LLM_MSG = ("Local LLM mode is on: the GPU is kept for local language models, so Render Bridge is not "
+                 "accepting new image work. Ask the user to switch Render Bridge to Images mode, then retry.")
+# The second line of the pause flag names the mode that set it. A flag without
+# one, such as one made by an older version or another tool, is Gaming Mode.
+LOCAL_LLM_MARK = "local-llm"
+GPU_MODES = ("images", "local-llm", "gaming")
 UPLOAD_SUBFOLDER = "uploads"
 UPLOAD_MAX_BYTES = int(float(server_option("upload_max_mb")) * 1024 * 1024)
+# The memory safety net: before each job, the GPU should have this much free. 0 turns it off.
+MIN_FREE_VRAM_BYTES = int(float(server_option("min_free_vram_gb")) * 2**30)
+# With too little free VRAM, a job may still run partly in system RAM while this much RAM is free.
+MIN_FREE_RAM_BYTES = int(float(server_option("min_free_ram_gb")) * 2**30)
+RAM_FALLBACK = (os.environ["RAM_FALLBACK"] == "1" if "RAM_FALLBACK" in os.environ
+                else SERVER_OPTIONS.get("ram_fallback", True))
 
 
 def is_loopback(host: str) -> bool:
@@ -561,19 +583,38 @@ async def comfy_listening() -> bool:
     return True
 
 
-def paused_since() -> str | None:
-    """When gaming mode was switched on, or None when the server is not paused."""
+def _pause_lines() -> list[str] | None:
     try:
-        return PAUSE_FLAG.read_text(encoding="utf-8-sig").strip() or "unknown"
+        return PAUSE_FLAG.read_text(encoding="utf-8-sig").splitlines()[:2]
     except FileNotFoundError:
         return None
-    except OSError:
-        return "unknown"
+    except (OSError, UnicodeDecodeError):
+        return []
+
+
+def paused_since() -> str | None:
+    """When the GPU was set aside, or None when the server is not paused."""
+    lines = _pause_lines()
+    if lines is None:
+        return None
+    return (lines[0].strip() if lines else "") or "unknown"
+
+
+def gpu_mode() -> str:
+    """images, local-llm, or gaming."""
+    lines = _pause_lines()
+    if lines is None:
+        return "images"
+    return "local-llm" if len(lines) > 1 and lines[1].strip() == LOCAL_LLM_MARK else "gaming"
+
+
+def paused_message() -> str:
+    return LOCAL_LLM_MSG if gpu_mode() == "local-llm" else PAUSED_MSG
 
 
 def _comfy_lost(error: Exception, prompt_id: str = "") -> ToolError:
     if PAUSE_FLAG.exists() and not prompt_id:
-        return ToolError(PAUSED_MSG)
+        return ToolError(paused_message())
     prompt = f" while running prompt {prompt_id}" if prompt_id else ""
     return ToolError(f"Lost the connection to ComfyUI{prompt}: {error!r}")
 
@@ -581,14 +622,14 @@ def _comfy_lost(error: Exception, prompt_id: str = "") -> ToolError:
 async def ensure_comfy() -> None:
     """Wait for a reachable ComfyUI backend while gaming mode is off."""
     if PAUSE_FLAG.exists():
-        raise ToolError(PAUSED_MSG)
+        raise ToolError(paused_message())
     if await comfy_up():
         return
     if await comfy_listening():
         deadline = time.time() + COMFY_BUSY_WAIT_S
         while time.time() < deadline:
             if PAUSE_FLAG.exists():
-                raise ToolError(PAUSED_MSG)
+                raise ToolError(paused_message())
             if await comfy_up(timeout=10):
                 return
             if not await comfy_listening():
@@ -598,7 +639,7 @@ async def ensure_comfy() -> None:
             raise ToolError(f"ComfyUI is running but has not answered for {COMFY_BUSY_WAIT_S:g} s: it is busy with a heavy "
                             "job, or it hung. Check the backend before retrying.")
         if PAUSE_FLAG.exists():
-            raise ToolError(PAUSED_MSG)
+            raise ToolError(paused_message())
     raise ToolError("ComfyUI is unavailable. Start it separately and check COMFY_URL.")
 
 
@@ -618,6 +659,124 @@ async def unload(reason: str) -> dict[str, Any]:
     log(f"Unloaded models ({reason})")
     await asyncio.sleep(3)  # ComfyUI applies the flag on its worker loop
     return await gpu_info()
+
+
+COMFY_MEMORY_FLAGS = ("--gpu-only", "--highvram", "--normalvram", "--lowvram", "--novram", "--cpu")
+
+
+async def comfy_memory_mode() -> str | None:
+    """How ComfyUI was started to use VRAM and system RAM, from its launch arguments."""
+    try:
+        argv = (await _http.get("/system_stats", timeout=5)).json().get("system", {}).get("argv", [])
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return None
+    if not isinstance(argv, list):
+        return None
+    flags = [str(a) for a in argv if str(a) in COMFY_MEMORY_FLAGS]
+    mode = flags[-1].removeprefix("--") if flags else "normal (automatic)"
+    for index, arg in enumerate(argv[:-1]):
+        if arg == "--reserve-vram":
+            mode += f", {argv[index + 1]} GB reserved"
+    return mode
+
+
+class _OutOfMemory(ToolError):
+    """ComfyUI ran out of GPU or system memory while running a prompt."""
+
+
+OOM_MARKERS = ("out of memory", "outofmemory", "allocation on device", "cuda error: out of memory",
+               "not enough memory", "defaultcpuallocator: can't allocate memory")
+
+
+def _is_out_of_memory(detail: Any) -> bool:
+    text = json.dumps(detail).lower() if not isinstance(detail, str) else detail.lower()
+    return any(marker in text for marker in OOM_MARKERS)
+
+
+async def memory_stats() -> dict[str, int] | None:
+    """VRAM other programs leave for ComfyUI on its first GPU, total VRAM, and free system RAM, in bytes.
+
+    ComfyUI's vram_free counts its own cached models as used. Those it frees by itself when a job needs the room,
+    so "vram_free" here adds back the memory ComfyUI's PyTorch holds: what remains used is other programs'.
+    None when unknown or there is no GPU.
+    """
+    try:
+        stats = (await _http.get("/system_stats", timeout=5)).json()
+        system = stats.get("system", {})
+        for device in stats.get("devices", []):
+            total = int(device.get("vram_total") or 0)
+            if total > 0 and str(device.get("type", "cuda")) != "cpu":
+                held = max(0, int(device.get("torch_vram_total") or 0) - int(device.get("torch_vram_free") or 0))
+                return {"vram_free": min(total, int(device.get("vram_free") or 0) + held), "vram_total": total,
+                        "ram_free": int(system.get("ram_free") or 0)}
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def _gb(value: int) -> str:
+    return f"{value / 2**30:.1f} GB"
+
+
+async def free_memory(reason: str, comfy: bool = True) -> None:
+    """Free the GPU for a job: local LLM servers' models, then ComfyUI's cached models when `comfy` is true."""
+    unloaded = await free_local_llms()
+    if comfy:
+        try:
+            await _http.post("/free", json={"unload_models": True, "free_memory": True}, timeout=10)
+        except httpx.HTTPError:
+            pass
+        _state.update(models_loaded=False, last_unload=time.time(), last_unload_reason=reason)
+    log(f"Freed memory ({reason}){': ' + ', '.join(unloaded) if unloaded else ''}")
+
+
+async def make_room() -> str | None:
+    """The memory safety net, run before each job.
+
+    When free VRAM is below MIN_FREE_VRAM_GB it frees memory and checks again for up to 10 seconds. If the GPU is
+    still short, the job runs partly in system RAM (slower) when RAM_FALLBACK is on and enough RAM is free;
+    otherwise it is refused. Returns a note for the agent when the job falls back to RAM.
+    """
+    if MIN_FREE_VRAM_BYTES <= 0:
+        return None
+    try:
+        if await _queue_busy():
+            # ComfyUI is running another prompt, which holds memory of its own; this job waits its turn behind it.
+            return None
+    except (httpx.HTTPError, ValueError):
+        pass
+    stats = await memory_stats()
+    if stats is None or stats["vram_free"] >= MIN_FREE_VRAM_BYTES:
+        return None
+    log(f"Only {_gb(stats['vram_free'])} of VRAM is left by other programs, below {_gb(MIN_FREE_VRAM_BYTES)}: "
+        "asking local LLM servers to unload.")
+    # ComfyUI's own cache already counts as free, so only other programs' memory can help here.
+    await free_memory("low VRAM before a job", comfy=False)
+    for _ in range(5):
+        await asyncio.sleep(2)
+        stats = await memory_stats() or stats
+        if stats["vram_free"] >= MIN_FREE_VRAM_BYTES:
+            _state["last_memory_check"] = f"Freed memory: {_gb(stats['vram_free'])} of VRAM free."
+            return None
+    short = (f"Other programs leave only {_gb(stats['vram_free'])} of {_gb(stats['vram_total'])} VRAM after local "
+             f"LLMs were asked to unload, below the {_gb(MIN_FREE_VRAM_BYTES)} safety floor.")
+    mode = await comfy_memory_mode() or ""
+    if RAM_FALLBACK and mode.startswith(("gpu-only", "highvram")):
+        _state["last_memory_check"] = short
+        raise ToolError(f"{short} ComfyUI runs with --{mode.split(',')[0]}, which keeps whole models on the GPU, so "
+                        "it cannot use system RAM. Nothing was queued. Ask the user to close the program using the "
+                        "GPU, or to start ComfyUI without that flag, then retry.")
+    if RAM_FALLBACK and stats["ram_free"] >= MIN_FREE_RAM_BYTES:
+        note = (f"{short} The job runs with part of the model in system RAM ({_gb(stats['ram_free'])} free), "
+                "so it is slower than usual.")
+        _state["last_memory_check"] = note
+        log(note)
+        return note
+    _state["last_memory_check"] = short
+    ram = (f" System RAM is also low ({_gb(stats['ram_free'])} free, below {_gb(MIN_FREE_RAM_BYTES)})."
+           if RAM_FALLBACK else "")
+    raise ToolError(f"{short}{ram} Nothing was queued. Ask the user to close the program using the GPU, or "
+                    "switch Render Bridge to Local LLM Mode while the GPU is busy, then retry.")
 
 
 async def gpu_info() -> dict[str, Any]:
@@ -747,6 +906,11 @@ def lifecycle_status() -> dict[str, Any]:
         "auto_start_comfy": False,
         "gaming_mode": (since := paused_since()) is not None,
         "gaming_mode_since": since,
+        "gpu_mode": gpu_mode(),
+        "unload_local_llms_before_jobs": UNLOAD_LOCAL_LLMS,
+        "memory_safety": {"min_free_vram_gb": MIN_FREE_VRAM_BYTES / 2**30, "ram_fallback": RAM_FALLBACK,
+                          "min_free_ram_gb": MIN_FREE_RAM_BYTES / 2**30,
+                          "last_check": _state.get("last_memory_check")},
         "network_address": NETWORK_ADDRESS or None,
         "network_listening": _state.get("network_listening"),
     }
@@ -1144,20 +1308,96 @@ def _add_cutout(g: dict[str, Any], image_ref: list[Any], prefix: str) -> None:
     g["save"] = {"class_type": "SaveImage", "inputs": {"images": ["rgba", 0], "filename_prefix": prefix}}
 
 
+async def free_local_llms() -> list[str]:
+    """Ask the local LLM servers on this computer to unload their models.
+
+    Only the default loopback addresses of Ollama and LM Studio are contacted.
+    A server that is not running, or refuses, is skipped. Returns the models
+    that were asked to unload.
+    """
+    unloaded: list[str] = []
+    async with httpx.AsyncClient(timeout=httpx.Timeout(5, read=60), trust_env=False) as client:
+        try:
+            running = (await client.get(f"{OLLAMA_URL}/api/ps")).raise_for_status().json()
+            for model in running.get("models", []) if isinstance(running, dict) else []:
+                name = model.get("model") or model.get("name") if isinstance(model, dict) else None
+                if isinstance(name, str) and name:
+                    (await client.post(f"{OLLAMA_URL}/api/generate",
+                                       json={"model": name, "keep_alive": 0})).raise_for_status()
+                    unloaded.append(f"Ollama {name}")
+        except (httpx.HTTPError, ValueError):
+            pass
+        unloaded += await _free_lm_studio(client)
+    if unloaded:
+        log(f"Asked local LLM servers to unload: {', '.join(unloaded)}")
+    return unloaded
+
+
+async def _free_lm_studio(client: httpx.AsyncClient) -> list[str]:
+    """Unload LM Studio's loaded models through its REST API (LM Studio 0.4 or newer).
+
+    An LM Studio server that needs an API token refuses, and is skipped.
+    """
+    unloaded: list[str] = []
+    try:
+        listed = (await client.get(f"{LM_STUDIO_URL}/api/v1/models")).raise_for_status().json()
+        models = listed.get("models", []) if isinstance(listed, dict) else []
+        for model in models if isinstance(models, list) else []:
+            instances = model.get("loaded_instances") if isinstance(model, dict) else None
+            for instance in instances if isinstance(instances, list) else []:
+                instance_id = instance.get("id") if isinstance(instance, dict) else None
+                if isinstance(instance_id, str) and instance_id:
+                    (await client.post(f"{LM_STUDIO_URL}/api/v1/models/unload",
+                                       json={"instance_id": instance_id})).raise_for_status()
+                    unloaded.append(f"LM Studio {instance_id}")
+    except (httpx.HTTPError, ValueError):
+        pass
+    return unloaded
+
+
+async def enable_images_mode() -> None:
+    """Give the GPU back to image jobs, and free local LLMs if that is chosen."""
+    set_gaming_mode(False)
+    if UNLOAD_LOCAL_LLMS:
+        unloaded = await free_local_llms()
+        print(f"Images mode is on. Unloaded {', '.join(unloaded)}." if unloaded
+              else "Images mode is on. No local LLM models were loaded.")
+    else:
+        print("Images mode is on.")
+    await _http.aclose()
+
+
 async def queue_and_wait(graph: dict[str, Any], timeout_s: int = DEFAULT_TIMEOUT_S) -> tuple[str, dict[str, Any], float]:
     await ensure_comfy()
     mark_activity()
     try:
-        return await _queue_and_wait(graph, timeout_s)
+        try:
+            return await _queue_and_wait(graph, timeout_s)
+        except _OutOfMemory as error:
+            if MIN_FREE_VRAM_BYTES <= 0:
+                raise
+            # One retry after freeing memory; a second failure is reported as it is.
+            log(f"{error} Freeing memory and retrying once.")
+            await free_memory("out of memory during a job")
+            await asyncio.sleep(3)
+            job = _current_job.get()
+            if job is not None:
+                job["memory"] = "ComfyUI ran out of memory; Render Bridge freed memory and retried once."
+            return await _queue_and_wait(graph, timeout_s)
     finally:
         mark_activity()  # idle timer starts when the job ends
 
 
 async def _queue_and_wait(graph: dict[str, Any], timeout_s: int) -> tuple[str, dict[str, Any], float]:
     if PAUSE_FLAG.exists():
-        raise ToolError(PAUSED_MSG)
+        raise ToolError(paused_message())
+    if UNLOAD_LOCAL_LLMS:
+        await free_local_llms()
+    memory_note = await make_room()
     t0 = time.time()
     job = _current_job.get()
+    if job is not None and memory_note:
+        job["memory"] = memory_note
     if job is not None:
         if job["status"] != "running":
             raise asyncio.CancelledError
@@ -1219,7 +1459,8 @@ async def _queue_and_wait(graph: dict[str, Any], timeout_s: int) -> tuple[str, d
                 if status.get("status_str") == "error":
                     msgs = [m for m in status.get("messages", []) if m and m[0] == "execution_error"]
                     detail = msgs[0][1] if msgs else status
-                    raise ToolError(f"ComfyUI execution error: {json.dumps(detail)[:2000]}")
+                    error = _OutOfMemory if _is_out_of_memory(detail) else ToolError
+                    raise error(f"ComfyUI execution error: {json.dumps(detail)[:2000]}")
                 if status.get("completed", True):
                     return prompt_id, entry, time.time() - (started or t0)
             await asyncio.sleep(0.5)
@@ -3032,11 +3273,12 @@ async def server_status() -> str:
         q = (await _http.get("/queue", timeout=5)).json()
         out["queue"] = {"running": len(q.get("queue_running", [])), "pending": len(q.get("queue_pending", []))}
         out.update(await gpu_info())
+        out["comfyui_memory_mode"] = await comfy_memory_mode()
     else:
         out["models_loaded"] = False
         out["note"] = "ComfyUI is unavailable. Start the backend separately."
     if out["gaming_mode"]:
-        out["note"] = PAUSED_MSG
+        out["note"] = paused_message()
     return json.dumps(out, indent=2)
 
 
@@ -4106,6 +4348,8 @@ def _job_public(job: dict[str, Any]) -> dict[str, Any]:
         result["recovered"] = True
     if job.get("gpu"):
         result["gpu"] = job["gpu"]
+    if job.get("memory"):
+        result["memory"] = job["memory"]
     if job["status"] == "cancel_unknown":
         result["note"] = "ComfyUI might still be running this work. Check its queue or try cancellation again."
     return result
@@ -4148,7 +4392,7 @@ async def start_job(tool: str, arguments: dict[str, Any] | None = None, label: s
         label: optional note to recognise the job in list_jobs (e.g. "hero sprite v2").
     """
     if PAUSE_FLAG.exists():
-        raise ToolError(PAUSED_MSG)
+        raise ToolError(paused_message())
     fn = JOB_TOOLS.get(tool)
     if fn is None:
         raise ToolError(f"tool must be one of: {', '.join(JOB_TOOLS)}")
@@ -4711,33 +4955,44 @@ def rotate_token() -> None:
     print("Token rotated. Start Render Bridge and reconnect its MCP clients.")
 
 
-def set_gaming_mode(enabled: bool) -> None:
-    if enabled:
-        PAUSE_FLAG.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            with PAUSE_FLAG.open("x", encoding="utf-8") as flag:
-                flag.write(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + "\n")
-        except FileExistsError:
-            pass
-    else:
+def set_gaming_mode(enabled: bool, mode: str = "gaming") -> None:
+    """Set the GPU aside for gaming or local LLMs, or give it back to images."""
+    if not enabled:
         PAUSE_FLAG.unlink(missing_ok=True)
+        return
+    if gpu_mode() == mode:
+        return
+    PAUSE_FLAG.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    content = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + "\n"
+    if mode == "local-llm":
+        content += LOCAL_LLM_MARK + "\n"
+    if PAUSE_FLAG.exists():
+        # Switching between the two paused modes: replace the flag in one step.
+        atomic_text(PAUSE_FLAG, content)
+        return
+    try:
+        with PAUSE_FLAG.open("x", encoding="utf-8") as flag:
+            flag.write(content)
+    except FileExistsError:
+        pass
 
 
-async def enable_gaming_mode() -> None:
-    set_gaming_mode(True)
+async def enable_gaming_mode(mode: str = "gaming") -> None:
+    set_gaming_mode(True, mode)
     try:
         activation = _gaming_activation()
         outcome = await _gaming_unload(activation) if activation is not None else "changed"
+        name = "Local LLM mode" if mode == "local-llm" else "Gaming mode"
         if outcome == "accepted":
-            print("Gaming mode is on. ComfyUI accepted the model unload request.")
+            print(f"{name} is on. ComfyUI accepted the model unload request.")
         elif outcome == "changed":
-            print("Gaming mode changed before the unload request.")
+            print(f"{name} changed before the unload request.")
         elif outcome == "busy":
-            print("Gaming mode is on. While Render Bridge is running, it will request an unload when the ComfyUI queue is empty.")
+            print(f"{name} is on. While Render Bridge is running, it will request an unload when the ComfyUI queue is empty.")
         else:
-            print("Gaming mode is on. While Render Bridge is running, it will check the queue again before unloading models.")
+            print(f"{name} is on. While Render Bridge is running, it will check the queue again before unloading models.")
     except OSError:
-        print("Gaming mode is on. Could not confirm the model unload. Check access to the Gaming Mode flag folder.")
+        print("The GPU mode is set. Could not confirm the model unload. Check access to the Gaming Mode flag folder.")
     finally:
         await _http.aclose()
 
@@ -4797,11 +5052,20 @@ def main() -> None:
     game = commands.add_parser("gaming-mode", help="Pause or resume new GPU work through this MCP server")
     game.add_argument("state", choices=("on", "off", "status", "toggle"))
     commands.add_parser("rotate-token", help="Replace the private token after stopping this server.")
+    gpu = commands.add_parser("gpu-mode", help="Choose what the GPU is for: images, local-llm, or gaming.")
+    gpu.add_argument("mode", choices=(*GPU_MODES, "status"))
     args = parser.parse_args()
     if args.command is None:
         asyncio.run(amain())
     elif args.command == "rotate-token":
         rotate_token()
+    elif args.command == "gpu-mode":
+        if args.mode == "status":
+            print(gpu_mode())
+        elif args.mode == "images":
+            asyncio.run(enable_images_mode())
+        else:
+            asyncio.run(enable_gaming_mode(args.mode))
     elif args.state == "on" or (args.state == "toggle" and not PAUSE_FLAG.exists()):
         asyncio.run(enable_gaming_mode())
     elif args.state in ("off", "toggle"):
