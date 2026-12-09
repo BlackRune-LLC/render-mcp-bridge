@@ -126,7 +126,7 @@ fn installer_status(code: u32) -> Result<(), String> {
     }
 }
 
-pub fn install_latest_python() -> Result<(), String> {
+pub fn install_python_313() -> Result<(), String> {
     let directory = system_dir().ok_or("Windows could not locate its system directory.")?;
     let shell = directory.join("WindowsPowerShell/v1.0/powershell.exe");
     if !shell.is_file() {

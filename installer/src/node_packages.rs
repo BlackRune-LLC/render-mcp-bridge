@@ -540,8 +540,12 @@ fn download(source: &Source, destination: &Path) -> Result<(), String> {
         .https_only(true)
         .http_status_as_error(false)
         .max_redirects(0)
-        .proxy(None)
-        .timeout_global(Some(Duration::from_secs(90)))
+        // Like model downloads: honor the user's proxy settings, and time
+        // out a stalled connection rather than a slow but steady one.
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
+        .timeout_per_read(Some(Duration::from_secs(15)))
+        .timeout_global(Some(Duration::from_secs(30 * 60)))
         .build()
         .into();
     let mut response = agent

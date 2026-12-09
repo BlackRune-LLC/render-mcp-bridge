@@ -101,8 +101,16 @@ impl Library {
             .flatten()
             .filter_map(|root| category_location(&root.join(category)))
             .find(|directory| registered.iter().any(|path| same_location(directory, path)))
-            .or_else(|| registered.into_iter().next())
-            .ok_or_else(|| format!("ComfyUI has no usable local folder registered for {category}."))
+            // A folder outside the chosen model folder, such as one from
+            // extra_model_paths.yaml, must already exist and must not be a
+            // Windows shell folder: whatever answers on the ComfyUI port
+            // reports these paths.
+            .or_else(|| registered.into_iter().find(|path| external_folder_allowed(path)))
+            .ok_or_else(|| {
+                format!(
+                    "ComfyUI has no usable local folder registered for {category}. Choose the model folder used by this ComfyUI build."
+                )
+            })
     }
 
     pub fn installed_path(
@@ -366,6 +374,42 @@ fn local_absolute_path(path: &Path) -> bool {
     }
 }
 
+fn external_folder_allowed(path: &Path) -> bool {
+    path.is_dir() && !in_shell_folder(path)
+}
+
+#[cfg(windows)]
+fn in_shell_folder(path: &Path) -> bool {
+    use windows::Win32::UI::Shell::{
+        FOLDERID_CommonPrograms, FOLDERID_CommonStartup, FOLDERID_Desktop, FOLDERID_Programs,
+        FOLDERID_Startup, FOLDERID_Windows,
+    };
+    let path = path.to_string_lossy().to_lowercase();
+    [
+        FOLDERID_Startup,
+        FOLDERID_CommonStartup,
+        FOLDERID_Programs,
+        FOLDERID_CommonPrograms,
+        FOLDERID_Desktop,
+        FOLDERID_Windows,
+    ]
+    .iter()
+    .filter_map(|id| crate::shortcuts::windows_known_folder(id, "").ok())
+    .any(|folder| {
+        let folder = folder.to_string_lossy().to_lowercase();
+        let folder = folder.trim_end_matches(std::path::MAIN_SEPARATOR);
+        path == folder
+            || path
+                .strip_prefix(folder)
+                .is_some_and(|rest| rest.starts_with(std::path::MAIN_SEPARATOR))
+    })
+}
+
+#[cfg(not(windows))]
+fn in_shell_folder(_: &Path) -> bool {
+    false
+}
+
 fn same_location(left: &Path, right: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -428,6 +472,7 @@ mod tests {
         let external = root.join("external");
         fs::create_dir(&paired).unwrap();
         fs::create_dir(&external).unwrap();
+        fs::create_dir(external.join("diffusion_models")).unwrap();
         let paths = reported_paths(&json!({
             "diffusion_models": ["relative", external.join("diffusion_models")],
             "text_encoders": [external.join("text_encoders"), paired.join("text_encoders")],
@@ -461,6 +506,13 @@ mod tests {
                 .unwrap(),
             external.join("text_encoders")
         );
+        // A reported folder outside the chosen one that does not exist yet
+        // is not created.
+        let missing = Library {
+            paths: reported_paths(&json!({"vae": [external.join("vae")]})),
+            ..Library::default()
+        };
+        assert!(missing.destination(None, &paired, &pack()[2]).is_err());
     }
 
     #[test]

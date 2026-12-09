@@ -1772,7 +1772,7 @@ impl Installer {
             .name("install-python-prerequisite".into())
             .spawn(move || {
                 let result =
-                    python_install::install_latest_python().map(|()| setup::check_python(None));
+                    python_install::install_python_313().map(|()| setup::check_python(None));
                 let _ = sender.send(Event::PythonInstallFinished(result));
                 ctx.request_repaint();
             })

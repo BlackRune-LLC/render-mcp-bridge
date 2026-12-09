@@ -1299,9 +1299,9 @@ fn stop_install_stage(child: &mut Child) {
     // tree rooted at this stage's still-owned process before reaping it.
     #[cfg(windows)]
     if matches!(child.try_wait(), Ok(None))
-        && let Some(system) = environment_path("SystemRoot")
+        && let Some(system) = crate::python_install::system_dir()
     {
-        let _ = quiet_command(system.join("System32/taskkill.exe"))
+        let _ = quiet_command(system.join("taskkill.exe"))
             .args(["/PID", &child.id().to_string(), "/T", "/F"])
             .status();
     }

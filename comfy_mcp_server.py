@@ -1274,7 +1274,8 @@ def _file_sha256(f: dict[str, Any]) -> str | None:
         return None
 
 
-def log_asset(tool: str, summary: dict[str, Any], files: list[dict[str, Any]]) -> tuple[str | None, int | None]:
+def log_asset(tool: str, summary: dict[str, Any], files: list[dict[str, Any]],
+              hashes: dict[str, str | None] | None = None) -> tuple[str | None, int | None]:
     """Append one JSON line per tool result to provenance/assets.jsonl (never raises).
 
     Also stamps the project and context version into `summary`, so the tool result shows what it was logged under.
@@ -1296,13 +1297,21 @@ def log_asset(tool: str, summary: dict[str, Any], files: list[dict[str, Any]]) -
             "job": {"id": job["id"], "label": job["label"]} if job else None,
             "details": {k: v for k, v in summary.items() if k not in skip},
             "outputs": [_rel_path(f) for f in files],
-            "sha256": {_rel_path(f): _file_sha256(f) for f in files},
+            "sha256": hashes if hashes is not None else {_rel_path(f): _file_sha256(f) for f in files},
         }
         with open(PROVENANCE_DIR / "assets.jsonl", "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
     except Exception as e:  # noqa: BLE001
         log(f"provenance log failed: {e!r}")
     return project, version
+
+
+async def record_asset(tool: str, summary: dict[str, Any], files: list[dict[str, Any]]) -> tuple[str | None, int | None]:
+    """log_asset, with the output files hashed on a worker thread.
+
+    Outputs such as videos and models can be large; hashing them on the event loop would stall every other request."""
+    hashes = await asyncio.to_thread(lambda: {_rel_path(f): _file_sha256(f) for f in files})
+    return log_asset(tool, summary, files, hashes=hashes)
 
 
 async def build_result(summary: dict[str, Any], images: list[dict[str, Any]], preview: bool, max_previews: int = 4,
@@ -1313,7 +1322,7 @@ async def build_result(summary: dict[str, Any], images: list[dict[str, Any]], pr
     )
     if images:
         record = {**summary, "incomplete": True} if missing_output else summary
-        log_asset(tool or sys._getframe(1).f_code.co_name, record, images)
+        await record_asset(tool or sys._getframe(1).f_code.co_name, record, images)
     if missing_output:
         raise ToolError(f"ComfyUI finished without a saved {expected_extension.upper()} from the main save node.")
     content: list[Any] = []
@@ -1825,7 +1834,7 @@ async def repaint_frames(
             stopped = f"Frame {i}: {e}" if isinstance(e, ToolError) else f"Frame {i}: {type(e).__name__}: {e}"
             break
         # One record per frame, written as it lands: a cancelled job or a restart keeps what was made.
-        log_asset("repaint_frames", {
+        await record_asset("repaint_frames", {
             "action": prefix, "frame": i, "frames": len(frames), "prompt_id": prompt_id, "prompt": prompt,
             "prompt_used": used, "negative_used": negative or None, "seed": seed, "fast": fast, "transparent": transparent,
             "inputs": {"frame": hashed(name, data), "references": ref_log}, "seconds": round(elapsed, 1)}, images)
@@ -1935,7 +1944,7 @@ async def run_animation(tool: str, g: dict[str, Any], summary: dict[str, Any]) -
                 await asyncio.sleep(1)
             saved = [f for f in await collect_images(entry or {}) if f["type"] == "output"]
             if saved:
-                log_asset(tool, {**summary, "prompt_id": prompt_id, "incomplete": True,
+                await record_asset(tool, {**summary, "prompt_id": prompt_id, "incomplete": True,
                                  "error": f"{type(failure).__name__}: {failure}"[:500]}, saved)
         except Exception as e:  # noqa: BLE001  the first failure is the one to report
             log(f"{tool}: could not record what a failed run saved: {e!r}")
@@ -1980,11 +1989,11 @@ async def _frames_result(tool: str, summary: dict[str, Any], entry: dict[str, An
     files = frames + ([video] if video else [])
     if len(frames) != len(saves) or video is None:
         if files:
-            log_asset(tool, {**summary, "incomplete": True}, files)
+            await record_asset(tool, {**summary, "incomplete": True}, files)
         if len(frames) != len(saves):
             raise ToolError(f"ComfyUI saved {len(frames)} of {len(saves)} requested PNG frames.")
         raise ToolError("ComfyUI finished without a saved MP4. The PNG frames are recorded as an incomplete run.")
-    log_asset(tool, summary, files)  # stamps the project into summary
+    await record_asset(tool, summary, files)  # stamps the project into summary
     # One address per frame keeps a long action's result short; "bases" lists the others.
     summary["frames"] = [{"frame": n, "filename": f["filename"], "subfolder": f["subfolder"], "type": f["type"], "url": f["url"]}
                          for n, f in enumerate(frames, start=1)]
@@ -3208,7 +3217,7 @@ async def optimize_glb(
     summary = {"source": name, "before": before, "after": after, "target_faces": target_faces,
                "texture_size": texture_size, "texture_format": texture_format, "files": [file_entry(info, "3d")],
                "download_hint": 'curl -o <file>.glb "<url>"'}
-    log_asset("optimize_glb", summary, [info])
+    await record_asset("optimize_glb", summary, [info])
     return CallToolResult(content=[TextContent(type="text", text=json.dumps(summary, indent=2))])
 
 
@@ -3321,7 +3330,7 @@ async def pack_spritesheet(
                "files": [file_entry(png_info, "sprite_sheet"), file_entry(tres_info, "godot_spriteframes"),
                          file_entry(json_info, "frame_data")],
                "godot_hint": "Save the PNG at godot_res_path and the .tres anywhere in the project; set an AnimatedSprite2D's sprite_frames to the .tres."}
-    summary["project"], summary["project_context_version"] = log_asset(
+    summary["project"], summary["project_context_version"] = await record_asset(
         "pack_spritesheet", {**summary, "frame_sources": [[r.get("subfolder", ""), r.get("filename", "uploaded")]
                                                           for a in animations for r in (a.get("frames") or [])]},
         [png_info, tres_info, json_info])
@@ -3447,7 +3456,7 @@ async def export_icons(
     summary = {"source": name, "platforms": plats, "file_count": len(written), "files_in_zip": written,
                "files": [file_entry(zip_info, "icon_zip")], "preview": "left: opaque (iOS), middle: transparent, right: Android adaptive foreground",
                "download_hint": 'curl -o icons.zip "<url>" && unzip icons.zip'}
-    log_asset("export_icons", summary, [zip_info])
+    await record_asset("export_icons", summary, [zip_info])
     return CallToolResult(content=[TextContent(type="text", text=json.dumps(summary, indent=2)), png_preview(preview, 800)])
 
 
@@ -3615,7 +3624,7 @@ async def approve_asset(
             path, digest = _resolve_asset(ref)
             picks[key].append({"file": path, "sha256": digest})
     summary: dict[str, Any] = {**picks, "notes": notes}
-    log_asset("approve_asset", summary, [])
+    await record_asset("approve_asset", summary, [])
     summary["note"] = "Recorded as the owner's selection (see asset_history)."
     return json.dumps(summary, indent=2, ensure_ascii=False)
 
@@ -4148,6 +4157,39 @@ async def cancel_job(job_id: str) -> str:
 # ---------------------------------------------------------------------------
 _WIN_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(10)), *(f"LPT{i}" for i in range(10))}
 _uploads_used: dict[str, float] = {}  # signature -> expiry: each upload link works once
+# Used links are saved until they expire, so a restart does not make them work again.
+UPLOADS_USED_FILE = DATA_DIR / "uploads-used.json"
+_uploads_used_loaded = False
+
+
+def _load_uploads_used() -> None:
+    global _uploads_used_loaded
+    if _uploads_used_loaded:
+        return
+    _uploads_used_loaded = True
+    try:
+        saved = json.loads(UPLOADS_USED_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError) as e:
+        log(f"could not read the used upload links: {e!r}")
+        return
+    if isinstance(saved, dict):
+        now = time.time()
+        for sig, exp in saved.items():
+            if isinstance(sig, str) and isinstance(exp, (int, float)) and exp >= now:
+                _uploads_used.setdefault(sig, float(exp))
+
+
+def _save_uploads_used(snapshot: dict[str, float]) -> None:
+    temporary = UPLOADS_USED_FILE.with_name(f".{UPLOADS_USED_FILE.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        UPLOADS_USED_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temporary.write_text(json.dumps(snapshot), encoding="utf-8")
+        os.replace(temporary, UPLOADS_USED_FILE)
+    except OSError as e:
+        log(f"could not save the used upload links: {e!r}")
+        temporary.unlink(missing_ok=True)
 
 
 def _safe_filename(name: str) -> str:
@@ -4305,6 +4347,7 @@ async def receive_signed_upload(scope: dict[str, Any], receive: Any, send: Any) 
         return await reply(405, 'Send the file with a PUT, for example:  curl -sS -T "<local file>" "<this link>"')
     if exp < time.time() or not nonce or not hmac.compare_digest(sig, _upload_sig(folder, name, project, exp, nonce)):
         return await reply(403, "Upload link is invalid or expired; get a new one with upload_link.")
+    _load_uploads_used()
     if sig in _uploads_used:
         return await reply(409, "This upload link was already used; get a new one with upload_link.")
     input_root = COMFY_DIRS["input"].resolve()
@@ -4367,6 +4410,7 @@ async def receive_signed_upload(scope: dict[str, Any], receive: Any, send: Any) 
         if e.status:
             return await reply(e.status, e.text)
         return
+    await asyncio.to_thread(_save_uploads_used, dict(_uploads_used))
     sha = digest.hexdigest()
     rel = f"input/{folder}/{final}"
     _log_upload(project, rel, sha, got, name)

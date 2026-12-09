@@ -263,7 +263,7 @@ Render Bridge sends no telemetry, analytics, crash reports or usage data, and it
 | Stage a custom node pack for review | `codeload.github.com` (a zip of the repository and commit you enter) | The repository and commit you chose. No token. The pack's dependencies are not installed. | Don't stage packs; install nodes through ComfyUI instead. |
 | Select a documentation, download or model link | The site the link names, in your browser | Whatever your browser sends. | Don't select the link. |
 
-The update check and the Hugging Face and GitHub release downloads honor `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`. The node pack download and all local connections ignore proxies. Every internet connection uses HTTPS only, with fixed hosts, checked redirects, size limits and timeouts.
+The update check and every download (GitHub releases, Hugging Face, node packs) honor `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`. All local connections ignore proxies. Every internet connection uses HTTPS only, with fixed hosts, checked redirects, size limits and timeouts.
 
 ### Connections on your own computer
 
