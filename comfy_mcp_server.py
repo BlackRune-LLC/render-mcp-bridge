@@ -1310,15 +1310,17 @@ async def record_asset(tool: str, summary: dict[str, Any], files: list[dict[str,
     """log_asset, with the output files hashed on a worker thread.
 
     Outputs such as videos and models can be large; hashing them on the event loop would stall every other request."""
-    hashes = None
+    # On any failure the record is written without hashes rather than hashing
+    # again here, on the event loop.
     try:
         hashes = await asyncio.to_thread(lambda: {_rel_path(f): _file_sha256(f) for f in files})
     except asyncio.CancelledError:
         # Keep the record of what was made, then let the cancellation through.
-        log_asset(tool, summary, files)
+        log_asset(tool, summary, files, hashes={})
         raise
     except Exception as e:  # noqa: BLE001  a record must never fail a finished render
         log(f"hashing outputs for the asset record failed: {e!r}")
+        hashes = {}
     return log_asset(tool, summary, files, hashes=hashes)
 
 

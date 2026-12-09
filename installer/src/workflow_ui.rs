@@ -1340,8 +1340,11 @@ mod tests {
                     }
                 }
             };
+            // An accepted socket inherits the listener's non-blocking mode on
+            // Windows; without this, a request still in flight fails the read.
+            connection.set_nonblocking(false).unwrap();
             connection
-                .set_read_timeout(Some(Duration::from_secs(2)))
+                .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
             let mut reader = BufReader::new(&mut connection);
             let mut line = String::new();
