@@ -127,6 +127,12 @@ impl ServerEditor {
             } else {
                 caption(ui, "Only agents on this computer can connect.");
             }
+            if self.network && std::env::var_os("PUBLIC_URLS").is_some() {
+                caption(
+                    ui,
+                    "PUBLIC_URLS is set in your Windows environment, so signed file links use its addresses instead of the network address.",
+                );
+            }
             ui.separator();
             field_label(ui, "Limits");
             caption(ui, "Leave a field empty to use its default.");
