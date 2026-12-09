@@ -17,7 +17,7 @@ pub(crate) struct ServerEditor {
     network: bool,
     address: String,
     #[cfg(windows)]
-    detected: Option<Vec<String>>,
+    detected: Option<Vec<server_options::LocalAddress>>,
     pub(crate) error: Option<String>,
 }
 
@@ -115,11 +115,11 @@ impl ServerEditor {
                         ui,
                         "Other devices use this address with the same connection token. Windows may ask to allow Python through the firewall the first time the server starts: allow it on private networks only.",
                     );
-                    if !self.address.trim().starts_with("100.") {
+                    if !self.is_tailscale() {
                         status(
                             ui,
                             "Use a network you trust",
-                            "Requests on a home or office network are not encrypted, so others on it could read the token. A Tailscale address (100.x.x.x) encrypts the connection.",
+                            "Requests on a home or office network are not encrypted, so others on it could read the token. A Tailscale address encrypts the connection.",
                             CAUTION,
                         );
                     }
@@ -145,6 +145,18 @@ impl ServerEditor {
                     }
                 });
             caption(ui, "Unload after idle: 0 keeps models loaded.");
+            for (name, ..) in LIMITS {
+                let variable = server_options::variable(name);
+                if std::env::var_os(variable).is_some() {
+                    caption(
+                        ui,
+                        &format!(
+                            "{variable} is set in your Windows environment and wins over {}.",
+                            server_options::label(name)
+                        ),
+                    );
+                }
+            }
         });
         if let Err(error) = self.edited() {
             caption(ui, &error);
@@ -154,21 +166,47 @@ impl ServerEditor {
         }
     }
 
+    /// Whether the chosen address is on this computer's Tailscale adapter.
+    fn is_tailscale(&self) -> bool {
+        #[cfg(windows)]
+        {
+            let address = self.address.trim();
+            self.detected
+                .iter()
+                .flatten()
+                .any(|known| known.tailscale && known.address == address)
+        }
+        #[cfg(not(windows))]
+        false
+    }
+
     fn address_choice(&mut self, ui: &mut Ui) {
         #[cfg(windows)]
         {
+            let first_look = self.detected.is_none();
             let detected = self
                 .detected
                 .get_or_insert_with(server_options::local_private_addresses)
                 .clone();
-            if self.address.trim().is_empty()
-                && let Some(first) = detected.first()
-            {
-                self.address = first.clone();
+            // Fill an empty field once, when addresses are first found, so
+            // clearing it to type another address is not undone.
+            if first_look && self.address.trim().is_empty() {
+                let preferred = detected
+                    .iter()
+                    .find(|known| known.tailscale)
+                    .or(detected.first());
+                if let Some(known) = preferred {
+                    self.address = known.address.clone();
+                }
             }
             ui.horizontal_wrapped(|ui| {
-                for address in &detected {
-                    ui.selectable_value(&mut self.address, address.clone(), address);
+                for known in &detected {
+                    let label = if known.tailscale {
+                        format!("{} (Tailscale)", known.address)
+                    } else {
+                        known.address.clone()
+                    };
+                    ui.selectable_value(&mut self.address, known.address.clone(), label);
                 }
                 if secondary(ui, "Find addresses again", true).clicked() {
                     self.detected = None;

@@ -82,6 +82,17 @@ impl ServerOptions {
     }
 }
 
+/// The environment variable that overrides an option.
+pub(crate) fn variable(name: &str) -> &'static str {
+    match name {
+        "idle_unload_min" => "IDLE_UNLOAD_MIN",
+        "job_timeout_min" => "JOB_TIMEOUT_MIN",
+        "queue_wait_max_min" => "QUEUE_WAIT_MAX_MIN",
+        "download_link_days" => "DOWNLOAD_LINK_DAYS",
+        _ => "UPLOAD_MAX_MB",
+    }
+}
+
 /// A readable name for an option.
 pub(crate) fn label(name: &str) -> &'static str {
     match name {
@@ -152,9 +163,18 @@ pub(crate) fn network_mcp_url(options: &ServerOptions, port: u16) -> Option<Stri
         .then(|| format!("http://{}:{port}/mcp", options.network_address))
 }
 
+/// A private IPv4 address of one of this computer's network adapters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LocalAddress {
+    pub address: String,
+    /// The adapter is Tailscale's, which encrypts the connection. Other
+    /// 100.64.0.0/10 addresses can be a provider's shared network.
+    pub tailscale: bool,
+}
+
 /// IPv4 addresses of this computer's network adapters that are private.
 #[cfg(windows)]
-pub(crate) fn local_private_addresses() -> Vec<String> {
+pub(crate) fn local_private_addresses() -> Vec<LocalAddress> {
     use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
     use windows::Win32::NetworkManagement::IpHelper::{
         GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
@@ -187,12 +207,20 @@ pub(crate) fn local_private_addresses() -> Vec<String> {
         }
         break;
     }
-    let mut found = Vec::new();
+    let mut found: Vec<LocalAddress> = Vec::new();
     // The list lives in `buffer`, which outlives this walk.
     let mut adapter = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
     unsafe {
         while let Some(current) = adapter.as_ref() {
             if current.OperStatus == IfOperStatusUp {
+                // Both names are NUL-terminated strings inside `buffer`.
+                let named = |name: windows::core::PWSTR| {
+                    !name.is_null()
+                        && name
+                            .to_string()
+                            .is_ok_and(|text| text.contains("Tailscale"))
+                };
+                let tailscale = named(current.Description) || named(current.FriendlyName);
                 let mut unicast = current.FirstUnicastAddress;
                 while let Some(entry) = unicast.as_ref() {
                     let socket = entry.Address.lpSockaddr;
@@ -200,8 +228,13 @@ pub(crate) fn local_private_addresses() -> Vec<String> {
                         let address = &*socket.cast::<SOCKADDR_IN>();
                         let ip = Ipv4Addr::from(u32::from_be(address.sin_addr.S_un.S_addr));
                         let text = ip.to_string();
-                        if private_network_address(&text) && !found.contains(&text) {
-                            found.push(text);
+                        if private_network_address(&text)
+                            && !found.iter().any(|known| known.address == text)
+                        {
+                            found.push(LocalAddress {
+                                address: text,
+                                tailscale,
+                            });
                         }
                     }
                     unicast = entry.Next;

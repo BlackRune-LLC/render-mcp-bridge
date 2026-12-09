@@ -46,6 +46,7 @@ class LoadServerOptionsTests(unittest.TestCase):
             {"network_address": "127.0.0.1"},
             {"network_address": "fd00::1"},
             {"network_address": 5},
+            {"job_timeout_min": 10 ** 400},
             [],
         ):
             with self.subTest(options=options), self.assertRaises(SystemExit):
@@ -70,6 +71,28 @@ class TransportSecurityTests(unittest.TestCase):
     def test_keeps_the_sdk_choice_for_a_non_loopback_first_address(self):
         with patch.object(bridge, "MCP_HOSTS", ["0.0.0.0"]):
             self.assertIsNone(bridge.transport_security())
+
+
+class NetworkAddressTests(unittest.TestCase):
+    def test_an_absent_address_is_not_bound_and_its_link_waits(self):
+        # 192.0.2.1 is reserved for documentation, so no computer has it.
+        urls = {"network": "http://192.0.2.1:8189", "local": "http://127.0.0.1:8189"}
+        state = {}
+        with (
+            patch.object(bridge, "NETWORK_ADDRESS", "192.0.2.1"),
+            patch.object(bridge, "_NETWORK_URL", urls["network"]),
+            patch.object(bridge, "PUBLIC_URLS", urls),
+            patch.object(bridge, "PUBLIC_URL", urls["network"]),
+            patch.object(bridge, "_state", state),
+        ):
+            self.assertIsNone(bridge._bind_network_socket(0))
+            self.assertIn("network_error", state)
+            bridge._show_network_link(False)
+            self.assertEqual(list(urls), ["local"])
+            self.assertEqual(bridge.PUBLIC_URL, "http://127.0.0.1:8189")
+            bridge._show_network_link(True)
+            self.assertEqual(list(urls), ["network", "local"])
+            self.assertEqual(bridge.PUBLIC_URL, "http://192.0.2.1:8189")
 
 
 class StartupTests(unittest.TestCase):

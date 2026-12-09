@@ -1110,8 +1110,8 @@ fn start_command(
     let script = console_quote(&app_dir.join(LAUNCHER))?;
     let token = console_quote(token_path)?;
     let pause = console_quote(pause_flag)?;
-    // Clear what the installation's server.json sets, as the app does, so
-    // the terminal server listens where the app's server would.
+    // Clear the listen variables, as the app does, so the terminal server
+    // listens where the installation's server.json says.
     if cfg!(windows) {
         let clear = crate::connection::SERVER_VARIABLES
             .map(|variable| format!("Env:{variable}"))

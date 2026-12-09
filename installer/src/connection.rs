@@ -74,17 +74,10 @@ impl RunningBridge {
     }
 }
 
-/// Variables the server reads that the installation's server.json sets.
-pub(crate) const SERVER_VARIABLES: [&str; 8] = [
-    "MCP_HOST",
-    "MCP_ALLOW_REMOTE",
-    "PUBLIC_URLS",
-    "IDLE_UNLOAD_MIN",
-    "JOB_TIMEOUT_MIN",
-    "QUEUE_WAIT_MAX_MIN",
-    "DOWNLOAD_LINK_DAYS",
-    "UPLOAD_MAX_MB",
-];
+/// Listen variables cleared for the app's launches, so the installation's
+/// server.json decides where its server listens. Limits and PUBLIC_URLS set
+/// in the environment still win over server.json, as the docs say.
+pub(crate) const SERVER_VARIABLES: [&str; 2] = ["MCP_HOST", "MCP_ALLOW_REMOTE"];
 
 fn managed_server_command(
     installed: &Installed,
@@ -111,8 +104,7 @@ fn managed_server_command(
             if cfg!(windows) { "1" } else { "0" },
         )
         .env_remove(PIPELINE_DATA_DIR);
-    // The installation's server.json decides these for a managed server, so
-    // the app's own environment cannot change where it listens.
+    // The installation's server.json decides where a managed server listens.
     for variable in SERVER_VARIABLES {
         command.env_remove(variable);
     }

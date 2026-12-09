@@ -99,8 +99,14 @@ def load_server_options(path: Path) -> dict[str, Any]:
         raise SystemExit(f"The server options file has unknown settings: {', '.join(sorted(unknown))}.")
     for name, (_variable, _default, low, high) in SERVER_OPTION_LIMITS.items():
         value = options.get(name)
-        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float))
-                                  or not math.isfinite(value) or not low <= value <= high):
+        if value is None:
+            continue
+        try:
+            valid = (not isinstance(value, bool) and isinstance(value, (int, float))
+                     and math.isfinite(value) and low <= value <= high)
+        except OverflowError:
+            valid = False
+        if not valid:
             raise SystemExit(f"Set {name} in the server options file to a number from {low} to {high}.")
     address = options.get("network_address", "")
     if not isinstance(address, str) or (address and not private_network_address(address)):
@@ -741,6 +747,8 @@ def lifecycle_status() -> dict[str, Any]:
         "auto_start_comfy": False,
         "gaming_mode": (since := paused_since()) is not None,
         "gaming_mode_since": since,
+        "network_address": NETWORK_ADDRESS or None,
+        "network_listening": _state.get("network_listening"),
     }
 
 
@@ -1248,11 +1256,12 @@ def comfy_view_url(img: dict[str, Any]) -> str:
     return f"{COMFY_URL}/view?{q}"
 
 
-def signed_url(img: dict[str, Any], base: str = PUBLIC_URL) -> str:
+def signed_url(img: dict[str, Any], base: str | None = None) -> str:
     """Public download URL served by this MCP server: /files/<name>?subfolder&type&exp&sig (no auth header needed)."""
     filename, subfolder, ftype = img["filename"], img.get("subfolder", ""), img.get("type", "output")
     exp = int(time.time() + LINK_TTL_S)
     q = urlencode({"subfolder": subfolder, "type": ftype, "exp": exp, "sig": _link_sig(filename, subfolder, ftype, exp)})
+    base = PUBLIC_URL if base is None else base
     return f"{base}/files/{quote(filename)}?{q}"
 
 
@@ -4584,6 +4593,79 @@ class BearerAuth:
         await self.app(scope, receive, send)
 
 
+NETWORK_WAIT_S = 60
+# The saved network link, shown to agents only while the server listens there.
+_NETWORK_URL = PUBLIC_URLS.get("network") if NETWORK_ADDRESS and "PUBLIC_URLS" not in os.environ else None
+
+
+def _show_network_link(shown: bool) -> None:
+    global PUBLIC_URL
+    if _NETWORK_URL is None:
+        return
+    others = {label: url for label, url in PUBLIC_URLS.items() if label != "network"}
+    PUBLIC_URLS.clear()
+    if shown:
+        PUBLIC_URLS["network"] = _NETWORK_URL
+    PUBLIC_URLS.update(others)
+    PUBLIC_URL = next(iter(PUBLIC_URLS.values()), "")
+
+
+def _bind_network_socket(port: int) -> socket.socket | None:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    try:
+        sock.bind((NETWORK_ADDRESS, port))
+    except OSError as exc:
+        sock.close()
+        _state["network_error"] = str(exc)
+        return None
+    return sock
+
+
+async def serve_network_address(app: Any, port: int, main: uvicorn.Server) -> None:
+    """Listen on the saved network address once this computer has it.
+
+    At sign-in, Wi-Fi or Tailscale may not have its address yet, and another
+    network may hand out a different one. The server serves this computer
+    meanwhile and keeps trying: every 2 seconds for a minute, then every 30.
+    """
+    _state["network_listening"] = False
+    _show_network_link(False)
+    started = time.monotonic()
+    warned = False
+    while (sock := _bind_network_socket(port)) is None:
+        if not warned and time.monotonic() - started >= NETWORK_WAIT_S:
+            log(f"Not listening on {NETWORK_ADDRESS}:{port} yet ({_state.get('network_error')}). "
+                "Other devices can connect once this computer has that address; still trying.")
+            warned = True
+        for _ in range(30 if warned else 2):
+            if main.should_exit:
+                return
+            await asyncio.sleep(1)
+    # The main server runs the app's lifespan (the MCP session manager), which runs once.
+    server = uvicorn.Server(uvicorn.Config(app, host=NETWORK_ADDRESS, port=port, log_level="info",
+                                           access_log=False, timeout_graceful_shutdown=1, lifespan="off"))
+
+    async def follow_main() -> None:
+        while not main.should_exit:
+            await asyncio.sleep(0.5)
+        server.should_exit = True
+
+    follower = asyncio.create_task(follow_main())
+    _state["network_listening"] = True
+    _state.pop("network_error", None)
+    _show_network_link(True)
+    log(f"Render Bridge listening on {NETWORK_ADDRESS} at port {port} for other devices.")
+    try:
+        await server.serve(sockets=[sock])
+    finally:
+        follower.cancel()
+        sock.close()
+        _state["network_listening"] = False
+        _show_network_link(False)
+
+
 def bind_listen_sockets(hosts: list[str], port: int) -> list[socket.socket]:
     """One listening socket per address, exclusive on Windows (no other process can bind that exact address and port)."""
     socks: list[socket.socket] = []
@@ -4608,7 +4690,8 @@ def rotate_token() -> None:
         raise SystemExit("Set MCP_HOST and MCP_PORT to the stopped server's listen addresses and port.")
     # Reserve the configured listener while replacing its credential, so a
     # concurrent server startup cannot read the previous token and then bind.
-    sockets = bind_listen_sockets(MCP_HOSTS, MCP_PORT)
+    # The saved network address may be absent while the server is stopped.
+    sockets = bind_listen_sockets([host for host in MCP_HOSTS if host != NETWORK_ADDRESS], MCP_PORT)
     try:
         metadata = TOKEN_FILE.lstat()
         if not stat.S_ISREG(metadata.st_mode) or (
@@ -4663,7 +4746,7 @@ async def amain() -> None:
     validate_server_settings()
     app = mcp.streamable_http_app(stateless_http=True, host=MCP_HOSTS[0], transport_security=transport_security(),
                                   max_request_body_size=64 * 1024 * 1024)
-    sockets = bind_listen_sockets(MCP_HOSTS, MCP_PORT)
+    sockets = bind_listen_sockets([host for host in MCP_HOSTS if host != NETWORK_ADDRESS], MCP_PORT)
     try:
         token = load_token()
     except BaseException:
@@ -4671,7 +4754,7 @@ async def amain() -> None:
             sock.close()
         raise
     _restore_jobs()
-    log(f"Render Bridge listening on {', '.join(MCP_HOSTS)} at port {MCP_PORT}.")
+    log(f"Render Bridge listening on {', '.join(h for h in MCP_HOSTS if h != NETWORK_ADDRESS)} at port {MCP_PORT}.")
     # Signed upload and download URLs include their own credentials in query strings.
     managed = bool(os.environ.get("RENDER_BRIDGE_MANAGED_ID"))
     server = uvicorn.Server(uvicorn.Config(
@@ -4690,11 +4773,19 @@ async def amain() -> None:
 
         threading.Thread(target=stop_on_wizard_exit, daemon=True).start()
     watcher = asyncio.create_task(idle_watcher())
+    network = (asyncio.create_task(serve_network_address(BearerAuth(app, token), MCP_PORT, server))
+               if NETWORK_ADDRESS else None)
     try:
         await server.serve(sockets=sockets)
     finally:
+        server.should_exit = True
         watcher.cancel()
         await asyncio.gather(watcher, return_exceptions=True)
+        if network is not None:
+            try:
+                await asyncio.wait_for(network, 5)
+            except (asyncio.TimeoutError, Exception):
+                pass
         await _http.aclose()
         for sock in sockets:
             sock.close()

@@ -3099,10 +3099,32 @@ impl Installer {
     fn network_connect(&mut self, ui: &mut Ui, installed: &Installed) {
         card(ui, |ui| {
             field_label(ui, "Connect over a private network");
-            caption(
-                ui,
-                "Keep the render host's listener local. Use an SSH tunnel for one device or an HTTPS proxy on your private network.",
-            );
+            #[cfg(windows)]
+            let network = {
+                self.server_editor.load(&installed.data_dir);
+                server_options::network_mcp_url(self.server_editor.saved(), mcp_port_of(installed))
+            };
+            #[cfg(not(windows))]
+            let network: Option<String> = None;
+            if let Some(url) = &network {
+                caption(
+                    ui,
+                    "Network access is on. Agents on other devices use this address with the connection token.",
+                );
+                if connect_copy_row(ui, "Network MCP endpoint", "Copy address", url) {
+                    self.copied = Some("Network MCP endpoint copied.");
+                }
+                ui.separator();
+                caption(
+                    ui,
+                    "Or keep traffic off the network listener with an SSH tunnel:",
+                );
+            } else {
+                caption(
+                    ui,
+                    "Turn on network access in Settings, Server to let devices on your home network or Tailscale connect. Or keep the listener local and use an SSH tunnel for one device, or an HTTPS proxy on your private network.",
+                );
+            }
             if let Some(port) = url::Url::parse(&installed.mcp_url)
                 .ok()
                 .and_then(|url| url.port_or_known_default())
