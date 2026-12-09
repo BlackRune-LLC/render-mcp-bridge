@@ -1212,6 +1212,8 @@ struct Installer {
     python: Option<PythonReadiness>,
     selected_python: Option<PathBuf>,
     installation_dir: Option<PathBuf>,
+    /// Installations already on this computer, found when setup opens.
+    existing_installs: Vec<PathBuf>,
     install_assets: asset_ui::AssetEditor,
     model_manager: model_ui::ModelManager,
     workspace_tab: WorkspaceTab,
@@ -1291,6 +1293,7 @@ impl Installer {
             python: None,
             selected_python: None,
             installation_dir: None,
+            existing_installs: Vec::new(),
             install_assets: asset_ui::AssetEditor::default(),
             model_manager: model_ui::ModelManager::default(),
             workspace_tab: WorkspaceTab::Jobs,
@@ -1356,6 +1359,16 @@ impl Installer {
         match mode {
             LaunchMode::Setup(launch) => {
                 installer.installation_dir = launch.directory;
+                // Update the installation already here by default, instead of
+                // creating a second one in the default folder.
+                #[cfg(windows)]
+                {
+                    installer.existing_installs = shortcuts::existing_installations();
+                    // A folder chosen with --data-dir or RENDER_BRIDGE_DATA_DIR wins.
+                    if installer.installation_dir.is_none() && !setup::data_dir_overridden() {
+                        installer.installation_dir = installer.existing_installs.first().cloned();
+                    }
+                }
                 if launch.invalid {
                     installer.setup_config_error = Some(
                         "Use --config FILE and optionally --data-dir DIRECTORY to prefill setup."
@@ -3129,6 +3142,63 @@ impl Installer {
         });
     }
 
+    /// Say whether setup updates an installation already on this computer or
+    /// creates another one, and offer the existing ones.
+    fn existing_install_notice(&mut self, ui: &mut Ui) {
+        if self.existing_installs.is_empty() {
+            return;
+        }
+        let same = |left: &Path, right: &Path| {
+            left.to_string_lossy()
+                .trim_end_matches(['/', '\\'])
+                .to_lowercase()
+                == right
+                    .to_string_lossy()
+                    .trim_end_matches(['/', '\\'])
+                    .to_lowercase()
+        };
+        let selected = self.setup_directory().ok();
+        let updating = selected.as_deref().is_some_and(|selected| {
+            self.existing_installs
+                .iter()
+                .any(|existing| same(existing, selected))
+        });
+        if updating {
+            status(
+                ui,
+                "Updating your existing installation",
+                "Setup updates Render Bridge in place. Its settings, connection token, pipelines, server mode and sign-in choice are kept.",
+                GREEN,
+            );
+        } else {
+            status(
+                ui,
+                "Render Bridge is already installed",
+                "Installing in another folder creates a second installation with its own token and server. Agents connected to the existing one keep using it.",
+                CAUTION,
+            );
+        }
+        let others: Vec<PathBuf> = self
+            .existing_installs
+            .iter()
+            .filter(|existing| {
+                !selected
+                    .as_deref()
+                    .is_some_and(|selected| same(existing, selected))
+            })
+            .cloned()
+            .collect();
+        let idle = self.worker.is_none();
+        for existing in others {
+            let label = format!("Update the installation in {}", existing.display());
+            if secondary(ui, &label, idle).clicked() {
+                self.installation_dir = Some(existing.clone());
+                self.install_assets.load(&existing);
+                self.use_setup_destination(&existing);
+            }
+        }
+    }
+
     fn install_screen(&mut self, ui: &mut Ui) {
         header(
             ui,
@@ -3142,6 +3212,7 @@ impl Installer {
             status(ui, "Existing setup needs attention", error, CAUTION);
         }
         let effective = effective.unwrap_or_else(|_| self.settings.clone());
+        self.existing_install_notice(ui);
         card(ui, |ui| {
             ui.add_enabled_ui(self.worker.is_none(), |ui| {
                 let default = setup::data_dir().ok();

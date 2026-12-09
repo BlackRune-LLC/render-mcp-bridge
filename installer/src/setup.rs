@@ -180,6 +180,12 @@ fn data_dir_override() -> Option<PathBuf> {
     environment_path(DATA_DIR_VARIABLE).or_else(|| environment_path(LEGACY_DATA_DIR_VARIABLE))
 }
 
+/// Whether RENDER_BRIDGE_DATA_DIR or COMFY_MCP_DATA_DIR chooses the folder.
+#[cfg(windows)]
+pub(crate) fn data_dir_overridden() -> bool {
+    data_dir_override().is_some()
+}
+
 pub(crate) fn data_dir() -> Result<PathBuf, String> {
     let path = match data_dir_override() {
         Some(path) => path,
@@ -1215,7 +1221,7 @@ pub fn existing_install_at(data: &Path) -> Option<Installed> {
 }
 
 #[cfg(windows)]
-fn existing_legacy_install_for_repair(data: &Path) -> bool {
+pub(crate) fn existing_legacy_install_for_repair(data: &Path) -> bool {
     let app = data.join("app");
     // The first release did not bundle the connection verifier. Recognize the
     // old layout for repair alone. It has no ownership marker for removal.

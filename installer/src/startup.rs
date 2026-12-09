@@ -165,6 +165,23 @@ fn matches_link(
     executable: &Path,
     expected_args: &[OsString],
 ) -> Result<bool, String> {
+    let Some((target, arguments)) = read_link(data)? else {
+        return Ok(false);
+    };
+    // Check the path itself, so an unrelated link to another copy or alias is
+    // never claimed. Windows Shell Link can normalize the casing of its path.
+    let target = target.to_str();
+    let executable = executable.to_str();
+    let same_target = matches!((target, executable), (Some(target), Some(executable))
+        if target.replace('/', "\\").eq_ignore_ascii_case(&executable.replace('/', "\\")));
+    Ok(same_target && arguments.as_deref() == Some(expected_args))
+}
+
+/// A shortcut's stored target and its parsed arguments.
+type LinkContents = (PathBuf, Option<Vec<OsString>>);
+
+/// The stored target and parsed arguments of a shortcut's bytes.
+fn read_link(data: &[u8]) -> Result<Option<LinkContents>, String> {
     let _apartment = ComApartment::initialize()?;
     let mut target = vec![0; 32_768];
     let mut arguments = vec![0; 32_768];
@@ -181,17 +198,81 @@ fn matches_link(
                 .is_err()
             || link.GetArguments(&mut arguments).is_err()
         {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    let target = PathBuf::from(decode_field(&target));
-    // Check the path itself, so an unrelated link to another copy or alias is
-    // never claimed. Windows Shell Link can normalize the casing of its path.
-    let target = target.to_str();
-    let executable = executable.to_str();
-    let same_target = matches!((target, executable), (Some(target), Some(executable))
-        if target.replace('/', "\\").eq_ignore_ascii_case(&executable.replace('/', "\\")));
-    Ok(same_target && parse_arguments(&decode_field(&arguments)).as_deref() == Some(expected_args))
+    Ok(Some((
+        PathBuf::from(decode_field(&target)),
+        parse_arguments(&decode_field(&arguments)),
+    )))
+}
+
+/// Whether the shortcut at `path` starts a program in `folder` or passes a
+/// path inside it. A shortcut that cannot be read gives `false`.
+pub(crate) fn link_mentions(path: &Path, folder: &Path) -> bool {
+    let Some((target, arguments)) = link_contents(path) else {
+        return false;
+    };
+    let folder = folder
+        .to_string_lossy()
+        .replace('/', SEPARATOR)
+        .to_lowercase();
+    let folder = folder.trim_end_matches(SEPARATOR);
+    let inside = |value: &OsStr| {
+        let value = value
+            .to_string_lossy()
+            .replace('/', SEPARATOR)
+            .to_lowercase();
+        value == folder
+            || value
+                .strip_prefix(folder)
+                .is_some_and(|rest| rest.starts_with(SEPARATOR))
+    };
+    inside(target.as_os_str())
+        || arguments
+            .unwrap_or_default()
+            .iter()
+            .any(|argument| inside(argument))
+}
+
+const SEPARATOR: &str = "\\";
+
+fn link_contents(path: &Path) -> Option<LinkContents> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return None;
+    }
+    let mut data = Vec::new();
+    (&mut file)
+        .take(MAX_LINK_BYTES + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    if data.len() as u64 > MAX_LINK_BYTES {
+        return None;
+    }
+    read_link(&data).ok()?
+}
+
+/// The installation folder a Render Bridge app shortcut opens: the
+/// `--data-dir` argument of a link to `RenderBridgeMonitor.exe`. Any other
+/// shortcut, or one that cannot be read, gives `None`.
+pub(crate) fn linked_installation(path: &Path) -> Option<PathBuf> {
+    let (target, arguments) = link_contents(path)?;
+    let executable = target.file_name()?.to_str()?;
+    if !executable.eq_ignore_ascii_case("RenderBridgeMonitor.exe") {
+        return None;
+    }
+    let arguments = arguments?;
+    let position = arguments
+        .iter()
+        .position(|argument| argument == "--data-dir")?;
+    let folder = PathBuf::from(arguments.get(position + 1)?);
+    folder.is_absolute().then_some(folder)
 }
 
 fn decode_field(value: &[u16]) -> OsString {
@@ -265,6 +346,39 @@ mod tests {
         remove_matching_link(&path, &target, &args).unwrap();
         assert!(!path.exists());
         set_enabled_at(&path, &target, &args, false).unwrap();
+    }
+
+    #[test]
+    fn reads_the_installation_an_app_shortcut_opens() {
+        let fixture = tempfile::tempdir().unwrap();
+        let data = fixture.path().join("My Bridge");
+        let monitor = data.join("monitor").join("RenderBridgeMonitor.exe");
+        fs::create_dir_all(monitor.parent().unwrap()).unwrap();
+        fs::write(&monitor, []).unwrap();
+        let link = fixture.path().join("app.lnk");
+        let command = format!(
+            "--job-monitor --data-dir {} --start-in-tray",
+            crate::shortcuts::windows_argument(data.to_str().unwrap())
+        );
+        write_windows_link(&link, &monitor, &data, &command, "Render Bridge").unwrap();
+        assert_eq!(linked_installation(&link), Some(data.clone()));
+        assert!(link_mentions(&link, &data));
+        assert!(!link_mentions(&link, &fixture.path().join("My")));
+
+        // A link to another program, or one without a folder, is not an install.
+        let other = fixture.path().join("other.exe");
+        fs::write(&other, []).unwrap();
+        let foreign = fixture.path().join("foreign.lnk");
+        write_windows_link(&foreign, &other, fixture.path(), &command, "Other").unwrap();
+        assert_eq!(linked_installation(&foreign), None);
+        let bare = fixture.path().join("bare.lnk");
+        write_windows_link(&bare, &monitor, &data, "--job-monitor", "Render Bridge").unwrap();
+        assert_eq!(linked_installation(&bare), None);
+        assert!(link_mentions(&bare, &data));
+        assert_eq!(
+            linked_installation(&fixture.path().join("missing.lnk")),
+            None
+        );
     }
 
     #[test]

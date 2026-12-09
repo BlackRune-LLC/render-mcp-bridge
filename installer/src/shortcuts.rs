@@ -288,7 +288,91 @@ pub(crate) fn repoint_moved_links(old: &Path, new: &Path) -> Vec<String> {
             problems.push(failed());
         }
     }
+    problems.extend(foreign_startup_links(old, new));
     problems
+}
+
+/// Sign-in shortcuts that setup did not make but that still start something
+/// in, or pass a path inside, the old folder: for example one made for an
+/// attached server. Setup names them instead of changing them.
+#[cfg(windows)]
+fn foreign_startup_links(old: &Path, new: &Path) -> Vec<String> {
+    use windows::Win32::UI::Shell::FOLDERID_Startup;
+
+    let Ok(folder) = windows_known_folder(&FOLDERID_Startup, "") else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&folder) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
+                && crate::startup::link_mentions(path, old)
+        })
+        .filter_map(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .collect();
+    names.sort();
+    names
+        .into_iter()
+        .map(|name| {
+            format!(
+                "The sign-in shortcut \"{name}\" still points to the old folder {}. Point it at {}.",
+                old.display(),
+                new.display()
+            )
+        })
+        .collect()
+}
+
+/// Render Bridge installations on this computer for the current user, most
+/// certain first: Installed apps entries (0.3.0 and newer), then the folders
+/// the app's Start menu, sign-in and Gaming Mode shortcuts open (0.2.x), then
+/// the default folder. Only folders that hold a verified installation count.
+#[cfg(windows)]
+pub(crate) fn existing_installations() -> Vec<PathBuf> {
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_Startup};
+
+    let mut candidates = crate::app_registration::registered_folders();
+    for (folder, name) in [
+        (FOLDERID_Programs, MONITOR_LINK_NAME),
+        (FOLDERID_Startup, MONITOR_LINK_NAME),
+        (FOLDERID_Desktop, DESKTOP_LINK_NAME),
+    ] {
+        if let Ok(folder) = windows_known_folder(&folder, "") {
+            candidates.extend(crate::startup::linked_installation(&folder.join(name)));
+        }
+    }
+    candidates.extend(crate::setup::data_dir().ok());
+    candidates.extend(crate::setup::default_data_dir().ok());
+    let mut found: Vec<PathBuf> = Vec::new();
+    for candidate in candidates {
+        let key = candidate
+            .to_string_lossy()
+            .trim_end_matches('\\')
+            .to_lowercase();
+        if found.iter().any(|known| {
+            known
+                .to_string_lossy()
+                .trim_end_matches('\\')
+                .to_lowercase()
+                == key
+        }) {
+            continue;
+        }
+        if crate::setup::existing_install_at(&candidate).is_some()
+            || crate::setup::existing_legacy_install_for_repair(&candidate)
+        {
+            found.push(candidate);
+        }
+    }
+    found
 }
 
 #[cfg(windows)]
@@ -889,5 +973,14 @@ mod tests {
             r#""/data/A \\$HOME \\`%%f\\\\\\"""#
         );
         assert!(desktop_argument("/data/line\nbreak").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "reads this computer's shortcuts and Installed apps entries"]
+    fn print_existing_installations() {
+        for folder in super::existing_installations() {
+            println!("found {}", folder.display());
+        }
     }
 }

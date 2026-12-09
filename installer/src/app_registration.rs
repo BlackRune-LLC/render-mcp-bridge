@@ -4,12 +4,13 @@
 //! uninstall key. The entry runs the installed app with `--uninstall`, which
 //! hands the removal to a temporary copy outside the installation folder.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
-    REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegOpenKeyExW, RegSetValueExW,
+    REG_VALUE_TYPE, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegEnumKeyExW,
+    RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows::core::HSTRING;
 
@@ -19,6 +20,7 @@ const UNINSTALL_ROOT: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninsta
 const PUBLISHER: &str = "BlackRune LLC";
 const ABOUT_URL: &str = "https://github.com/BlackRune-LLC/render-mcp-bridge";
 const RELEASES_URL: &str = "https://github.com/BlackRune-LLC/render-mcp-bridge/releases";
+const KEY_PREFIX: &str = "BlackRune.RenderBridge.";
 const REGISTER_ERROR: &str = "Windows could not list Render Bridge in Installed apps.";
 
 /// One entry per installation folder, so two installations do not replace
@@ -30,7 +32,7 @@ fn key_path(data: &Path) -> String {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    format!(r"{UNINSTALL_ROOT}\BlackRune.RenderBridge.{hash:016x}")
+    format!(r"{UNINSTALL_ROOT}\{KEY_PREFIX}{hash:016x}")
 }
 
 fn display_name(data: &Path) -> String {
@@ -134,6 +136,72 @@ pub(crate) fn is_registered(data: &Path) -> bool {
     }
     let _ = unsafe { RegCloseKey(key) };
     true
+}
+
+/// The installation folders of every Render Bridge entry in Installed apps.
+pub(crate) fn registered_folders() -> Vec<PathBuf> {
+    let mut root = HKEY::default();
+    // The root key is read-only here and closed by Key's Drop.
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(UNINSTALL_ROOT),
+            None,
+            KEY_READ,
+            &mut root,
+        )
+    } != ERROR_SUCCESS
+    {
+        return Vec::new();
+    }
+    let root = Key(root);
+    let mut folders = Vec::new();
+    for index in 0..4096 {
+        let mut name = [0_u16; 256];
+        let mut length = name.len() as u32;
+        let result = unsafe {
+            RegEnumKeyExW(
+                root.0,
+                index,
+                Some(windows::core::PWSTR(name.as_mut_ptr())),
+                &mut length,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if result != ERROR_SUCCESS {
+            break;
+        }
+        let name = String::from_utf16_lossy(&name[..length as usize]);
+        if !name.starts_with(KEY_PREFIX) {
+            continue;
+        }
+        let mut value = [0_u16; 1024];
+        let mut size = (value.len() * 2) as u32;
+        let read = unsafe {
+            RegGetValueW(
+                root.0,
+                &HSTRING::from(name.as_str()),
+                &HSTRING::from("InstallLocation"),
+                RRF_RT_REG_SZ,
+                None,
+                Some(value.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+        };
+        if read != ERROR_SUCCESS {
+            continue;
+        }
+        let units = (size as usize / 2).min(value.len());
+        let text = String::from_utf16_lossy(&value[..units]);
+        let text = text.trim_end_matches(char::from(0));
+        if !text.is_empty() {
+            folders.push(PathBuf::from(text));
+        }
+    }
+    folders
 }
 
 /// Remove the entry for the installation in `data`, if there is one.
