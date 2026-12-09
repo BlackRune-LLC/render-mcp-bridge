@@ -158,7 +158,7 @@ Use Open WebUI 0.6.32 or newer, as an administrator. Open **Settings → Integra
 
 ### Claude Desktop
 
-Claude Desktop reaches a server on this computer through the `mcp-remote` bridge, which needs Node.js 18 or newer. Open **Settings → Developer → Edit Config**, add this entry inside `mcpServers`, replace the placeholder, and restart Claude Desktop fully. The header has no space after the colon because Claude Desktop on Windows does not keep spaces inside arguments. [Connect local servers](https://modelcontextprotocol.io/docs/develop/connect-local-servers) · [mcp-remote](https://github.com/geelen/mcp-remote)
+Claude Desktop reaches a server on this computer through the `mcp-remote` bridge, which needs Node.js 18 or newer. Claude Desktop starts it with `npx -y`, which downloads the `mcp-remote` package from the npm registry, without asking, when npm does not already have it cached. Render Bridge does not start it. Open **Settings → Developer → Edit Config**, add this entry inside `mcpServers`, replace the placeholder, and restart Claude Desktop fully. The header has no space after the colon because Claude Desktop on Windows does not keep spaces inside arguments. [Connect local servers](https://modelcontextprotocol.io/docs/develop/connect-local-servers) · [mcp-remote](https://github.com/geelen/mcp-remote)
 
 ```json
 "render-bridge": {
