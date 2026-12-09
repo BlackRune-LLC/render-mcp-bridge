@@ -14,6 +14,9 @@ const MANIFEST: &str = "attached-mcp.json";
 const LAUNCHER: &str = "start_mcp_server.bat";
 const SCRIPT: &str = include_str!("attached_mcp.ps1");
 const INVALID: &str = "The attached MCP controller configuration is missing or invalid.";
+/// Shown when Start or Stop finds the installation locked, most often by the start the app runs at sign-in.
+const BUSY: &str = "Render Bridge is already starting or stopping the server, or setup is running. Try again in a \
+                    minute.";
 /// How long a start waits for the launcher's listener while the launcher still runs. A launcher may first wait
 /// up to a minute for Tailscale or Wi-Fi to bring up its network address after sign-in.
 const START_WAIT_SECONDS: u16 = 120;
@@ -113,6 +116,16 @@ pub fn configured(installed: &Installed) -> bool {
     registration(installed).is_ok()
 }
 
+fn lock_for_control(data: &Path) -> Result<File, String> {
+    lock_install(data).map_err(|error| {
+        if error == crate::setup::INSTALL_LOCK_BUSY {
+            BUSY.into()
+        } else {
+            error
+        }
+    })
+}
+
 fn stopped_marker(data: &Path, port: u16) -> PathBuf {
     data.join(format!("attached-mcp-{port}.stopped"))
 }
@@ -123,7 +136,7 @@ pub(crate) fn control(
     preflight: impl FnOnce(&Installed, &Registration) -> Result<(), String>,
 ) -> Result<(), String> {
     let _data_pins = pin_local_directories(&installed.data_dir)?;
-    let _install_lock = lock_install(&installed.data_dir)?;
+    let _install_lock = lock_for_control(&installed.data_dir)?;
     let current = crate::setup::existing_install_at(&installed.data_dir)
         .filter(|current| {
             current.mcp_url == installed.mcp_url && current.app_dir == installed.app_dir
@@ -265,6 +278,15 @@ mod tests {
         const { assert!(START_WAIT_SECONDS >= 90 && START_WAIT_SECONDS <= 600) };
         assert!(SCRIPT.contains("AddSeconds($wait)"));
         assert!(!SCRIPT.contains("AddSeconds(15)"));
+    }
+
+    #[test]
+    fn start_or_stop_during_another_control_says_the_server_is_busy() {
+        let folder = tempfile::tempdir().unwrap();
+        let held = lock_install(folder.path()).unwrap();
+        assert_eq!(lock_for_control(folder.path()).unwrap_err(), BUSY);
+        drop(held);
+        assert!(lock_for_control(folder.path()).is_ok());
     }
 
     #[test]
