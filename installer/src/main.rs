@@ -1246,6 +1246,92 @@ impl AttachedTarget {
     }
 }
 
+/// Checks whether an installation's Render Bridge server answers, on one
+/// long-lived thread. The panel asks every few seconds, and a thread per check
+/// would leave graphics driver memory behind each time (see
+/// `setup::LoopbackResolver`).
+#[cfg(windows)]
+#[derive(Default)]
+struct BridgeProbe {
+    worker: Option<ProbeWorker>,
+    /// Results of checks asked before the last reset are discarded.
+    generation: u64,
+    /// The generation of the check in flight, if any.
+    outstanding: Option<u64>,
+}
+
+#[cfg(windows)]
+struct ProbeWorker {
+    requests: mpsc::Sender<(u64, Installed)>,
+    results: Receiver<(u64, bool)>,
+}
+
+#[cfg(windows)]
+impl BridgeProbe {
+    fn reset(&mut self) {
+        self.generation += 1;
+    }
+
+    /// Asks for a check unless one for the current generation is in flight.
+    fn request(&mut self, installed: Installed) {
+        if self.outstanding == Some(self.generation) {
+            return;
+        }
+        if self.worker.is_none() {
+            let (requests, queued) = mpsc::channel::<(u64, Installed)>();
+            let (report, results) = mpsc::channel();
+            let started = thread::Builder::new()
+                .name("check-render-bridge-status".into())
+                .spawn(move || {
+                    for (generation, installed) in queued {
+                        let online = connection::bridge_is_listening(&installed);
+                        if report.send((generation, online)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            if started.is_err() {
+                return;
+            }
+            self.worker = Some(ProbeWorker { requests, results });
+        }
+        let sent = self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.requests.send((self.generation, installed)).is_ok());
+        if sent {
+            self.outstanding = Some(self.generation);
+        } else {
+            self.worker = None;
+            self.outstanding = None;
+        }
+    }
+
+    /// The newest result for the current generation, if one arrived.
+    fn poll(&mut self) -> Option<bool> {
+        let mut latest = None;
+        while let Some(worker) = &self.worker {
+            match worker.results.try_recv() {
+                Ok((generation, online)) => {
+                    if self.outstanding == Some(generation) {
+                        self.outstanding = None;
+                    }
+                    if generation == self.generation {
+                        latest = Some(online);
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    // The next request starts a new worker.
+                    self.worker = None;
+                    self.outstanding = None;
+                }
+            }
+        }
+        latest
+    }
+}
+
 struct ControlsState {
     data_dir: Option<PathBuf>,
     installation: Option<VerificationTarget>,
@@ -1258,7 +1344,7 @@ struct ControlsState {
     #[cfg(windows)]
     attached_controls: bool,
     #[cfg(windows)]
-    bridge_probe: Option<Receiver<bool>>,
+    bridge_probe: BridgeProbe,
     #[cfg(windows)]
     update_available_here: bool,
 }
@@ -1483,7 +1569,7 @@ impl Installer {
                     #[cfg(windows)]
                     attached_controls: false,
                     #[cfg(windows)]
-                    bridge_probe: None,
+                    bridge_probe: BridgeProbe::default(),
                     #[cfg(windows)]
                     update_available_here,
                 });
@@ -1805,7 +1891,7 @@ impl Installer {
             #[cfg(windows)]
             if let Some(controls) = &mut self.controls {
                 controls.bridge_online = false;
-                controls.bridge_probe = None;
+                controls.bridge_probe.reset();
                 controls.next_load = Instant::now();
             }
             if action == QueueAction::CloseWindow {
@@ -2323,7 +2409,7 @@ impl Installer {
                                 Some("ok" | "already_running" | "comfyui_unavailable")
                             )
                         });
-                        controls.bridge_probe = None;
+                        controls.bridge_probe.reset();
                         controls.next_load = Instant::now();
                     }
                     self.verification = Some(result);
@@ -2342,7 +2428,7 @@ impl Installer {
                         if result.is_ok() {
                             controls.bridge_online = online;
                         }
-                        controls.bridge_probe = None;
+                        controls.bridge_probe.reset();
                         controls.next_load = Instant::now();
                     }
                     self.verification = Some(result.map(|()| serde_json::json!({
@@ -3763,36 +3849,19 @@ impl Installer {
         {
             controls.attached_controls = installed.as_ref().is_some_and(attached_mcp::configured);
             if changed {
-                controls.bridge_probe = None;
+                controls.bridge_probe.reset();
                 controls.bridge_online = false;
             }
-            if let Some(probe) = &controls.bridge_probe {
-                match probe.try_recv() {
-                    Ok(online) => {
-                        if controls.bridge_online && !online {
-                            self.verification = None;
-                        }
-                        controls.bridge_online = online;
-                        controls.bridge_probe = None;
-                    }
-                    Err(TryRecvError::Disconnected) => controls.bridge_probe = None,
-                    Err(TryRecvError::Empty) => {}
+            if let Some(online) = controls.bridge_probe.poll() {
+                if controls.bridge_online && !online {
+                    self.verification = None;
                 }
+                controls.bridge_online = online;
             }
-            if controls.bridge_probe.is_none()
-                && self.worker.is_none()
+            if self.worker.is_none()
                 && let Some(installed) = installed.clone()
             {
-                let (sender, receiver) = mpsc::channel();
-                if thread::Builder::new()
-                    .name("check-render-bridge-status".into())
-                    .spawn(move || {
-                        let _ = sender.send(connection::bridge_is_listening(&installed));
-                    })
-                    .is_ok()
-                {
-                    controls.bridge_probe = Some(receiver);
-                }
+                controls.bridge_probe.request(installed);
             }
         }
         match url {
@@ -6255,4 +6324,207 @@ fn open_app() -> eframe::Result {
             Ok(Box::new(installer))
         }),
     )
+}
+
+/// Each thread that starts in this OpenGL app can leave memory behind in the
+/// graphics driver: NVIDIA's OpenGL driver keeps tens of kilobytes per thread
+/// for the life of the process. A monitor that started threads on every poll
+/// grew by hundreds of megabytes an hour, so steady polling must reuse its
+/// threads. The count covers every thread in the process, so the check runs
+/// alone in a child test process.
+#[cfg(all(test, windows))]
+mod poll_thread_tests {
+    use super::*;
+    use std::ffi::c_void;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicUsize;
+
+    static THREAD_STARTS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn count_thread_start(_: *mut c_void, reason: u32, _: *mut c_void) {
+        const DLL_THREAD_ATTACH: u32 = 2;
+        if reason == DLL_THREAD_ATTACH {
+            THREAD_STARTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    // The Windows loader calls every .CRT$XL* entry when any thread starts.
+    #[used]
+    #[unsafe(link_section = ".CRT$XLM")]
+    static THREAD_START_CALLBACK: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) =
+        count_thread_start;
+
+    const CHILD: &str = "RENDER_BRIDGE_POLL_THREAD_CHILD";
+    const TEST: &str = "poll_thread_tests::monitor_polling_reuses_its_threads";
+    const WEBSOCKET_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+    #[derive(Default)]
+    struct Requests {
+        health: AtomicUsize,
+        jobs: AtomicUsize,
+        sockets: AtomicUsize,
+    }
+
+    /// A loopback ComfyUI and Render Bridge stand-in. It answers the status
+    /// probe and the queue check, and holds the progress socket open quietly.
+    fn fixture_server() -> (u16, Arc<Requests>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Requests::default());
+        let counts = Arc::clone(&requests);
+        thread::spawn(move || {
+            let mut sockets: Vec<TcpStream> = Vec::new();
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let Ok(reader) = stream.try_clone() else {
+                    continue;
+                };
+                let mut reader = BufReader::new(reader);
+                let mut line = String::new();
+                let mut key = None;
+                if reader.read_line(&mut line).is_err() {
+                    continue;
+                }
+                let mut header = String::new();
+                while reader.read_line(&mut header).is_ok_and(|read| read > 0) && header != "\r\n" {
+                    if let Some((name, value)) = header.split_once(':')
+                        && name.eq_ignore_ascii_case("sec-websocket-key")
+                    {
+                        key = Some(value.trim().to_owned());
+                    }
+                    header.clear();
+                }
+                let body = if line.starts_with("GET /health ") {
+                    counts.health.fetch_add(1, Ordering::Relaxed);
+                    r#"{"mcp":"ok","comfyui":"ok"}"#
+                } else if line.starts_with("GET /api/jobs?") {
+                    counts.jobs.fetch_add(1, Ordering::Relaxed);
+                    r#"{"jobs":[],"pagination":{"offset":0,"total":0,"has_more":false}}"#
+                } else if line.starts_with("GET /ws ")
+                    && let Some(key) = key
+                {
+                    let digest = ring::digest::digest(
+                        &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+                        format!("{key}{WEBSOCKET_GUID}").as_bytes(),
+                    );
+                    let accept = {
+                        use base64::Engine;
+                        base64::engine::general_purpose::STANDARD.encode(digest)
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    counts.sockets.fetch_add(1, Ordering::Relaxed);
+                    sockets.push(stream);
+                    continue;
+                } else {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    continue;
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (port, requests)
+    }
+
+    fn fixture_installation(port: u16) -> tempfile::TempDir {
+        let data = tempfile::tempdir().unwrap();
+        let app = data.path().join("app");
+        let python = setup::venv_python(&app);
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        std::fs::write(python, []).unwrap();
+        for (file, _) in setup::RUNTIME_FILES {
+            std::fs::write(app.join(file), []).unwrap();
+        }
+        for dir in ["input", "output"] {
+            std::fs::create_dir(data.path().join(dir)).unwrap();
+        }
+        std::fs::write(data.path().join("mcp-port"), port.to_string()).unwrap();
+        let settings = serde_json::json!({
+            "COMFY_ROOT": data.path(), "COMFY_URL": format!("http://127.0.0.1:{port}")
+        });
+        std::fs::write(data.path().join("settings.json"), settings.to_string()).unwrap();
+        data
+    }
+
+    fn polls_without_starting_threads() {
+        let (port, requests) = fixture_server();
+        let origin = format!("http://127.0.0.1:{port}");
+        let data = fixture_installation(port);
+        let ctx = egui::Context::default();
+        let mut installer = Installer::new(
+            &ctx,
+            LaunchMode::Controls {
+                target: MonitorTarget::Installation(data.path().to_path_buf()),
+                start_hidden: false,
+                start_server: false,
+            },
+        );
+        // One poll cycle: the panel's status reload and the queue worker's check.
+        let poll = |installer: &mut Installer| {
+            installer.load_controls(&ctx);
+            assert!(jobs::check(&origin).is_ok_and(|queue| queue.is_idle()));
+            thread::sleep(Duration::from_millis(40));
+        };
+        let online = |installer: &Installer| {
+            installer
+                .controls
+                .as_ref()
+                .is_some_and(|controls| controls.bridge_online)
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !online(&installer) || requests.sockets.load(Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < deadline, "the fixture never came online");
+            poll(&mut installer);
+        }
+        for _ in 0..10 {
+            poll(&mut installer);
+        }
+        let started = THREAD_STARTS.load(Ordering::Relaxed);
+        let health = requests.health.load(Ordering::Relaxed);
+        let jobs = requests.jobs.load(Ordering::Relaxed);
+        for _ in 0..25 {
+            poll(&mut installer);
+        }
+        let health = requests.health.load(Ordering::Relaxed) - health;
+        let jobs = requests.jobs.load(Ordering::Relaxed) - jobs;
+        assert!(health >= 5, "only {health} status probes ran");
+        assert_eq!(jobs, 25);
+        assert!(online(&installer));
+        let started = THREAD_STARTS.load(Ordering::Relaxed) - started;
+        assert_eq!(
+            started, 0,
+            "{started} threads started during {health} status probes and {jobs} queue checks"
+        );
+    }
+
+    #[test]
+    fn monitor_polling_reuses_its_threads() {
+        if std::env::var_os(CHILD).is_some() {
+            return polls_without_starting_threads();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([TEST, "--exact", "--test-threads=1", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let report = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success() && report.contains("1 passed"),
+            "{report}"
+        );
+    }
 }
