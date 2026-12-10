@@ -1,5 +1,9 @@
 # Render Bridge changelog
 
+## 0.4.2
+
+- On Windows, the Render Bridge app no longer grows in memory while it stays open. Its queue and server checks started new threads every few seconds, and the NVIDIA OpenGL driver keeps some memory for every thread started by a program that has an OpenGL window, so the app grew by about 300 MB an hour, whether ComfyUI was running or not. The checks now reuse their threads, and in a 35-minute test the app's memory held at about 145 MB instead of climbing. The checks themselves, what they send and where, are unchanged.
+
 ## 0.4.1
 
 - On Windows, the update window's **Install signed build** is now **Install unsigned build** and installs the release build. Release builds are unsigned, so the old button always failed. It still checks that the download's size and SHA-256 match the GitHub release and that no jobs are running, and a signature that is present but does not verify still stops the install. Updating from 0.4.0 still takes the manual download once.
