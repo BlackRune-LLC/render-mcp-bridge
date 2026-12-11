@@ -68,6 +68,11 @@ tools are available through `cli call` as well.
 | `verify_model_pack` | Starts a read-only size and checksum check for the exact `name` from `list_model_packs`. Poll `model_pack_status` with the returned `transfer_id` for progress, verified count, missing files and mismatches. |
 | `export_setup_config` | Returns reusable setup JSON under `settings`, including the configured local paths. |
 | `get_custom_theme`, `export_custom_theme` | Return the saved custom palette as `theme`, or null when using the default palette. |
+| `apply_custom_theme`, `import_custom_theme`, `reset_custom_theme` | Apply or import a version 1 theme object under `theme`, or remove it and restore the default colors. Theme objects use `name` and optional `dark` and `light` maps of color roles to `#RRGGBB` values. |
+
+These calls leave ComfyUI's lifecycle unchanged. Queue and model checks need
+the configured ComfyUI API to be reachable. Setup and theme exports return data
+for the caller to save. Theme import takes JSON data from the caller.
 
 For example, to allow fallback with a 12 GiB system RAM reserve, pass the same JSON as an MCP tool argument or through the CLI.
 
@@ -76,11 +81,6 @@ For example, to allow fallback with a 12 GiB system RAM reserve, pass the same J
 ```
 
 Omit `min_free_ram_gb` to keep the saved reserve. Read the active settings and spill estimate in `server_status`. [Memory estimate reference](configuration.md#model-memory-estimates)
-| `apply_custom_theme`, `import_custom_theme`, `reset_custom_theme` | Apply or import a version 1 theme object under `theme`, or remove it and restore the default colors. Theme objects use `name` and optional `dark` and `light` maps of color roles to `#RRGGBB` values. |
-
-These calls leave ComfyUI's lifecycle unchanged. Queue and model checks need
-the configured ComfyUI API to be reachable. Setup and theme exports return data
-for the caller to save. Theme import takes JSON data from the caller.
 
 ### Rotate the connection token
 
