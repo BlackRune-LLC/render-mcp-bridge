@@ -15,6 +15,42 @@ fn occupied_comfy_port_skips_the_launcher() {
 }
 
 #[test]
+fn stopping_comfy_refuses_running_pending_and_unverifiable_queues() {
+    let mut owned = OwnedProcess::spawn(&mut fixture_command()).unwrap();
+    for status in ["in_progress", "pending"] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let result = std::thread::scope(|threads| {
+            threads.spawn(move || {
+                use std::io::BufRead;
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut reader = std::io::BufReader::new(&mut stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() != 0 && line != "\r\n" {
+                    line.clear();
+                }
+                let body = serde_json::json!({
+                    "jobs": [{"id": "fixture", "status": status}],
+                    "pagination": {"offset": 0, "total": 1, "has_more": false}
+                }).to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            });
+            stop_if_idle(&mut owned, || {
+                crate::jobs::check(&origin).map(|queue| queue.is_idle())
+            })
+        });
+        assert!(result.unwrap_err().contains("running or queued"));
+        assert!(owned.is_running());
+        assert!(owned.owns_shutdown());
+    }
+    assert!(stop_if_idle(&mut owned, || Err("Queue unavailable".into())).is_err());
+    assert!(owned.is_running());
+    stop_if_idle(&mut owned, || Ok(true)).unwrap();
+    assert!(!owned.is_running());
+}
+
+#[test]
 fn starting_comfy_runs_the_selected_command() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());

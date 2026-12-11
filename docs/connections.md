@@ -238,4 +238,18 @@ Open a fresh session in the intended client and call `server_status`, `list_jobs
 - **File uploads.** Call `upload_link` with the local file's name. Send the file with an HTTP `PUT` that includes its length, such as the `curl -T` command returned by the tool. Use the returned filename and subfolder with `source="input"` for tools that take a file reference. Each upload link works once. Use the entire signed URL, including its query string, and keep it private.
 - **Endpoint or authentication error.** From the render host, check `http://127.0.0.1:8189/health`. It reports process and ComfyUI status. If the client gets HTTP 401 from `/mcp`, check the bearer value, secret environment, and proxy header forwarding. If the client times out, check the tunnel, private route, and firewall from the client's environment.
 - **Tools work but file links fail.** Check that the link uses an address reachable by the device downloading or uploading the file. Set `PUBLIC_URLS` on the terminal launcher and restart it if the advertised address is wrong. Check expiration, query-string forwarding, and upload limits at the proxy.
-- **ComfyUI is stopped or paused.** Start the configured ComfyUI instance on the render host or resume new work through Render Bridge's Gaming Mode. Check `COMFY_URL` if the Bridge is listening but the backend fails.
+- **ComfyUI is stopped or paused.** Use the host controls below, or open the ComfyUI launcher and check the GPU mode on the render host. Check `COMFY_URL` if the Bridge is listening but the backend fails.
+
+## Control the render host
+
+These tools use the same bearer-authenticated `/mcp` endpoint as the render tools. A client on another device uses its configured private connection. The desktop control channel stays on the render host.
+
+| Tool | What it does |
+| --- | --- |
+| `get_gpu_mode` | Read `images`, `local-llm`, or `gaming`. |
+| `set_gpu_mode(mode)` | Use the same state as the app's mode switches. Local LLM and Gaming modes pause new image work and let running and queued ComfyUI work finish before models unload. Images mode allows new renders and asks configured local LLM servers to unload if that option is enabled. |
+| `start_comfyui` | Launch the saved local build and return `starting`, or return `already_running` if its configured port is occupied. Use `server_status` to confirm readiness after launch. |
+| `stop_comfyui` | Stop ComfyUI if the app owns it and both the Bridge and ComfyUI are idle. An already stopped build returns `stopped`. |
+| `restart_comfyui` | Apply the stop safeguards, then launch the saved build. An already stopped build can be launched directly. |
+
+Start, stop and restart require a Bridge launched by the desktop app. A terminal or attached Bridge can read and set its own GPU mode. Use the original launcher for an externally started ComfyUI. Stop and restart refuse while a queue check is unavailable or work is active. Direct clients of ComfyUI can submit independently of Render Bridge, so coordinate with anyone using ComfyUI directly before changing its lifecycle.

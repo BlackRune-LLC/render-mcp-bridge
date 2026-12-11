@@ -1,0 +1,114 @@
+"""Render host controls using local stand-ins."""
+
+import asyncio
+import hashlib
+import hmac
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+import httpx
+
+import comfy_mcp_server as bridge
+
+
+class HostControlsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_modes_share_the_pause_flag_and_unload_policy(self):
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(bridge, "PAUSE_FLAG", Path(folder) / "test.flag"), \
+                patch.object(bridge, "_gaming_unload", AsyncMock(return_value="busy")) as unload, \
+                patch.object(bridge, "UNLOAD_LOCAL_LLMS", True), \
+                patch.object(bridge, "free_local_llms", AsyncMock(return_value=[])) as free:
+            for mode in ("gaming", "local-llm", "images"):
+                self.assertEqual((await bridge.set_gpu_mode(mode))["gpu_mode"], mode)
+                self.assertEqual(bridge.get_gpu_mode()["gpu_mode"], mode)
+            self.assertEqual(unload.await_count, 2)
+            free.assert_awaited_once()
+
+    async def test_lifecycle_tools_use_authenticated_loopback_channel(self):
+        key = b"x" * 32
+        seen = []
+
+        async def panel(reader, writer):
+            try:
+                nonce = b"fixture-nonce---"
+                writer.write(nonce)
+                await writer.drain()
+                request = await reader.readexactly(33)
+                action, proof = request[:1], request[1:]
+                self.assertEqual(proof, hmac.digest(key, nonce + action, hashlib.sha256))
+                seen.append(action)
+                writer.write(json.dumps({"comfyui": "stopped" if action == b"T" else "starting"}).encode())
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        async with await asyncio.start_server(panel, "127.0.0.1", 0) as server:
+            port = server.sockets[0].getsockname()[1]
+            with patch.dict(bridge.os.environ, {"RENDER_BRIDGE_APP_CONTROL": f"{port}:{key.hex()}"}):
+                self.assertEqual(await bridge.start_comfyui(), {"comfyui": "starting"})
+                self.assertEqual(await bridge.stop_comfyui(), {"comfyui": "stopped"})
+                self.assertEqual(await bridge.restart_comfyui(), {"comfyui": "starting"})
+            self.assertEqual(seen, [b"S", b"T", b"R"])
+
+    async def test_stop_and_restart_refuse_a_background_job_before_contacting_app(self):
+        for status in ("running", "queued"):
+            with patch.object(bridge, "_jobs", {"fixture": {"status": status}}), \
+                    patch.object(bridge, "_app_lifecycle", AsyncMock()) as app:
+                for tool in (bridge.stop_comfyui, bridge.restart_comfyui):
+                    with self.assertRaisesRegex(bridge.ToolError, "running or queued"):
+                        await tool()
+                app.assert_not_awaited()
+
+    async def test_authenticated_mcp_dispatch_checks_inflight_requests(self):
+        app = bridge.mcp.streamable_http_app(stateless_http=True, host="127.0.0.1")
+        release = asyncio.Event()
+        waiting = asyncio.Event()
+
+        async def dispatch(scope, receive, send):
+            if scope.get("query_string") == b"fixture":
+                waiting.set()
+                await release.wait()
+            await app(scope, receive, send)
+
+        auth = bridge.BearerAuth(dispatch, "fixture-bearer")
+        headers = {"Authorization": "Bearer fixture-bearer", "Accept": "application/json, text/event-stream"}
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=auth), base_url="http://127.0.0.1:8189", headers=headers,
+        ) as client:
+            waiting_call = asyncio.create_task(client.post("/mcp?fixture", json={
+                "jsonrpc": "2.0", "id": 1, "method": "tools/list",
+            }))
+            try:
+                await asyncio.wait_for(waiting.wait(), 2)
+                with patch.object(bridge, "_app_lifecycle", AsyncMock(return_value={"comfyui": "stopped"})) as panel:
+                    payload = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                               "params": {"name": "stop_comfyui", "arguments": {}}}
+                    busy = await client.post("/mcp", json=payload)
+                    self.assertIn("running or queued work", busy.text)
+                    panel.assert_not_awaited()
+                    release.set()
+                    listing = await waiting_call
+                    for name in ("get_gpu_mode", "set_gpu_mode", "start_comfyui", "stop_comfyui", "restart_comfyui"):
+                        self.assertIn(name, listing.text)
+                    idle = await client.post("/mcp", json=payload)
+                    self.assertIn("stopped", idle.text)
+                    panel.assert_awaited_once_with(b"T")
+            finally:
+                release.set()
+                await waiting_call
+
+    async def test_missing_and_wrong_bearer_fail_before_dispatch(self):
+        app = AsyncMock()
+        auth = bridge.BearerAuth(app, "fixture-bearer")
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=auth), base_url="http://test") as client:
+            for tool in ("get_gpu_mode", "set_gpu_mode", "start_comfyui", "stop_comfyui", "restart_comfyui"):
+                for headers in ({}, {"Authorization": "Bearer wrong"}):
+                    response = await client.post("/mcp", headers=headers, json={
+                        "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool},
+                    })
+                    self.assertEqual(response.status_code, 401)
+        app.assert_not_awaited()
