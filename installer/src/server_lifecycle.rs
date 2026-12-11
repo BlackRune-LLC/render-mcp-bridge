@@ -167,6 +167,19 @@ pub(crate) fn start_comfy(settings: &Settings) -> Result<Option<OwnedProcess>, S
     start_if_available(&settings.comfy_url, || comfy_command(settings))
 }
 
+pub(crate) fn stop_if_idle(
+    process: &mut OwnedProcess,
+    check_idle: impl FnOnce() -> Result<bool, String>,
+) -> Result<(), String> {
+    if !process.owns_shutdown() {
+        return Err("The desktop app does not own this ComfyUI process.".into());
+    }
+    if process.is_running() && !check_idle()? {
+        return Err("ComfyUI has running or queued work. Wait for the queue to finish.".into());
+    }
+    process.stop().map_err(|_| "Could not stop ComfyUI.".into())
+}
+
 fn comfy_command(settings: &Settings) -> Result<Command, String> {
     const UNSUPPORTED: &str = "Render Bridge could not find a launchable ComfyUI checkout and Python environment. Start the selected build using its own launcher.";
     let root = Path::new(&settings.comfy_root);

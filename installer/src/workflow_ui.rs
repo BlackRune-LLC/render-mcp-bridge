@@ -79,6 +79,11 @@ pub struct WorkflowPanel {
 }
 
 impl WorkflowPanel {
+    pub(crate) fn submitting_test(&mut self) -> bool {
+        self.poll();
+        self.worker.as_ref().is_some_and(|worker| worker.test)
+    }
+
     pub fn begin_add(&mut self) {
         if self.worker.is_none() {
             self.error = None;

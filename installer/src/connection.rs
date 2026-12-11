@@ -1,5 +1,9 @@
 use crate::server_lifecycle::OwnedProcess;
-use crate::setup::{self, Installed};
+use crate::{
+    host_control,
+    setup::{self, Installed},
+};
+use eframe::egui;
 use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, TcpListener};
@@ -36,10 +40,15 @@ pub struct RunningBridge {
     pub(crate) mcp_url: String,
     marker: tempfile::NamedTempFile,
     settings: setup::Settings,
+    pub(crate) control: Option<host_control::Channel>,
 }
 
 impl RunningBridge {
-    fn start(installed: &Installed, settings: &setup::Settings) -> Result<Self, String> {
+    fn start(
+        installed: &Installed,
+        settings: &setup::Settings,
+        panel: Option<&egui::Context>,
+    ) -> Result<Self, String> {
         require_managed_server(installed)?;
         let port = available_port(installed)?;
         let marker = tempfile::NamedTempFile::new_in(&installed.app_dir)
@@ -48,13 +57,23 @@ impl RunningBridge {
             .path()
             .file_name()
             .ok_or("Could not prepare a Bridge session ID.")?;
-        let process = OwnedProcess::spawn(&mut managed_server_command(installed, settings, id, port))
+        let mut command = managed_server_command(installed, settings, id, port);
+        let control = if let Some(ctx) = panel {
+            let (channel, config) = host_control::Channel::open(ctx.clone())
+                .map_err(|_| "Could not open the desktop app's local control channel.")?;
+            command.env(host_control::CONTROL_ENV, config);
+            Some(channel)
+        } else {
+            None
+        };
+        let process = OwnedProcess::spawn(&mut command)
             .map_err(|_| "Could not start Render Bridge. Run the copied start command in a terminal for details.")?;
         Ok(Self {
             process,
             mcp_url: installed.mcp_url.clone(),
             marker,
             settings: settings.clone(),
+            control,
         })
     }
 
@@ -73,6 +92,10 @@ impl RunningBridge {
 
     pub fn backend_url(&self) -> &str {
         &self.settings.comfy_url
+    }
+
+    pub(crate) fn matches_settings(&self, settings: &setup::Settings) -> bool {
+        &self.settings == settings
     }
 }
 
@@ -105,6 +128,7 @@ fn managed_server_command(
             "RENDER_BRIDGE_PANEL_MANAGED",
             if cfg!(windows) { "1" } else { "0" },
         )
+        .env_remove(host_control::CONTROL_ENV)
         .env_remove(PIPELINE_DATA_DIR);
     // The installation's server.json decides where a managed server listens.
     for variable in SERVER_VARIABLES {
@@ -186,6 +210,7 @@ pub fn start_and_verify(
     running: &mut Option<RunningBridge>,
     clients: &[Client],
     codex_profile: &str,
+    panel: Option<&egui::Context>,
 ) -> Result<serde_json::Value, String> {
     require_managed_server(installed)?;
     validate_client_options(clients, codex_profile)?;
@@ -202,7 +227,7 @@ pub fn start_and_verify(
         .is_some_and(|bridge| bridge.settings == settings && bridge.is_running())
     {
         *running = None;
-        *running = Some(RunningBridge::start(installed, &settings)?);
+        *running = Some(RunningBridge::start(installed, &settings, panel)?);
     }
     let bridge = running.as_ref().ok_or("Render Bridge did not start.")?;
     let mut result =

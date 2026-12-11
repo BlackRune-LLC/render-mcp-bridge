@@ -1897,8 +1897,8 @@ mod tests {
         fs::write(data.path().join(ATTACH_ONLY), "").unwrap();
         assert!(!installed.may_manage_server());
         let mut running = None;
-        let error =
-            crate::connection::start_and_verify(&installed, &mut running, &[], "").unwrap_err();
+        let error = crate::connection::start_and_verify(&installed, &mut running, &[], "", None)
+            .unwrap_err();
         assert!(error.contains("external server"));
         assert!(running.is_none());
         #[cfg(windows)]

@@ -101,6 +101,10 @@ pub struct PipelinePanel {
 }
 
 impl PipelinePanel {
+    pub(crate) fn submitting_test(&mut self) -> bool {
+        self.workflow.submitting_test()
+    }
+
     pub fn show_builtin(&mut self) {
         self.edit_workflow = false;
     }

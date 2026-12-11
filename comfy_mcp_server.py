@@ -28,7 +28,7 @@ import time
 import uuid
 from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 from setup_render_bridge import (
@@ -1356,11 +1356,15 @@ async def _free_lm_studio(client: httpx.AsyncClient) -> list[str]:
     return unloaded
 
 
+async def _activate_images_mode() -> list[str]:
+    set_gaming_mode(False)
+    return await free_local_llms() if UNLOAD_LOCAL_LLMS else []
+
+
 async def enable_images_mode() -> None:
     """Give the GPU back to image jobs, and free local LLMs if that is chosen."""
-    set_gaming_mode(False)
+    unloaded = await _activate_images_mode()
     if UNLOAD_LOCAL_LLMS:
-        unloaded = await free_local_llms()
         print(f"Images mode is on. Unloaded {', '.join(unloaded)}." if unloaded
               else "Images mode is on. No local LLM models were loaded.")
     else:
@@ -4870,10 +4874,15 @@ class BearerAuth:
                 await PlainTextResponse("Unauthorized", status_code=401)(scope, receive, send)
                 return
             if scope["method"] == "POST" and scope["path"].rstrip("/") == "/mcp":
+                if _host_lifecycle_lock.locked():
+                    await PlainTextResponse("ComfyUI lifecycle operation in progress", status_code=503)(scope, receive, send)
+                    return
                 self.active_posts += 1
+                current = _request_auth.set(self)
                 try:
                     await self.app(scope, receive, send)
                 finally:
+                    _request_auth.reset(current)
                     self.active_posts -= 1
                 return
         await self.app(scope, receive, send)
@@ -5019,11 +5028,15 @@ def set_gaming_mode(enabled: bool, mode: str = "gaming") -> None:
         pass
 
 
-async def enable_gaming_mode(mode: str = "gaming") -> None:
+async def _activate_paused_mode(mode: str) -> str:
     set_gaming_mode(True, mode)
+    activation = _gaming_activation()
+    return await _gaming_unload(activation) if activation is not None else "changed"
+
+
+async def enable_gaming_mode(mode: str = "gaming") -> None:
     try:
-        activation = _gaming_activation()
-        outcome = await _gaming_unload(activation) if activation is not None else "changed"
+        outcome = await _activate_paused_mode(mode)
         name = "Local LLM mode" if mode == "local-llm" else "Gaming mode"
         if outcome == "accepted":
             print(f"{name} is on. ComfyUI accepted the model unload request.")
@@ -5037,6 +5050,97 @@ async def enable_gaming_mode(mode: str = "gaming") -> None:
         print("The GPU mode is set. Could not confirm the model unload. Check access to the Gaming Mode flag folder.")
     finally:
         await _http.aclose()
+
+
+_request_auth: contextvars.ContextVar[BearerAuth | None] = contextvars.ContextVar("request_auth", default=None)
+_host_lifecycle_lock = asyncio.Lock()
+_gpu_mode_lock = asyncio.Lock()
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+def get_gpu_mode() -> dict[str, str]:
+    """Read the render host's GPU mode: images, local-llm, or gaming."""
+    return {"gpu_mode": gpu_mode()}
+
+
+@mcp.tool(structured_output=False)
+async def set_gpu_mode(mode: Literal["images", "local-llm", "gaming"]) -> dict[str, Any]:
+    """Set the render host's GPU mode. Paused modes let running and queued work finish before unloading."""
+    async with _gpu_mode_lock:
+        try:
+            if mode == "images":
+                unloaded = await _activate_images_mode()
+                return {"gpu_mode": gpu_mode(), "unloaded_local_llms": unloaded}
+            if mode not in ("local-llm", "gaming"):
+                raise ToolError("Choose images, local-llm, or gaming.")
+            unload = await _activate_paused_mode(mode)
+            return {"gpu_mode": gpu_mode(), "model_unload": unload}
+        except OSError:
+            raise ToolError("Could not complete the GPU mode change. Check the current GPU mode.") from None
+
+
+async def _app_lifecycle(action: bytes) -> dict[str, str]:
+    try:
+        port, key = os.environ.get("RENDER_BRIDGE_APP_CONTROL", "").split(":")
+        secret = bytes.fromhex(key)
+        if len(secret) != 32 or not 1 <= int(port) <= 65535:
+            raise ValueError
+    except ValueError:
+        raise ToolError("ComfyUI lifecycle controls require a Bridge started by the desktop app.") from None
+    try:
+        async with asyncio.timeout(10):
+            reader, writer = await asyncio.open_connection("127.0.0.1", int(port), limit=4096)
+            try:
+                nonce = await reader.readexactly(16)
+                writer.write(action + hmac.digest(secret, nonce + action, "sha256"))
+                await writer.drain()
+                # The app sends one bounded line followed by EOF.
+                reply = json.loads(await reader.readline())
+            finally:
+                writer.close()
+                await writer.wait_closed()
+    except (OSError, TimeoutError, ValueError, asyncio.IncompleteReadError):
+        raise ToolError("The desktop app did not confirm the ComfyUI operation. Check its status before retrying.") from None
+    if isinstance(reply, dict) and isinstance(reply.get("error"), str):
+        raise ToolError(reply["error"])
+    if not isinstance(reply, dict) or reply.get("comfyui") not in ("starting", "already_running", "stopped"):
+        raise ToolError("The desktop app returned an invalid ComfyUI status.")
+    return reply
+
+
+async def _control_comfyui(action: bytes) -> dict[str, str]:
+    async with _host_lifecycle_lock:
+        auth = _request_auth.get()
+        if action != b"S" and (
+            (auth is not None and auth.active_posts > 1)
+            or any(job["status"] in JOB_ACTIVE for job in _jobs.values())
+        ):
+            raise ToolError("Render Bridge has running or queued work. Wait for it to finish before stopping ComfyUI.")
+        # Keep the gate held through the app's reply even if the MCP client disconnects.
+        task = asyncio.create_task(_app_lifecycle(action))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+
+
+@mcp.tool(structured_output=False)
+async def start_comfyui() -> dict[str, str]:
+    """Ask the desktop app to start its configured local ComfyUI build."""
+    return await _control_comfyui(b"S")
+
+
+@mcp.tool(structured_output=False)
+async def stop_comfyui() -> dict[str, str]:
+    """Stop app-owned ComfyUI only when its queue can be verified idle."""
+    return await _control_comfyui(b"T")
+
+
+@mcp.tool(structured_output=False)
+async def restart_comfyui() -> dict[str, str]:
+    """Restart app-owned ComfyUI only when its queue can be verified idle."""
+    return await _control_comfyui(b"R")
 
 
 async def amain() -> None:

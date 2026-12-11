@@ -11,6 +11,7 @@ mod connection;
 mod diagnostics;
 mod discovery;
 mod first_render;
+mod host_control;
 mod icons;
 #[cfg(windows)]
 mod job_progress;
@@ -2107,6 +2108,7 @@ impl Installer {
                         &mut running,
                         &clients,
                         &codex_profile,
+                        None,
                     );
                     (running, result)
                 };
@@ -2306,7 +2308,13 @@ impl Installer {
                 } else if confirm_only {
                     Err("The server no longer responds. Check the status and try again.".into())
                 } else {
-                    connection::start_and_verify(&installed, &mut running, &clients, &codex_profile)
+                    connection::start_and_verify(
+                        &installed,
+                        &mut running,
+                        &clients,
+                        &codex_profile,
+                        Some(&ctx),
+                    )
                 };
                 let _ = sender.send(Event::Verified(target, running, result));
                 ctx.request_repaint();
@@ -3921,6 +3929,86 @@ impl Installer {
         ctx.request_repaint_after(Duration::from_secs(2));
     }
 
+    fn launch_comfy(&mut self, settings: setup::Settings, mcp_url: String) -> Result<bool, String> {
+        self.comfy_process =
+            server_lifecycle::start_comfy(&settings)?.map(|process| TrackedServer {
+                process,
+                backend: settings.comfy_url,
+                mcp_url,
+            });
+        Ok(self.comfy_process.is_some())
+    }
+
+    fn handle_host_control(
+        &mut self,
+        action: host_control::Action,
+    ) -> Result<&'static str, String> {
+        use host_control::Action;
+        if self.worker.is_some() || self.update_in_progress() {
+            return Err("The desktop app is busy. Try again after it finishes.".into());
+        }
+        if action != Action::Start && self.pipelines.submitting_test() {
+            return Err(
+                "The desktop app is submitting a workflow test. Wait for the queue to finish."
+                    .into(),
+            );
+        }
+        let installed = self
+            .controls
+            .as_ref()
+            .and_then(|controls| controls.data_dir.as_deref())
+            .and_then(setup::existing_install_at)
+            .filter(Installed::may_manage_server)
+            .ok_or("The desktop app has no active managed installation.")?;
+        let settings = setup::saved_install_settings(&installed)?;
+        if !self.running.as_ref().is_some_and(|bridge| {
+            bridge.mcp_url == installed.mcp_url && bridge.matches_settings(&settings)
+        }) {
+            return Err(
+                "The desktop setup changed. Reconnect its Bridge before controlling ComfyUI."
+                    .into(),
+            );
+        }
+        if self
+            .comfy_process
+            .as_mut()
+            .is_some_and(|server| !server.process.is_running())
+        {
+            self.comfy_process = None;
+        }
+        if let Some(server) = self.comfy_process.as_mut() {
+            if server.backend != settings.comfy_url || server.mcp_url != installed.mcp_url {
+                return Err("The app's tracked ComfyUI belongs to a different setup.".into());
+            }
+            if action == Action::Start {
+                return Ok("already_running");
+            }
+            server_lifecycle::stop_if_idle(&mut server.process, || {
+                jobs::check(&server.backend).map(|queue| queue.is_idle())
+            })?;
+            self.comfy_process = None;
+        } else if action != Action::Start {
+            let url = url::Url::parse(&settings.comfy_url)
+                .map_err(|_| "The saved ComfyUI address is invalid.")?;
+            if server_lifecycle::port_answers(&url) {
+                return Err(
+                    "ComfyUI is running outside the desktop app. Use its launcher to stop it."
+                        .into(),
+                );
+            }
+        }
+        if action == Action::Stop {
+            return Ok("stopped");
+        }
+        if self.launch_comfy(settings, installed.mcp_url)? {
+            Ok("starting")
+        } else if action == Action::Start {
+            Ok("already_running")
+        } else {
+            Err("Another process is listening on the configured port. The app did not restart ComfyUI.".into())
+        }
+    }
+
     fn select_workspace(&mut self, ctx: &egui::Context, tab: WorkspaceTab) {
         if self.workspace_tab == tab {
             return;
@@ -4410,6 +4498,14 @@ impl eframe::App for Installer {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive_updates();
+        if let Some(request) = self
+            .running
+            .as_ref()
+            .and_then(|bridge| bridge.control.as_ref())
+            .and_then(host_control::Channel::pending)
+        {
+            request.respond(|action| self.handle_host_control(action));
+        }
         #[cfg(windows)]
         if self.finish_requested && self.worker.is_none() {
             self.finish_requested = false;
@@ -6358,19 +6454,11 @@ fn open_app() -> eframe::Result {
             let mut installer = Installer::new(&creation.egui_ctx, mode);
             if installer.controls.is_some() {
                 installer.load_controls(&creation.egui_ctx);
-                if let Some(installed) = &installer.installed
-                    && let Ok(settings) = setup::saved_install_settings(installed)
+                if let Some(installed) = installer.installed.clone()
+                    && let Ok(settings) = setup::saved_install_settings(&installed)
+                    && installer.launch_comfy(settings, installed.mcp_url).is_err()
                 {
-                    match server_lifecycle::start_comfy(&settings) {
-                        Ok(process) => {
-                            installer.comfy_process = process.map(|process| TrackedServer {
-                                process,
-                                backend: settings.comfy_url,
-                                mcp_url: installed.mcp_url.clone(),
-                            })
-                        }
-                        Err(_) => diagnostics::server_lifecycle("comfy_start_unavailable"),
-                    }
+                    diagnostics::server_lifecycle("comfy_start_unavailable");
                 }
             }
             #[cfg(windows)]
