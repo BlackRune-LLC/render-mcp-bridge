@@ -49,21 +49,32 @@ fn reparse(metadata: &Metadata) -> bool {
 }
 
 fn open_regular(path: &Path, directory: bool, delete: bool) -> io::Result<File> {
+    open_regular_entry(path, directory, delete, false)
+}
+
+fn open_regular_entry(
+    path: &Path,
+    directory: bool,
+    delete: bool,
+    allow_writes: bool,
+) -> io::Result<File> {
     use windows::Win32::Storage::FileSystem::{
         DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
     // Attribute-only opens do not participate in Windows share checking.
     let directory_access = if directory { FILE_LIST_DIRECTORY.0 } else { 0 };
     let access = FILE_READ_ATTRIBUTES.0 | directory_access | if delete { DELETE.0 } else { 0 };
     let flags = FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0;
-    // Denying write and delete sharing pins the entry at its verified name and
-    // type. The reparse flag finds a junction itself instead of following it.
+    // Keep the verified name pinned. Publishing a child by rename also
+    // opens the directory for writing, so the install path shares writes.
+    // The reparse flag still opens a junction itself instead of following it.
+    let share = FILE_SHARE_READ.0 | if allow_writes { FILE_SHARE_WRITE.0 } else { 0 };
     let file = fs::OpenOptions::new()
         .access_mode(access)
         .custom_flags(flags)
-        .share_mode(FILE_SHARE_READ.0)
+        .share_mode(share)
         .open(path)?;
     let metadata = file.metadata()?;
     if reparse(&metadata)
@@ -82,6 +93,14 @@ fn open_regular(path: &Path, directory: bool, delete: bool) -> io::Result<File> 
 }
 
 pub(crate) fn pin_local_directories(path: &Path) -> Result<Vec<File>, String> {
+    pin_directories(path, false)
+}
+
+pub(crate) fn pin_install_directories(path: &Path) -> Result<Vec<File>, String> {
+    pin_directories(path, true)
+}
+
+fn pin_directories(path: &Path, allow_writes: bool) -> Result<Vec<File>, String> {
     if !local_directory_path(path) {
         return Err(UNSAFE_FOLDER.into());
     }
@@ -89,7 +108,7 @@ pub(crate) fn pin_local_directories(path: &Path) -> Result<Vec<File>, String> {
     ancestors.reverse();
     ancestors
         .into_iter()
-        .map(|path| open_regular(path, true, false).map_err(|_| UNSAFE_FOLDER.into()))
+        .map(|path| open_regular_entry(path, true, false, allow_writes).map_err(|_| UNSAFE_FOLDER.into()))
         .collect()
 }
 
@@ -203,7 +222,8 @@ struct EnvironmentInventory {
 struct Installation {
     data: PathBuf,
     runtimes: Vec<Runtime>,
-    monitor: Option<Monitor>,
+    legacy_monitor: Option<Monitor>,
+    app: Option<PathBuf>,
 }
 
 struct Monitor {
@@ -326,7 +346,7 @@ fn installation(data: &Path) -> Result<Installation, String> {
             environment,
         });
     }
-    let monitor = open_regular(&data.join(shortcuts::MONITOR_DIR), true, false)
+    let legacy_monitor = open_regular(&data.join(shortcuts::MONITOR_DIR), true, false)
         .ok()
         .and_then(|pin| {
             shortcuts::existing_monitor_executable(data)
@@ -339,13 +359,14 @@ fn installation(data: &Path) -> Result<Installation, String> {
     Ok(Installation {
         data: data.to_path_buf(),
         runtimes,
-        monitor,
+        legacy_monitor,
+        app: crate::app_image::installed(data).ok(),
     })
 }
 
 impl Installation {
     fn check_content(&self) -> Result<(), String> {
-        if self.runtimes.is_empty() && self.monitor.is_none() {
+        if self.runtimes.is_empty() && self.legacy_monitor.is_none() && self.app.is_none() {
             return Err("There are no verified Render Bridge program files in this folder.".into());
         }
         Ok(())
@@ -382,8 +403,11 @@ impl Installation {
         }
         // The app goes last: the Installed apps entry runs it, so while any
         // other file is left a failed removal can still be retried there.
-        if let Some(monitor) = &self.monitor {
+        if let Some(monitor) = &self.legacy_monitor {
             remove_owned_entry(&self.data, &monitor.executable, false).map_err(|_| REMOVE)?;
+        }
+        if self.app.is_some() {
+            crate::app_image::delete_owned(&self.data).map_err(|_| REMOVE)?;
         }
         Ok(())
     }
@@ -401,8 +425,11 @@ pub(crate) fn uninstall(data: &Path) -> Result<(), String> {
     let install = installation(data)?;
     install.check_content()?;
     verify_stopped(&install.data)?;
-    if let Some(monitor) = &install.monitor {
+    if let Some(monitor) = &install.legacy_monitor {
         shortcuts::remove_monitor_links(&install.data, &monitor.executable)?;
+    }
+    if let Some(app) = &install.app {
+        shortcuts::remove_monitor_links(&install.data, app)?;
     }
     install.remove_files()?;
     // Keep the Installed apps entry until the files are gone, so a failed
@@ -515,15 +542,13 @@ mod tests {
         mark_install(&data).unwrap();
         mark_runtime(&runtime).unwrap();
         fs::write(runtime.join(".venv/keep.txt"), "unrelated venv file").unwrap();
-        let monitor = shortcuts::install_current_monitor(&data).unwrap();
-        let monitor_user_file = monitor.parent().unwrap().join("keep.txt");
+        let monitor = shortcuts::install_current_app(&data).unwrap();
+        let monitor_user_file = monitor.parent().unwrap().join("keep-app.txt");
         fs::write(&monitor_user_file, "another user file").unwrap();
         let _parents = pin_local_directories(&data).unwrap();
         let plan = installation(&data).unwrap();
         assert_eq!(
-            plan.monitor
-                .as_ref()
-                .map(|monitor| monitor.executable.as_path()),
+            plan.app.as_deref(),
             Some(monitor.as_path())
         );
         plan.remove_files().unwrap();

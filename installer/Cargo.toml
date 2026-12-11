@@ -3,7 +3,7 @@ name = "render-bridge-setup"
 version = "0.4.2"
 edition = "2024"
 license = "MIT"
-description = "Desktop setup wizard for the Render Bridge image MCP server"
+description = "Render Bridge desktop app and setup"
 publish = false
 
 [dependencies]

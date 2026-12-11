@@ -1,5 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod app_image;
 mod app_preferences;
 #[cfg(windows)]
 mod app_registration;
@@ -45,6 +47,8 @@ mod server_options;
 #[cfg(windows)]
 mod server_ui;
 mod setup;
+#[cfg(windows)]
+mod setup_cleanup;
 mod shortcuts;
 #[cfg(windows)]
 mod startup;
@@ -80,6 +84,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
+
+const APP_DESCRIPTION: &str = "Images, video and 3D for your AI agents, made on your own PC";
 
 const RAIL: Color32 = Color32::from_rgb(48, 36, 80);
 const RAIL_ACTIVE: Color32 = Color32::from_rgb(224, 212, 249);
@@ -619,6 +625,24 @@ impl StartupSetting {
                     });
                 }
                 Err(error) => caption(ui, &error),
+            }
+        });
+
+        card(ui, |ui| {
+            field_label(ui, "Repair");
+            caption(ui, "Stop the server and exit the tray app before applying a repair.");
+            if secondary(ui, "Open setup", true).clicked() {
+                self.message = Some(
+                    app_image::installed(&installed.data_dir).and_then(|app| {
+                        setup::quiet_command(app)
+                            .arg("--data-dir")
+                            .arg(&installed.data_dir)
+                            .current_dir(&installed.data_dir)
+                            .spawn()
+                            .map(|_| "Setup opened.")
+                            .map_err(|_| "Could not open setup. Try again.".to_owned())
+                    }),
+                );
             }
         });
 
@@ -1453,6 +1477,8 @@ struct Installer {
     #[cfg(windows)]
     open_monitor_after_finish: bool,
     #[cfg(windows)]
+    setup_source: Option<Result<setup_cleanup::SetupSource, String>>,
+    #[cfg(windows)]
     uninstall: uninstall_ui::UninstallDialog,
     #[cfg(windows)]
     update: update_ui::UpdateDialog,
@@ -1580,6 +1606,8 @@ impl Installer {
             open_app_on_close: true,
             #[cfg(windows)]
             open_monitor_after_finish: false,
+            #[cfg(windows)]
+            setup_source: None,
             verify_claude: false,
             verify_codex: false,
             codex_profile: String::new(),
@@ -2227,16 +2255,6 @@ impl Installer {
     }
 
     #[cfg(windows)]
-    fn app_to_open_on_exit(&self) -> Option<&Installed> {
-        app_to_open(
-            self.open_app_on_close && self.open_monitor_after_finish,
-            self.controls.is_none(),
-            self.step,
-            self.installed.as_ref(),
-        )
-    }
-
-    #[cfg(windows)]
     fn panel_manages_listener(&self) -> Option<bool> {
         self.verification.as_ref()?.as_ref().ok()?["panel_managed"].as_bool()
     }
@@ -2652,7 +2670,7 @@ impl Installer {
                 ui.horizontal(|ui| {
                     bridge_mark(ui);
                     ui.label(
-                        RichText::new("Render Bridge Setup")
+                        RichText::new("Set up Render Bridge")
                             .size(17.0)
                             .strong()
                             .color(theme::on_fill(rail)),
@@ -2707,10 +2725,11 @@ impl Installer {
     }
 
     fn prerequisites_screen(&mut self, ui: &mut Ui) {
-        header(
+        header(ui, "Prerequisites", APP_DESCRIPTION);
+        #[cfg(windows)]
+        caption(
             ui,
-            "Get ready to render",
-            "Set up Python, a local ComfyUI build, and an agent.",
+            "Setup installs one program, RenderBridge.exe. This setup file deletes itself when setup finishes. If setup fails or you cancel, the file stays so you can try again.",
         );
         let idle = self.worker.is_none();
         let ready = self.python_ready();
@@ -3125,7 +3144,7 @@ impl Installer {
             status(
                 ui,
                 "Installation unavailable",
-                "Open Render Bridge Setup to locate or repair the installation.",
+                "Open setup to locate or repair the installation.",
                 CAUTION,
             );
             return;
@@ -4548,6 +4567,9 @@ impl Installer {
                     #[cfg(windows)]
                     self.monitor_update_action(ui);
                 });
+                ui.label(
+                    RichText::new(APP_DESCRIPTION).color(theme::color(ctx, RAIL_TEXT)),
+                );
                 ui.add_space(3.0);
                 let compact = ui.available_width() < COMPACT_MONITOR_WIDTH;
                 ui.horizontal_wrapped(|ui| {
@@ -4623,7 +4645,7 @@ impl Installer {
                         queue.show_card(ui);
                     } else {
                         status(ui, "Queue status unavailable",
-                            "The saved ComfyUI connection could not be read. Open Render Bridge Setup to review the installation.", CAUTION);
+                            "The saved ComfyUI connection could not be read. Open setup from Settings to review the installation.", CAUTION);
                     }
                     if let Some(error) = &self.gaming_error {
                         connection_result(ui, "Gaming Mode", error, false);
@@ -4832,9 +4854,20 @@ impl eframe::App for Installer {
             self.model_manager.cancel();
             self.stop_owned_servers();
             if !self.quit.ending_session()
-                && let Some(installed) = self.app_to_open_on_exit()
+                && let Some(installed) = completed_setup(
+                    self.open_monitor_after_finish,
+                    self.controls.is_none(),
+                    self.step,
+                    self.installed.as_ref(),
+                )
+                && let Some(source) = &self.setup_source
             {
-                let _ = shortcuts::open_monitor(installed);
+                let handoff = source.as_ref().map_err(Clone::clone).and_then(|source| {
+                    source.finish(&installed.data_dir, self.open_app_on_close)
+                });
+                if let Err(message) = handoff {
+                    setup_cleanup::show_warning(&message);
+                }
             }
         }
         #[cfg(not(windows))]
@@ -6046,25 +6079,22 @@ fn copy_row(ui: &mut Ui, title: &str, button: &str, value: &str) -> bool {
     clicked
 }
 
-/// Setup opens the installed app as it closes once it has an installation and
-/// reached Connect, unless "Open Render Bridge now" was cleared. The app's own
-/// window never opens a copy of itself.
+/// Closing the wizard only hands off the setup copy after explicit completion.
 #[cfg(windows)]
-fn app_to_open(
-    open: bool,
+fn completed_setup(
+    finished: bool,
     setup_window: bool,
     step: Step,
     installed: Option<&Installed>,
 ) -> Option<&Installed> {
-    installed.filter(|_| open && setup_window && step == Step::Connect)
+    installed.filter(|_| finished && setup_window && step == Step::Connect)
 }
 
 /// The installed app opened without arguments, for example from a pinned
 /// taskbar button, shows its own installation rather than setup.
 #[cfg(windows)]
-fn app_launch_mode(mode: LaunchMode) -> LaunchMode {
-    if !cfg!(render_bridge_app)
-        || !matches!(
+fn app_launch_mode(mode: LaunchMode, executable: Option<&Path>) -> LaunchMode {
+    if !matches!(
             &mode,
             LaunchMode::Setup(SetupLaunch {
                 config: None,
@@ -6075,9 +6105,9 @@ fn app_launch_mode(mode: LaunchMode) -> LaunchMode {
     {
         return mode;
     }
-    let data = std::env::current_exe().ok().and_then(|executable| {
-        let data = executable.parent()?.parent()?.to_path_buf();
-        update_handoff::is_installed_monitor(&data).then_some(data)
+    let data = executable.and_then(|executable| {
+        let data = executable.parent()?;
+        app_image::belongs_to(data, executable).then(|| data.to_path_buf())
     });
     match data {
         Some(data) => LaunchMode::Controls {
@@ -6341,7 +6371,28 @@ mod launch_tests {
 
     #[cfg(windows)]
     #[test]
-    fn setup_opens_the_app_only_when_it_closes_on_connect_with_the_box_checked() {
+    fn no_argument_launch_uses_the_verified_installed_image() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("Installed Render Bridge");
+        std::fs::create_dir(&data).unwrap();
+        uninstall::mark_install(&data).unwrap();
+        let download = scratch.path().join("RenderBridge.exe");
+        std::fs::write(&download, b"same setup and app image").unwrap();
+        let app = app_image::install(&data, &download).unwrap();
+        let launch = |path| app_launch_mode(launch_mode(std::iter::empty()), Some(path));
+        assert!(matches!(
+            launch(&app),
+            LaunchMode::Controls { target: MonitorTarget::Installation(path), .. }
+                if path == data
+        ));
+        assert!(matches!(launch(&download), LaunchMode::Setup(_)));
+        std::fs::write(&app, b"replaced by another program").unwrap();
+        assert!(matches!(launch(&app), LaunchMode::Setup(_)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_hands_off_only_after_the_final_step_completes() {
         let data = tempfile::tempdir().unwrap();
         let installed = Installed {
             data_dir: data.path().into(),
@@ -6354,17 +6405,17 @@ mod launch_tests {
             warnings: Vec::new(),
         };
         let some = Some(&installed);
-        assert!(app_to_open(true, true, Step::Connect, some).is_some());
-        assert!(app_to_open(false, true, Step::Connect, some).is_none());
-        assert!(app_to_open(true, false, Step::Connect, some).is_none());
-        assert!(app_to_open(true, true, Step::Connect, None).is_none());
+        assert!(completed_setup(true, true, Step::Connect, some).is_some());
+        assert!(completed_setup(false, true, Step::Connect, some).is_none());
+        assert!(completed_setup(true, false, Step::Connect, some).is_none());
+        assert!(completed_setup(true, true, Step::Connect, None).is_none());
         for step in [
             Step::Prerequisites,
             Step::Comfy,
             Step::Models,
             Step::Install,
         ] {
-            assert!(app_to_open(true, true, step, some).is_none());
+            assert!(completed_setup(true, true, step, some).is_none());
         }
     }
 
@@ -6801,6 +6852,17 @@ fn open_app() -> eframe::Result {
             }
         }
         match args.peek().and_then(|value| value.to_str()) {
+            Some(setup_cleanup::FINISH) => {
+                args.next();
+                let Ok(Some(data_dir)) = setup_cleanup::finish(args) else {
+                    return Ok(());
+                };
+                LaunchMode::Controls {
+                    target: MonitorTarget::Installation(data_dir),
+                    start_hidden: false,
+                    start_server: false,
+                }
+            }
             Some("--start-attached-if-enabled") => {
                 args.next();
                 let target = args
@@ -6828,18 +6890,23 @@ fn open_app() -> eframe::Result {
                     Ok(request) => request,
                     Err(error) => return update_ui::apply(Err(error)),
                 };
-                let _ = request.cleanup_after_helper();
+                if let Err(error) = request.cleanup_after_helper() {
+                    setup_cleanup::show_warning(&error);
+                }
                 LaunchMode::Controls {
                     target: MonitorTarget::Installation(request.data_dir),
                     start_hidden: false,
                     start_server: false,
                 }
             }
-            _ => app_launch_mode(launch_mode(args)),
+            _ => app_launch_mode(launch_mode(args), std::env::current_exe().ok().as_deref()),
         }
     };
     #[cfg(not(windows))]
     let mode = launch_mode(args);
+    #[cfg(windows)]
+    let setup_source = matches!(&mode, LaunchMode::Setup(launch) if !launch.invalid)
+        .then(setup_cleanup::SetupSource::capture);
     let start_server = matches!(
         &mode,
         LaunchMode::Controls {
@@ -6849,7 +6916,7 @@ fn open_app() -> eframe::Result {
     );
     let (title, size, minimum, start_hidden) = match &mode {
         LaunchMode::Setup(_) => (
-            "Render Bridge Installer",
+            "Set up Render Bridge",
             Vec2::new(920.0, 650.0),
             Vec2::new(720.0, 520.0),
             false,
@@ -6914,6 +6981,7 @@ fn open_app() -> eframe::Result {
                 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
                 let mut installer = installer;
                 installer.startup_setting = startup_setting;
+                installer.setup_source = setup_source;
                 let root = creation
                     .window_handle()
                     .ok()

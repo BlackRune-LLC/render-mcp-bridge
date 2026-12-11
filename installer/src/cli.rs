@@ -115,14 +115,12 @@ fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
 
 fn default_directory() -> Result<PathBuf, String> {
     #[cfg(windows)]
-    if cfg!(render_bridge_app)
-        && !setup::data_dir_overridden()
-        && let Some(data) = std::env::current_exe()
-            .ok()
-            .and_then(|exe| Some(exe.parent()?.parent()?.to_path_buf()))
-        && crate::update_handoff::is_installed_monitor(&data)
+    if !setup::data_dir_overridden()
+        && let Ok(executable) = std::env::current_exe()
+        && let Some(data) = executable.parent()
+        && crate::app_image::belongs_to(data, &executable)
     {
-        return Ok(data);
+        return Ok(data.to_path_buf());
     }
     setup::data_dir()
 }

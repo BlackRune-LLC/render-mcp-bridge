@@ -160,6 +160,7 @@ impl UpdateDialog {
                             None => activity(ui, "Checking for updates…"),
                             Some(Ok(None)) => {}
                             Some(Ok(Some(_))) => {
+                                caption(ui, "Your settings, connection token, pipelines and models stay where they are.");
                                 caption(ui, "Install unsigned build downloads the installer from this GitHub release, checks that its size and SHA-256 match the release, and runs it. Release builds are not signed, so Windows cannot name the publisher. You can also download it from GitHub and run setup with the same folder.");
                                 if let Some(reason) = blocked {
                                     caption(ui, reason);
@@ -335,7 +336,15 @@ impl ApplyWindow {
         let Some((data, stage)) = &self.target else {
             return;
         };
-        match update_handoff::launch_installed_monitor(data, stage) {
+        let result = if self.finished {
+            update_handoff::launch_installed_monitor(data, stage)
+        } else {
+            // After a failed or cancelled update, reopen without authorizing cleanup.
+            setup::existing_install_at(data)
+                .ok_or_else(|| "Could not find the previous installation. Open Render Bridge from Windows Start.".to_owned())
+                .and_then(|installed| crate::shortcuts::open_monitor(&installed))
+        };
+        match result {
             Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Err(error) => self.error = Some(error),
         }
@@ -360,14 +369,17 @@ impl eframe::App for ApplyWindow {
                             if let Some((target, _)) = &mut self.target {
                                 *target = data;
                             }
-                            // Keep the window open until the warnings are read.
+                            self.finished = true;
                             if self.warnings.is_empty() {
                                 self.reopen(ctx);
-                            } else {
-                                self.finished = true;
                             }
                         }
-                        Err(error) => self.error = Some(error),
+                        Err(error) => {
+                            self.error = Some(match &self.target {
+                                Some((_, stage)) => format!("{error} The downloaded setup was kept at {}.", stage.display()),
+                                None => error,
+                            });
+                        }
                     }
                 }
                 Err(TryRecvError::Empty) => break,

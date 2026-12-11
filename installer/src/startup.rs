@@ -94,7 +94,7 @@ fn set_enabled_at(
                 executable,
                 directory,
                 &command,
-                "Start Render Bridge hidden in the notification area",
+                crate::APP_DESCRIPTION,
             );
             if let Err(error) = result {
                 // A second Render Bridge window may have created the same link.
@@ -259,12 +259,14 @@ fn link_contents(path: &Path) -> Option<LinkContents> {
 }
 
 /// The installation folder a Render Bridge app shortcut opens: the
-/// `--data-dir` argument of a link to `RenderBridgeMonitor.exe`. Any other
+/// `--data-dir` argument of a link to a current or legacy app. Any other
 /// shortcut, or one that cannot be read, gives `None`.
 pub(crate) fn linked_installation(path: &Path) -> Option<PathBuf> {
     let (target, arguments) = link_contents(path)?;
     let executable = target.file_name()?.to_str()?;
-    if !executable.eq_ignore_ascii_case("RenderBridgeMonitor.exe") {
+    if !executable.eq_ignore_ascii_case(crate::app_image::NAME)
+        && !executable.eq_ignore_ascii_case("RenderBridgeMonitor.exe")
+    {
         return None;
     }
     let arguments = arguments?;
