@@ -343,7 +343,8 @@ impl ApplyWindow {
 }
 
 impl eframe::App for ApplyWindow {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx();
         while let Some(worker) = &self.worker {
             match worker.try_recv() {
                 Ok(ApplyEvent::Progress(progress)) => self.progress = progress,

@@ -328,8 +328,9 @@ impl StartupSetting {
                 .with_inner_size(size)
                 .with_min_inner_size(size.min(egui::vec2(340.0, 270.0)))
                 .with_clamp_size_to_monitor_size(true),
-            |ctx, class| {
-                if class == egui::ViewportClass::Embedded {
+            |viewport_ui, class| {
+                let ctx = viewport_ui.ctx();
+                if class == egui::ViewportClass::EmbeddedWindow {
                     let response = panel_modal(ctx, "render-bridge-settings").show(ctx, |ui| {
                         let viewport = ctx.content_rect();
                         ui.set_width((viewport.width() - 54.0).clamp(120.0, 500.0));
@@ -347,7 +348,7 @@ impl StartupSetting {
                 }
 
                 let fill = theme::color(ctx, RAIL);
-                egui::TopBottomPanel::top("settings-title")
+                egui::Panel::top("settings-title")
                     .frame(
                         Frame::new()
                             .fill(fill)
@@ -367,8 +368,8 @@ impl StartupSetting {
                 let surface = theme::color(ctx, SURFACE);
                 let roomy = ctx.content_rect().width() >= SETTINGS_RAIL_MIN_WIDTH;
                 if roomy {
-                    egui::SidePanel::left("settings-navigation")
-                        .exact_width(160.0)
+                    egui::Panel::left("settings-navigation")
+                        .exact_size(160.0)
                         .resizable(false)
                         .frame(
                             Frame::new()
@@ -382,7 +383,7 @@ impl StartupSetting {
                             self.navigation(ui, true);
                         });
                 } else {
-                    egui::TopBottomPanel::top("settings-navigation")
+                    egui::Panel::top("settings-navigation")
                         .frame(
                             Frame::new()
                                 .fill(surface)
@@ -390,7 +391,7 @@ impl StartupSetting {
                         )
                         .show(ctx, |ui| self.navigation(ui, false));
                 }
-                let done = egui::TopBottomPanel::bottom("settings-actions")
+                let done = egui::Panel::bottom("settings-actions")
                     .frame(
                         Frame::new()
                             .fill(surface)
@@ -4817,7 +4818,8 @@ impl eframe::App for Installer {
         }
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    // eframe runs logic for repaint requests even when the tray has hidden the panel.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive_updates();
         if let Some(request) = self
             .running
@@ -4922,11 +4924,9 @@ impl eframe::App for Installer {
                     self.confirmations.dismiss("The desktop app is closing.");
                 } else if ctx.input(|input| input.viewport().close_requested()) {
                     self.confirmations.dismiss("Denied by the user.");
-                } else {
-                    confirmation::Queue::update(self, ctx, hidden);
-                }
-                if hidden {
-                    return;
+                } else if hidden {
+                    self.confirmations
+                        .update_hidden(ctx, self.tray_panel.as_ref());
                 }
             }
             #[cfg(windows)]
@@ -4938,15 +4938,11 @@ impl eframe::App for Installer {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 }
             }
-            self.controls_screen(ctx);
-            self.jobs_dialog(ctx);
             return;
         }
         let close_requested = ctx.input(|input| input.viewport().close_requested());
         if close_requested {
             self.confirmations.dismiss("Denied by the user.");
-        } else {
-            confirmation::Queue::update(self, ctx, false);
         }
         #[cfg(windows)]
         if close_requested && self.uninstall.is_running() {
@@ -4960,6 +4956,26 @@ impl eframe::App for Installer {
                 cancel.store(true, Ordering::Relaxed);
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx();
+        #[cfg(windows)]
+        if self
+            .tray_panel
+            .as_ref()
+            .is_some_and(|tray| tray.hidden || tray.exiting)
+        {
+            return;
+        }
+        if !ctx.input(|input| input.viewport().close_requested()) {
+            confirmation::Queue::update(self, ctx);
+        }
+        if self.controls.is_some() {
+            self.controls_screen(ctx);
+            self.jobs_dialog(ctx);
+            return;
         }
         self.setup_titlebar(ctx);
         self.rail(ctx);
@@ -6280,7 +6296,8 @@ mod launch_tests {
             egui::RawInput {
                 events: vec![egui::Event::AccessKitActionRequest(ActionRequest {
                     action: Action::Click,
-                    target: *target,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: *target,
                     data: None,
                 })],
                 ..Default::default()

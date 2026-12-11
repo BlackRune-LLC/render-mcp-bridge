@@ -31,3 +31,5 @@ Run `managed_idle.py` with the scratch virtual environment that has the pinned d
 ```
 
 The test launches a disposable installation on a private Windows desktop and uses a loopback engine stand-in. It checks that work and unknown queues prevent idle stop, that MCP and CLI requests wake a single ready engine, and that startup failures can be retried. It also checks an externally launched process and samples the private memory and working set of the entire app process tree while the engine is stopped. The test removes its disposable profile after it exits.
+
+Pass `--tray-regression` to register a notification area on that private desktop and verify that the app has a registered tray window and a hidden panel. This mode keeps the engine through busy and unknown queue states, verifies it stops after a continuous idle window, then wakes it once via the CLI. It submits no prompts.

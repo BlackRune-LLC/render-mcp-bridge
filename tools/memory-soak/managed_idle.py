@@ -37,10 +37,18 @@ Add-Type -Path $env:FIXTURE_DESKTOP
 $exe = $env:FIXTURE_EXE
 $data = $env:FIXTURE_DATA
 $command = '"{0}" --job-monitor --data-dir "{1}" --start-bridge-in-tray' -f $exe, $data
-$desktop = [HiddenDesktop]::Start("rb-idle-$PID", $exe, $command, $data, 4)
+$simulateTray = $env:FIXTURE_TRAY_REGRESSION -eq '1'
+$desktop = [HiddenDesktop]::Start("rb-idle-$PID", $exe, $command, $data, 4, $simulateTray)
 try {
     $process = Get-Process -Id $desktop.ProcessId
     $null = $process.Handle
+    if ($simulateTray) {
+        $deadline = [DateTime]::UtcNow.AddSeconds(10)
+        while (!$desktop.HasHiddenTrayPanel() -and [DateTime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 100
+        }
+        if (!$desktop.HasHiddenTrayPanel()) { throw 'The tray fixture did not get a hidden panel.' }
+    }
     [Console]::WriteLine($desktop.ProcessId)
     $null = [Console]::ReadLine()
 } finally {
@@ -174,7 +182,7 @@ def mcp_tool(port, token_path, name, arguments=None):
     return json.loads(result["content"][0]["text"])
 
 
-def exercise(exe, scratch):
+def exercise(exe, scratch, tray_regression=False):
     data = scratch / "profile"
     app = data / "app"
     engine_root = scratch / "engine"
@@ -203,6 +211,7 @@ def exercise(exe, scratch):
            "FIXTURE_DESKTOP": str(DESKTOP), "LOCALAPPDATA": str(scratch / "local"),
            "RENDER_BRIDGE_DATA_DIR": str(data), "MCP_TOKEN_FILE": str(token),
            "COMFY_BUSY_WAIT_S": "4", "PYTHONDONTWRITEBYTECODE": "1",
+           "FIXTURE_TRAY_REGRESSION": str(int(tray_regression)),
            "TEMP": str(scratch), "TMP": str(scratch)}
     for key in ("MCP_PORT", "PUBLIC_URLS", "IDLE_UNLOAD_MIN", "MIN_FREE_VRAM_GB",
                 "UNLOAD_LOCAL_LLMS", "RENDER_BRIDGE_APP_CONTROL"):
@@ -233,6 +242,18 @@ def exercise(exe, scratch):
             env["FIXTURE_APP_PID"] = str(int(desktop.stdout.readline().strip()))
             until(engine_up, "Engine did not start when the app opened")
             until(lambda: online(mcp_port, "/health"), "Bridge did not start")
+            if tray_regression:
+                for queue in ("busy", "unknown"):
+                    state.write_text(queue)
+                    time.sleep(6)
+                    assert engine_up(), f"Hidden app stopped engine with a {queue} queue"
+                state.write_text("idle")
+                until(lambda: not engine_up(), "The hidden app did not apply the idle stop")
+                result = json.loads(cli("wake").stdout)
+                assert json.loads(result["content"][0]["text"])["comfyui"] == "running"
+                assert len((engine_root / "launches").read_text().splitlines()) == 2
+                print("Hidden app preserved busy and unknown queues, stopped idle, and woke via CLI")
+                return
             for queue in ("busy", "unknown"):
                 state.write_text(queue)
                 time.sleep(6)
@@ -295,9 +316,10 @@ if __name__ == "__main__":
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("exe", type=Path)
         parser.add_argument("scratch", type=Path)
+        parser.add_argument("--tray-regression", action="store_true")
         options = parser.parse_args()
         if os.name != "nt" or sys.prefix == sys.base_prefix:
             parser.error("Run with a Windows virtual environment containing the pinned dependencies")
         sys.path.insert(0, str(SOURCE))
         with TemporaryDirectory(dir=options.scratch.resolve(strict=True)) as directory:
-            exercise(options.exe.resolve(strict=True), Path(directory))
+            exercise(options.exe.resolve(strict=True), Path(directory), options.tray_regression)

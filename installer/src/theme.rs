@@ -364,7 +364,9 @@ pub(crate) fn apply_plugin(ctx: &egui::Context, plugin: Option<ThemePlugin>) {
     let key = egui::Id::new(PLUGIN_FILE);
     let plugin = plugin.map(Arc::new);
     ctx.data_mut(|data| match &plugin {
-        Some(plugin) => data.insert_temp(key, Arc::clone(plugin)),
+        Some(plugin) => {
+            data.insert_temp(key, Arc::clone(plugin));
+        }
         None => data.remove::<Arc<ThemePlugin>>(key),
     });
     for theme in [Theme::Light, Theme::Dark] {

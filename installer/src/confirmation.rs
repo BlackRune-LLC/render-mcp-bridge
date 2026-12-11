@@ -237,7 +237,22 @@ impl Queue {
         }
     }
 
-    pub(crate) fn update(app: &mut Installer, ctx: &egui::Context, hidden: bool) {
+    #[cfg(windows)]
+    pub(crate) fn update_hidden(&mut self, ctx: &egui::Context, tray: Option<&crate::TrayPanel>) {
+        self.remove_unavailable(Instant::now());
+        if let Some(pending) = self.requests.front_mut() {
+            ctx.request_repaint_after(Duration::from_secs(1));
+            if !pending.notified
+                && let (Some(prompt), Some(tray)) = (&pending.prompt, tray)
+            {
+                tray.icon.confirmation_notice(prompt.title);
+                pending.notified = true;
+            }
+            pending.requested_focus = false;
+        }
+    }
+
+    pub(crate) fn update(app: &mut Installer, ctx: &egui::Context) {
         let now = Instant::now();
         let queue = &mut app.confirmations;
         queue.remove_unavailable(now);
@@ -248,18 +263,6 @@ impl Queue {
         let Some(prompt) = &pending.prompt else {
             return;
         };
-        if hidden {
-            #[cfg(windows)]
-            if !pending.notified
-                && let Some(tray) = &app.tray_panel
-            {
-                tray.icon.confirmation_notice(prompt.title);
-                pending.notified = true;
-            }
-            pending.requested_focus = false;
-            return;
-        }
-
         let first_frame = !std::mem::replace(&mut pending.requested_focus, true);
         let countdown = pending.expiry.saturating_duration_since(now).as_secs() + 1;
         let who = pending.reply.agent_name().unwrap_or("an agent");
@@ -273,7 +276,8 @@ impl Queue {
                 .with_clamp_size_to_monitor_size(true)
                 .with_always_on_top()
                 .with_active(true),
-            |ctx, class| {
+            |viewport_ui, class| {
+                let ctx = viewport_ui.ctx();
                 let contents = |ui: &mut egui::Ui| {
                     ui.heading(prompt.title);
                     ui.label(format!("Asked by {who}, through the agent connection"));
@@ -311,7 +315,7 @@ impl Queue {
                     ));
                     (deny, allow)
                 };
-                let (deny, allow, close) = if class == egui::ViewportClass::Embedded {
+                let (deny, allow, close) = if class == egui::ViewportClass::EmbeddedWindow {
                     let dialog = crate::panel_modal(ctx, "agent-confirmation").show(ctx, contents);
                     (dialog.inner.0, dialog.inner.1, dialog.should_close())
                 } else {

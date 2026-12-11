@@ -1172,7 +1172,8 @@ mod tests {
             egui::RawInput {
                 events: vec![egui::Event::AccessKitActionRequest(ActionRequest {
                     action: Action::Click,
-                    target: *target,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: *target,
                     data: None,
                 })],
                 ..Default::default()
@@ -1280,7 +1281,8 @@ mod tests {
             &mut panel,
             vec![egui::Event::AccessKitActionRequest(ActionRequest {
                 action: Action::Click,
-                target: *second,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: *second,
                 data: None,
             })],
         );
@@ -1411,7 +1413,8 @@ mod tests {
                 egui::RawInput {
                     events: vec![egui::Event::AccessKitActionRequest(ActionRequest {
                         action: Action::Click,
-                        target: *target,
+                        target_tree: egui::accesskit::TreeId::ROOT,
+                        target_node: *target,
                         data: None,
                     })],
                     ..Default::default()
