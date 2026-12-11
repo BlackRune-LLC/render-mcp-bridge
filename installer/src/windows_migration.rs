@@ -812,10 +812,12 @@ fn same_folder(left: &Path, right: &Path) -> bool {
                 if same_text(&left, &right)))
 }
 
-/// The one line shown when the migration is skipped.
+/// The one line shown when the migration is skipped. It links the manual
+/// steps in the settings guide for this version.
 pub(crate) fn skip_line(cause: &str) -> String {
     format!(
-        "Render Bridge kept the old app layout. {cause} To finish the move by hand, see \"Finish the move by hand\" in the Render Bridge configuration guide (docs/configuration.md)."
+        "Render Bridge kept the old app layout. {cause} To finish the move by hand, follow \"Finish the move by hand\" at {}#finish-the-move-by-hand",
+        crate::SETTINGS_GUIDE
     )
 }
 
@@ -1403,6 +1405,15 @@ mod tests {
             Path::new(r"C:\Users\Fixture\Desktop"),
             Path::new(r"C:\Users\Fixture\OneDrive\Desktop")
         ));
+    }
+
+    #[test]
+    #[ignore = "reads this computer's shell folder paths"]
+    fn this_computers_shell_folders_are_supported() {
+        // Paths and folder handles only. No shortcut is read.
+        let shell = ShellFolders::current_user().unwrap();
+        assert!(shell.moved.is_empty(), "moved: {:?}", shell.moved);
+        assert_eq!(unsupported_folders(&shell), None);
     }
 
     #[test]

@@ -602,6 +602,11 @@ fn each_point_fails(shape: Shape) {
             "{label}: {:?}",
             outcome.result
         );
+        if failed {
+            // One failure undoes everything and keeps no record: only a
+            // stopped run or a second failure leaves it at prepared.
+            assert_eq!(case.phase(), None, "{label}: {:?}", outcome.result);
+        }
         if skipped {
             let warnings = outcome.result.clone().unwrap().unwrap();
             assert_eq!(warnings.len(), 1, "{label}: {warnings:?}");

@@ -1123,3 +1123,91 @@ fn an_older_setup_over_a_migrated_folder_migrates_again() {
     assert!(startup::matches_existing_link(&start, &app, &args).unwrap());
     assert!(!fixture.monitor.exists());
 }
+
+/// A shell link file built from its documented layout: a header with
+/// `flags`, an optional ID list, and the given extra data blocks.
+fn raw_link(flags: u32, id_list: &[u8], extra: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend(0x4C_u32.to_le_bytes());
+    // CLSID_ShellLink, 00021401-0000-0000-C000-000000000046.
+    bytes.extend([
+        0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x46,
+    ]);
+    bytes.extend(flags.to_le_bytes());
+    bytes.extend([0; 4 + 8 * 3 + 4 + 4]);
+    bytes.extend(1_u32.to_le_bytes());
+    bytes.extend([0; 2 + 2 + 4 + 4]);
+    if !id_list.is_empty() {
+        bytes.extend((id_list.len() as u16).to_le_bytes());
+        bytes.extend(id_list);
+    }
+    bytes.extend(extra);
+    bytes.extend(0_u32.to_le_bytes());
+    bytes
+}
+
+/// A link to This PC, a shell folder with no file target, as Windows keeps
+/// in Start menu and taskbar shortcuts to File Explorer or Control Panel.
+fn namespace_link() -> Vec<u8> {
+    let mut item = vec![0x14, 0x00, 0x1F, 0x50];
+    // CLSID of This PC, 20D04FE0-3AEA-1069-A2D8-08002B30309D.
+    item.extend([
+        0xE0, 0x4F, 0xD0, 0x20, 0xEA, 0x3A, 0x69, 0x10, 0xA2, 0xD8, 0x08, 0x00, 0x2B, 0x30, 0x30,
+        0x9D,
+    ]);
+    item.extend([0, 0]);
+    // HasLinkTargetIDList and IsUnicode.
+    raw_link(0x81, &item, &[])
+}
+
+/// An installer-advertised link: a Windows Installer descriptor and no path.
+fn advertised_link() -> Vec<u8> {
+    let descriptor = "w_1q4G]E-@0!Cm2a9Ff>FixtureFeature>?ePj'n`}!2{2z9?TpO(s";
+    let mut block = Vec::new();
+    block.extend(0x314_u32.to_le_bytes());
+    block.extend(0xA000_0006_u32.to_le_bytes());
+    let mut ansi = descriptor.as_bytes().to_vec();
+    ansi.resize(260, 0);
+    block.extend(ansi);
+    let mut wide: Vec<u8> = descriptor
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    wide.resize(520, 0);
+    block.extend(wide);
+    // HasDarwinID and IsUnicode.
+    raw_link(0x1080, &[], &block)
+}
+
+#[test]
+fn shortcuts_without_a_file_target_do_not_skip_the_migration() {
+    // Windows keeps such links in Start menu folders and taskbar pins.
+    let fixture = linked_fixture("Target-less shortcuts");
+    let tools = fixture
+        .link_path("Programs", "placeholder")
+        .with_file_name("System Tools");
+    fs::create_dir(&tools).unwrap();
+    let kept = [
+        (tools.join("This PC.lnk"), namespace_link()),
+        (tools.join("Advertised.lnk"), advertised_link()),
+        (
+            fixture.link_path("Pinned", "File Explorer.lnk"),
+            namespace_link(),
+        ),
+    ];
+    for (path, bytes) in &kept {
+        fs::write(path, bytes).unwrap();
+        assert!(matches!(
+            startup::read_entry(path).unwrap(),
+            startup::Entry::Link(_)
+        ));
+    }
+    let app = shortcuts::install_current_app(&fixture.data).unwrap();
+    let warnings = fixture.migrate(&app, false, || Ok(())).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(!fixture.monitor.exists());
+    for (path, bytes) in &kept {
+        assert_eq!(&fs::read(path).unwrap(), bytes);
+    }
+}
