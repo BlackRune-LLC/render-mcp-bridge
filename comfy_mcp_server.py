@@ -29,6 +29,7 @@ import uuid
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+from pydantic import StrictBool
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 from setup_render_bridge import (
@@ -5150,11 +5151,61 @@ async def restart_comfyui() -> dict[str, str]:
     return await _control_comfyui(b"R")
 
 
-async def _catalog_request(operation: str, **arguments: Any) -> dict[str, Any]:
+async def _app_json_request(action: bytes, operation: str, **arguments: Any) -> dict[str, Any]:
     encoded = json.dumps({"operation": operation, **arguments}, ensure_ascii=False).encode()
     if len(encoded) > 1024:
-        raise ToolError("Catalog request exceeds the size limit.")
-    return await _app_request(b"C", len(encoded).to_bytes(2, "big") + encoded)
+        raise ToolError("Desktop app request exceeds the size limit.")
+    return await _app_request(action, len(encoded).to_bytes(2, "big") + encoded)
+
+
+async def _catalog_request(operation: str, **arguments: Any) -> dict[str, Any]:
+    return await _app_json_request(b"C", operation, **arguments)
+
+
+async def _preferences_request(operation: str, **arguments: Any) -> dict[str, Any]:
+    return await _app_json_request(b"P", operation, **arguments)
+
+
+@mcp.tool(structured_output=False)
+async def get_app_diagnostics() -> dict[str, Any]:
+    """Read redacted desktop health, including service status and queue counts."""
+    return await _preferences_request("get_app_diagnostics")
+
+
+@mcp.tool(structured_output=False)
+async def get_appearance() -> dict[str, Any]:
+    """Read the desktop app's theme preference."""
+    return await _preferences_request("get_appearance")
+
+
+@mcp.tool(structured_output=False)
+async def set_appearance(theme: Literal["dark", "light", "system"]) -> dict[str, Any]:
+    """Save and apply the desktop app's dark, light, or system theme preference."""
+    return await _preferences_request("set_appearance", theme=theme)
+
+
+@mcp.tool(structured_output=False)
+async def get_start_at_sign_in() -> dict[str, Any]:
+    """Check whether this installation's desktop app starts at Windows sign-in."""
+    return await _preferences_request("get_start_at_sign_in")
+
+
+@mcp.tool(structured_output=False)
+async def set_start_at_sign_in(enabled: StrictBool) -> dict[str, Any]:
+    """Enable or disable this installation's desktop app at Windows sign-in."""
+    return await _preferences_request("set_start_at_sign_in", enabled=enabled)
+
+
+@mcp.tool(structured_output=False)
+async def check_app_update() -> dict[str, Any]:
+    """Check the official stable release metadata for a desktop app update."""
+    return await _preferences_request("check_app_update")
+
+
+@mcp.tool(structured_output=False)
+async def get_storage_folders() -> dict[str, Any]:
+    """Read the desktop installation's configured data, asset, and model folders."""
+    return await _preferences_request("get_storage_folders")
 
 
 @mcp.tool(structured_output=False)

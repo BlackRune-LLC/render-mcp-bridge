@@ -15,6 +15,51 @@ import comfy_mcp_server as bridge
 
 
 class HostControlsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_app_preferences_require_auth_and_validate_before_contacting_app(self):
+        calls = {
+            "get_app_diagnostics": {},
+            "get_appearance": {},
+            "set_appearance": {"theme": "dark"},
+            "get_start_at_sign_in": {},
+            "set_start_at_sign_in": {"enabled": True},
+            "check_app_update": {},
+            "get_storage_folders": {},
+        }
+        invalid = [
+            ("set_appearance", {"theme": "../other"}),
+            ("set_start_at_sign_in", {"enabled": "true"}),
+            ("set_start_at_sign_in", {"enabled": 1}),
+        ]
+        app = bridge.mcp.streamable_http_app(stateless_http=True, host="127.0.0.1")
+        auth = bridge.BearerAuth(app, "fixture-bearer")
+        post_auth = {"Authorization": "Bearer fixture-bearer"}
+        panel = AsyncMock(return_value={"fixture": True})
+        self.enterContext(patch.object(bridge, "_app_request", panel))
+        async with app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=auth),
+            base_url="http://127.0.0.1:8189",
+            headers={"Accept": "application/json, text/event-stream"},
+        ) as client:
+            async def call(name, arguments, headers=None):
+                return await client.post("/mcp", headers=headers, json={
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                })
+
+            for name, arguments in calls.items():
+                for headers in (None, {"Authorization": "Bearer wrong"}):
+                    self.assertEqual((await call(name, arguments, headers)).status_code, 401, name)
+            for name, arguments in invalid:
+                self.assertIn('"isError":true', (await call(name, arguments, post_auth)).text)
+            panel.assert_not_awaited()
+            for name, arguments in calls.items():
+                response = await call(name, arguments, post_auth)
+                self.assertIn("fixture", response.text, name)
+                frame, body = panel.call_args.args
+                self.assertEqual(frame, b"P")
+                self.assertEqual(int.from_bytes(body[:2], "big"), len(body[2:]))
+                self.assertEqual(json.loads(body[2:]), {"operation": name, **arguments})
+
     async def test_catalog_requires_bearer_and_forwards_an_authenticated_request(self):
         key = b"c" * 32
         seen = []

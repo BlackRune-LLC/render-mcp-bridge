@@ -20,6 +20,7 @@ pub(crate) enum Action {
     Stop,
     Restart,
     Catalog(crate::catalog_control::Operation),
+    Preferences(crate::app_preferences::Operation),
 }
 
 pub(crate) struct Request {
@@ -139,7 +140,7 @@ fn authenticate(stream: &mut TcpStream, key: &hmac::Key) -> io::Result<Action> {
     read_before(stream, &mut frame, deadline)?;
     let mut message = Vec::from(nonce);
     message.push(frame[0]);
-    if frame[0] == b'C' {
+    if matches!(frame[0], b'C' | b'P') {
         let mut length = [0_u8; 2];
         read_before(stream, &mut length, deadline)?;
         let size = usize::from(u16::from_be_bytes(length));
@@ -151,9 +152,12 @@ fn authenticate(stream: &mut TcpStream, key: &hmac::Key) -> io::Result<Action> {
         message.resize(body + size, 0);
         read_before(stream, &mut message[body..], deadline)?;
         hmac::verify(key, &message, &frame[1..]).map_err(|_| io::ErrorKind::PermissionDenied)?;
-        return serde_json::from_slice(&message[body..])
-            .map(Action::Catalog)
-            .map_err(io::Error::other);
+        return if frame[0] == b'C' {
+            serde_json::from_slice(&message[body..]).map(Action::Catalog)
+        } else {
+            serde_json::from_slice(&message[body..]).map(Action::Preferences)
+        }
+        .map_err(io::Error::other);
     }
     hmac::verify(key, &message, &frame[1..]).map_err(|_| io::ErrorKind::PermissionDenied)?;
     match frame[0] {
@@ -196,7 +200,7 @@ fn write_reply(mut stream: TcpStream, reply: Value) {
         } else {
             let _ = writeln!(
                 stream,
-                r#"{{"error":"Catalog reply exceeds the size limit."}}"#
+                r#"{{"error":"Desktop app reply exceeds the size limit."}}"#
             );
         }
     }
@@ -207,7 +211,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_proof_covers_the_payload_and_rejects_unknown_fields() {
+    fn json_proofs_cover_the_payload_and_reject_invalid_operations() {
         let (channel, config) = Channel::open(egui::Context::default()).unwrap();
         let secret: Vec<_> = config
             .split_once(':')
@@ -218,7 +222,7 @@ mod tests {
             .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
             .collect();
         let key = hmac::Key::new(hmac::HMAC_SHA256, &secret);
-        let send = |body: &[u8], alter_proof: bool| {
+        let send = |action: &[u8; 1], body: &[u8], alter_proof: bool| {
             let mut stream = TcpStream::connect(channel.address).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
@@ -226,25 +230,31 @@ mod tests {
             let mut nonce = [0; 16];
             stream.read_exact(&mut nonce).unwrap();
             let length = (body.len() as u16).to_be_bytes();
-            let mut message = [nonce.as_slice(), b"C", &length, body].concat();
+            let mut message = [nonce.as_slice(), action, &length, body].concat();
             if alter_proof {
                 *message.last_mut().unwrap() ^= 1;
             }
             let proof = hmac::sign(&key, &message);
             stream
-                .write_all(&[b"C", proof.as_ref(), &length, body].concat())
+                .write_all(&[action, proof.as_ref(), &length, body].concat())
                 .unwrap();
             stream
         };
         let valid = br#"{"operation":"list_model_packs"}"#;
+        let preference = br#"{"operation":"set_appearance","theme":"system"}"#;
         for mut rejected in [
-            send(valid, true),
-            send(br#"{"operation":"download_model_pack","name":"Z-Image Turbo","path":"../outside"}"#, false),
+            send(b"C", valid, true),
+            send(b"C", br#"{"operation":"download_model_pack","name":"Z-Image Turbo","path":"../outside"}"#, false),
+            send(b"P", preference, true),
+            send(b"P", br#"{"operation":"set_appearance","theme":"neon"}"#, false),
+            send(b"P", br#"{"operation":"set_start_at_sign_in","enabled":"true"}"#, false),
+            send(b"P", br#"{"operation":"check_app_update","url":"https://example.invalid"}"#, false),
+            send(b"P", br#"{"operation":"get_storage_folders","path":"../outside"}"#, false),
         ] {
             assert_eq!(rejected.read(&mut [0]).unwrap(), 0);
             assert!(channel.pending().is_none());
         }
-        let client = send(valid, false);
+        let client = send(b"C", valid, false);
         channel
             .receiver
             .recv_timeout(Duration::from_secs(2))
@@ -259,6 +269,20 @@ mod tests {
         assert_eq!(
             serde_json::from_reader::<_, Value>(client).unwrap(),
             json!({"packs": []})
+        );
+        let client = send(b"P", preference, false);
+        channel
+            .receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .dispatch(|action, reply| {
+                use crate::app_preferences::{Operation, Theme};
+                assert_eq!(action, Action::Preferences(Operation::SetAppearance { theme: Theme::System }));
+                reply.send(Ok(json!({"theme": "system"})));
+            });
+        assert_eq!(
+            serde_json::from_reader::<_, Value>(client).unwrap(),
+            json!({"theme": "system"})
         );
     }
 

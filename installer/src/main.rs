@@ -2,6 +2,7 @@
 
 #[cfg(windows)]
 mod app_registration;
+mod app_preferences;
 mod artwork;
 mod asset_folders;
 mod asset_ui;
@@ -284,16 +285,23 @@ impl StartupSetting {
             self.assets.load(&installed.data_dir);
             self.server.reload(&installed.data_dir);
         }
-        match startup::enabled(&self.executable, &self.arguments) {
-            Ok(enabled) => {
-                self.enabled = Some(enabled);
-                self.error = None;
-            }
-            Err(message) => {
-                self.enabled = None;
-                self.error = Some(message);
-            }
+        let _ = self.refresh_startup_enabled();
+    }
+
+    fn refresh_startup_enabled(&mut self) -> Result<bool, String> {
+        let result = startup::enabled(&self.executable, &self.arguments);
+        self.enabled = result.as_ref().ok().copied();
+        self.error = result.as_ref().err().cloned();
+        result
+    }
+
+    fn set_startup_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        let result = startup::set_enabled(&self.executable, &self.arguments, enabled);
+        if result.is_ok() {
+            self.enabled = Some(enabled);
         }
+        self.error = result.as_ref().err().cloned();
+        result
     }
 
     fn show(
@@ -472,15 +480,8 @@ impl StartupSetting {
                     if settings_choice(ui, label, *appearance == preference, 70.0).clicked()
                         && *appearance != preference
                     {
-                        match theme::save(data_dir, preference) {
-                            Ok(()) => {
-                                *appearance = preference;
-                                self.appearance_error = None;
-                                ui.ctx().set_theme(preference);
-                                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
-                            }
-                            Err(error) => self.appearance_error = Some(error),
-                        }
+                        self.appearance_error =
+                            apply_appearance(ui.ctx(), appearance, data_dir, preference).err();
                     }
                 }
             });
@@ -503,13 +504,7 @@ impl StartupSetting {
                 )
                 .changed()
             {
-                match startup::set_enabled(&self.executable, &self.arguments, enabled) {
-                    Ok(()) => {
-                        self.enabled = Some(enabled);
-                        self.error = None;
-                    }
-                    Err(message) => self.error = Some(message),
-                }
+                let _ = self.set_startup_enabled(enabled);
             }
             caption(
                 ui,
@@ -705,6 +700,20 @@ impl StartupSetting {
         })
         .inner
     }
+}
+
+#[cfg(windows)]
+fn apply_appearance(
+    ctx: &egui::Context,
+    appearance: &mut egui::ThemePreference,
+    data_dir: Option<&Path>,
+    preference: egui::ThemePreference,
+) -> Result<(), String> {
+    theme::save(data_dir, preference)?;
+    *appearance = preference;
+    ctx.set_theme(preference);
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -1433,6 +1442,8 @@ struct Installer {
     uninstall: uninstall_ui::UninstallDialog,
     #[cfg(windows)]
     update: update_ui::UpdateDialog,
+    #[cfg(windows)]
+    app_check: Option<thread::JoinHandle<()>>,
 }
 
 struct TrackedServer {
@@ -1527,6 +1538,8 @@ impl Installer {
             uninstall: uninstall_ui::UninstallDialog::default(),
             #[cfg(windows)]
             update: update_ui::UpdateDialog::default(),
+            #[cfg(windows)]
+            app_check: None,
         };
         match mode {
             LaunchMode::Setup(launch) => {
@@ -4016,36 +4029,35 @@ impl Installer {
         ctx: &egui::Context,
         reply: host_control::Reply,
     ) {
-        let installation = (|| {
-            if self.worker.is_some() || self.update_in_progress() {
-                return Err("The desktop app is busy. Try again after it finishes.".into());
-            }
-            let installed = self
-                .controls
-                .as_ref()
-                .and_then(|controls| controls.data_dir.as_deref())
-                .or(self.installation_dir.as_deref())
-                .and_then(setup::existing_install_at)
-                .ok_or("The desktop app has no active installation.")?;
-            let settings = setup::saved_install_settings(&installed)?;
-            if !self
-                .running
-                .as_ref()
-                .is_some_and(|bridge| bridge.matches_installation(&installed, &settings))
-            {
-                return Err(
-                    "The desktop setup changed. Reconnect its Bridge before using the catalog."
-                        .into(),
-                );
-            }
-            Ok((installed, settings))
-        })();
-        match installation {
+        if self.worker.is_some() || self.update_in_progress() {
+            reply.send(Err("The desktop app is busy. Try again after it finishes.".into()));
+            return;
+        }
+        match self.active_control_installation() {
             Ok((installed, settings)) => self
                 .model_manager
                 .handle_catalog(operation, installed, settings, ctx, reply),
             Err(message) => reply.send(Err(message)),
         }
+    }
+
+    fn active_control_installation(&self) -> Result<(Installed, Settings), String> {
+        let installed = self
+            .controls
+            .as_ref()
+            .and_then(|controls| controls.data_dir.as_deref())
+            .or(self.installation_dir.as_deref())
+            .and_then(setup::existing_install_at)
+            .ok_or("The desktop app has no active installation.")?;
+        let settings = setup::saved_install_settings(&installed)?;
+        if !self
+            .running
+            .as_ref()
+            .is_some_and(|bridge| bridge.matches_installation(&installed, &settings))
+        {
+            return Err("The desktop setup changed. Reconnect its Bridge before continuing.".into());
+        }
+        Ok((installed, settings))
     }
 
     fn select_workspace(&mut self, ctx: &egui::Context, tab: WorkspaceTab) {
@@ -4547,6 +4559,14 @@ impl eframe::App for Installer {
                 host_control::Action::Catalog(operation) => {
                     self.handle_catalog_control(operation, ctx, reply)
                 }
+                #[cfg(windows)]
+                host_control::Action::Preferences(operation) => {
+                    self.handle_app_preferences(operation, ctx, reply)
+                }
+                #[cfg(not(windows))]
+                host_control::Action::Preferences(_) => reply.send(Err(
+                    "Desktop app preferences are available on Windows.".into(),
+                )),
                 lifecycle => reply.send(
                     self.handle_host_control(lifecycle)
                         .map(|status| serde_json::json!({"comfyui": status})),
