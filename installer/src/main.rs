@@ -11,6 +11,7 @@ mod attached_mcp;
 mod catalog_control;
 mod cli;
 mod connection;
+mod desktop_actions;
 mod diagnostics;
 mod discovery;
 mod engine_idle;
@@ -1422,6 +1423,7 @@ struct Installer {
     attached_process: Option<TrackedServer>,
     verification: Option<Result<serde_json::Value, String>>,
     first_render: first_render::FirstRender,
+    desktop_actions: desktop_actions::Actions,
     #[cfg(windows)]
     finish_requested: bool,
     verify_claude: bool,
@@ -1576,6 +1578,7 @@ impl Installer {
             attached_process: None,
             verification: None,
             first_render: first_render::FirstRender::default(),
+            desktop_actions: desktop_actions::Actions::default(),
             #[cfg(windows)]
             finish_requested: false,
             #[cfg(windows)]
@@ -4057,7 +4060,8 @@ impl Installer {
         let busy = self.worker.is_some()
             || self.update_in_progress()
             || self.model_manager.downloading()
-            || self.pipelines.submitting_test();
+            || self.pipelines.submitting_test()
+            || self.desktop_actions.busy();
         let Some(server) = self.comfy_process.as_mut() else {
             return;
         };
@@ -4115,7 +4119,9 @@ impl Installer {
         if self.worker.is_some() || self.update_in_progress() {
             return Err("The desktop app is busy. Try again after it finishes.".into());
         }
-        if action != Action::Start && self.pipelines.submitting_test() {
+        if action != Action::Start
+            && (self.pipelines.submitting_test() || self.desktop_actions.busy())
+        {
             return Err(
                 "The desktop app is submitting a workflow test. Wait for the queue to finish."
                     .into(),
@@ -4203,6 +4209,66 @@ impl Installer {
                 .model_manager
                 .handle_catalog(operation, installed, settings, ctx, reply),
             Err(message) => reply.send(Err(message)),
+        }
+    }
+
+    fn handle_desktop_action(
+        &mut self,
+        operation: desktop_actions::Operation,
+        ctx: &egui::Context,
+        reply: host_control::Reply,
+    ) {
+        use desktop_actions::Operation::*;
+        if self.worker.is_some() || self.update_in_progress() {
+            reply.send(Err(
+                "The desktop app is busy. Try again after it finishes.".into()
+            ));
+            return;
+        }
+        let (installed, settings) = match self.active_control_installation() {
+            Ok(active) => active,
+            Err(error) => {
+                reply.send(Err(error));
+                return;
+            }
+        };
+        match operation {
+            PauseModelPack { transfer_id } | ResumeModelPack { transfer_id } => {
+                let control = if matches!(operation, PauseModelPack { .. }) {
+                    catalog_control::Operation::PauseModelPack { transfer_id }
+                } else {
+                    catalog_control::Operation::ResumeModelPack { transfer_id }
+                };
+                self.model_manager
+                    .handle_catalog(control, installed, settings, ctx, reply);
+            }
+            InspectStagedNodePack {} | DiscardStagedNodePack { .. } => {
+                let discard = match &operation {
+                    DiscardStagedNodePack { stage_id } => Some(stage_id.as_str()),
+                    _ => None,
+                };
+                let result =
+                    node_packages::Target::from_installation(&settings.comfy_url, &installed)
+                        .and_then(|target| self.nodes.stage_action(&target, discard));
+                reply.send(result);
+            }
+            FirstRenderChallenge {} => {
+                reply.send(self.first_render.agent_challenge(ctx, &installed))
+            }
+            VerifyFirstRenderReceipt { signed_path } => {
+                self.first_render
+                    .agent_verify(ctx, installed, signed_path, reply)
+            }
+            TestPipeline { .. }
+                if self.pipelines.submitting_test() || self.desktop_actions.busy() =>
+            {
+                reply.send(Err(
+                    "Another desktop copy or workflow action is in progress.".into(),
+                ));
+            }
+            _ => self
+                .desktop_actions
+                .handle(operation, installed, settings, reply),
         }
     }
 
@@ -4729,6 +4795,9 @@ impl eframe::App for Installer {
             request.dispatch(|action, reply| match action {
                 host_control::Action::Catalog(operation) => {
                     self.handle_catalog_control(operation, ctx, reply)
+                }
+                host_control::Action::Desktop(operation) => {
+                    self.handle_desktop_action(operation, ctx, reply)
                 }
                 #[cfg(windows)]
                 host_control::Action::Preferences(operation) => {

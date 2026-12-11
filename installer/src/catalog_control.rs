@@ -46,6 +46,12 @@ pub(crate) enum Operation {
     CancelModelPack {
         transfer_id: u64,
     },
+    PauseModelPack {
+        transfer_id: u64,
+    },
+    ResumeModelPack {
+        transfer_id: u64,
+    },
     ListPipelines,
     ExportPipeline {
         name: String,
@@ -69,6 +75,19 @@ struct Transfer {
     progress: Arc<Mutex<Progress>>,
     result: Receiver<Result<Value, String>>,
     outcome: Option<Result<Value, String>>,
+    action: PackAction,
+    pause: bool,
+    resumable: Arc<Mutex<TransferPlan>>,
+    backend: String,
+    model_root: PathBuf,
+    destination: Option<PathBuf>,
+}
+
+#[derive(Default)]
+struct TransferPlan {
+    targets: Option<Vec<ModelTarget>>,
+    verified: usize,
+    installed: model_download::InstallOutcome,
 }
 
 struct Progress {
@@ -119,6 +138,9 @@ impl Catalog {
                 Some(Err("Model transfer stopped unexpectedly.".into()))
             }
         };
+        if !matches!(&transfer.outcome, Some(Err(error)) if error == model_download::ABORTED) {
+            transfer.pause = false;
+        }
         true
     }
 
@@ -141,12 +163,27 @@ impl Catalog {
             })).collect::<Vec<_>>() })),
             ModelPackStatus { transfer_id } => self.status(&installed.data_dir, transfer_id, false),
             CancelModelPack { transfer_id } => {
+                if let Some(transfer) = self.transfer.as_mut().filter(|transfer| {
+                    transfer.id == transfer_id && transfer.data_dir == installed.data_dir
+                }) {
+                    transfer.pause = false;
+                }
                 self.status(&installed.data_dir, Some(transfer_id), true)
+            }
+            PauseModelPack { transfer_id } => self.pause(&installed.data_dir, transfer_id),
+            ResumeModelPack { transfer_id } => {
+                self.resume(transfer_id, installed, settings, desktop_transfer, ctx)
             }
             DownloadModelPack { ref name }
             | RepairModelPack { ref name }
             | VerifyModelPack { ref name } => pack(name).and_then(|pack| {
-                if desktop_transfer || self.downloading() {
+                if desktop_transfer
+                    || self.downloading()
+                    || self
+                        .transfer
+                        .as_ref()
+                        .is_some_and(|transfer| transfer.pause)
+                {
                     return Err("A model transfer is already in progress.".into());
                 }
                 self.start(
@@ -182,6 +219,59 @@ impl Catalog {
         reply.send(result);
     }
 
+    fn pause(&mut self, data_dir: &Path, id: u64) -> Result<Value, String> {
+        self.update();
+        let transfer = self
+            .transfer
+            .as_mut()
+            .filter(|transfer| transfer.data_dir == data_dir && transfer.id == id)
+            .ok_or("Unknown model transfer ID.")?;
+        if transfer.pause {
+            return Ok(transfer.snapshot());
+        }
+        if transfer.action == PackAction::Verify
+            || transfer.outcome.is_some()
+            || transfer.cancel.load(Ordering::Relaxed)
+        {
+            return Err("Only an active model download or repair can be paused.".into());
+        }
+        transfer.pause = true;
+        transfer.cancel.store(true, Ordering::Relaxed);
+        Ok(transfer.snapshot())
+    }
+
+    fn resume(
+        &mut self,
+        id: u64,
+        installed: Installed,
+        settings: Settings,
+        desktop_transfer: bool,
+        ctx: &egui::Context,
+    ) -> Result<Value, String> {
+        self.update();
+        if desktop_transfer {
+            return Err("Another model transfer is already in progress.".into());
+        }
+        let transfer = self
+            .transfer
+            .as_mut()
+            .filter(|transfer| transfer.data_dir == installed.data_dir && transfer.id == id)
+            .ok_or("Unknown model transfer ID.")?;
+        if !transfer.pause
+            || !matches!(&transfer.outcome, Some(Err(error)) if error == model_download::ABORTED)
+        {
+            return Err("Wait for the transfer to reach paused before resuming.".into());
+        }
+        if transfer.backend != settings.comfy_url
+            || transfer.model_root != Path::new(&settings.comfy_root).join("models")
+            || transfer.destination != model_library::load_destination(&installed.data_dir)
+        {
+            return Err("The active model destination or ComfyUI build changed.".into());
+        }
+        transfer.spawn(pack(transfer.pack)?, settings, ctx)?;
+        Ok(transfer.snapshot())
+    }
+
     fn status(&self, data_dir: &Path, id: Option<u64>, cancel: bool) -> Result<Value, String> {
         let transfer = self.transfer.as_ref().filter(|transfer| {
             transfer.data_dir == data_dir && id.is_none_or(|id| id == transfer.id)
@@ -206,8 +296,8 @@ impl Catalog {
         settings: Settings,
         ctx: &egui::Context,
     ) -> Result<Value, String> {
-        let (sender, result) = mpsc::channel();
-        let transfer = Transfer {
+        let (_sender, result) = mpsc::channel();
+        let mut transfer = Transfer {
             id: self
                 .next_id
                 .checked_add(1)
@@ -222,24 +312,14 @@ impl Catalog {
             })),
             result,
             outcome: None,
+            action,
+            pause: false,
+            resumable: Arc::default(),
+            backend: settings.comfy_url.clone(),
+            model_root: Path::new(&settings.comfy_root).join("models"),
+            destination: model_library::load_destination(&installed.data_dir),
         };
-        let cancel = transfer.cancel.clone();
-        let progress = transfer.progress.clone();
-        let ctx = ctx.clone();
-        thread::Builder::new()
-            .name("agent-model-transfer".into())
-            .spawn(move || {
-                let _ = sender.send(transfer_pack(
-                    pack,
-                    action,
-                    &installed.data_dir,
-                    &settings,
-                    &cancel,
-                    &progress,
-                ));
-                ctx.request_repaint();
-            })
-            .map_err(|_| "Could not start the model transfer.")?;
+        transfer.spawn(pack, settings, ctx)?;
         let reply = transfer.snapshot();
         self.next_id = transfer.id;
         self.transfer = Some(transfer);
@@ -248,6 +328,46 @@ impl Catalog {
 }
 
 impl Transfer {
+    fn spawn(
+        &mut self,
+        pack: &'static Pipeline,
+        settings: Settings,
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
+        let (sender, result) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let progress = self.progress.clone();
+        let data_dir = self.data_dir.clone();
+        let resumable = self.resumable.clone();
+        let destination = self.destination.clone();
+        let action = self.action;
+        let ctx = ctx.clone();
+        thread::Builder::new()
+            .name("agent-model-transfer".into())
+            .spawn(move || {
+                let mut plan = resumable.lock().unwrap();
+                let result = transfer_pack(
+                    pack,
+                    action,
+                    &data_dir,
+                    &settings,
+                    destination.as_deref(),
+                    &worker_cancel,
+                    &progress,
+                    &mut plan,
+                );
+                let _ = sender.send(result);
+                ctx.request_repaint();
+            })
+            .map_err(|_| "Could not start the model transfer.")?;
+        self.cancel = cancel;
+        self.result = result;
+        self.outcome = None;
+        self.pause = false;
+        Ok(())
+    }
+
     fn snapshot(&self) -> Value {
         let progress = self
             .progress
@@ -255,8 +375,12 @@ impl Transfer {
             .unwrap_or_else(|error| error.into_inner());
         let (status, result, error) = match &self.outcome {
             Some(Ok(result)) => ("completed", Some(result), None),
+            Some(Err(error)) if self.pause && error == model_download::ABORTED => {
+                ("paused", None, None)
+            }
             Some(Err(error)) if error == model_download::ABORTED => ("cancelled", None, None),
             Some(Err(error)) => ("failed", None, Some(error)),
+            None if self.pause => ("pausing", None, None),
             None if self.cancel.load(Ordering::Relaxed) => ("cancelling", None, None),
             None => ("running", None, None),
         };
@@ -273,49 +397,11 @@ fn transfer_pack(
     action: PackAction,
     data_dir: &Path,
     settings: &Settings,
+    selected: Option<&Path>,
     cancel: &AtomicBool,
     progress: &Mutex<Progress>,
+    plan: &mut TransferPlan,
 ) -> Result<Value, String> {
-    let inspected = model_library::inspect(&settings.comfy_url);
-    if cancel.load(Ordering::Relaxed) {
-        return Err(model_download::ABORTED.into());
-    }
-    let mut library = inspected?;
-    library.require_registered_folders()?;
-    let selected = model_library::load_destination(data_dir);
-    let root = Path::new(&settings.comfy_root).join("models");
-    let mut targets = Vec::new();
-    let mut missing = Vec::new();
-    for file in pack.files {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(model_download::ABORTED.into());
-        }
-        if !library.reports_category(file) {
-            return Err(format!(
-                "ComfyUI did not report the model category for {}.",
-                file.filename
-            ));
-        }
-        let path = if action != PackAction::Download {
-            if !library.has(file) {
-                missing.push(file.filename);
-                continue;
-            }
-            library
-                .installed_path(selected.as_deref(), &root, file)?
-                .ok_or_else(|| {
-                    format!("Could not locate {} in a registered folder.", file.filename)
-                })?
-        } else {
-            if library.has(file) {
-                continue;
-            }
-            library
-                .destination(selected.as_deref(), &root, file)?
-                .join(file.filename)
-        };
-        targets.push(ModelTarget::new(file.clone(), path));
-    }
     let update = |phase, bytes, total| {
         *progress.lock().unwrap_or_else(|error| error.into_inner()) = Progress {
             phase,
@@ -323,22 +409,69 @@ fn transfer_pack(
             total,
         };
     };
-    let mut verified = 0;
-    if action != PackAction::Download {
-        let report = model_download::verify(&targets, cancel, |done, total| {
-            update("verifying", done, total)
-        })?;
-        if action == PackAction::Verify {
-            return Ok(verification_summary(report, &missing));
+    if plan.targets.is_none() {
+        let inspected = model_library::inspect(&settings.comfy_url);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(model_download::ABORTED.into());
         }
-        verified = report.verified;
-        targets = report.repair;
+        let mut library = inspected?;
+        library.require_registered_folders()?;
+        if model_library::load_destination(data_dir).as_deref() != selected {
+            return Err("The configured model destination changed.".into());
+        }
+        let root = Path::new(&settings.comfy_root).join("models");
+        let mut targets = Vec::new();
+        let mut missing = Vec::new();
+        for file in pack.files {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(model_download::ABORTED.into());
+            }
+            if !library.reports_category(file) {
+                return Err(format!(
+                    "ComfyUI did not report the model category for {}.",
+                    file.filename
+                ));
+            }
+            let path = if action != PackAction::Download {
+                if !library.has(file) {
+                    missing.push(file.filename);
+                    continue;
+                }
+                library
+                    .installed_path(selected, &root, file)?
+                    .ok_or_else(|| {
+                        format!("Could not locate {} in a registered folder.", file.filename)
+                    })?
+            } else {
+                if library.has(file) {
+                    continue;
+                }
+                library
+                    .destination(selected, &root, file)?
+                    .join(file.filename)
+            };
+            targets.push(ModelTarget::new(file.clone(), path));
+        }
+        if action != PackAction::Download {
+            let report = model_download::verify(&targets, cancel, |done, total| {
+                update("verifying", done, total)
+            })?;
+            if action == PackAction::Verify {
+                return Ok(verification_summary(report, &missing));
+            }
+            plan.verified = report.verified;
+            targets = report.repair;
+        }
+        plan.targets = Some(targets);
     }
-    let result = model_download::install(&targets, cancel, |done, total| {
-        update("downloading", done, total)
-    })?;
+    model_download::install_into(
+        plan.targets.as_deref().unwrap(),
+        cancel,
+        |done, total| update("downloading", done, total),
+        &mut plan.installed,
+    )?;
     Ok(
-        json!({"files_saved": result.files, "files_verified": verified, "backups_kept": result.backups.len()}),
+        json!({"files_saved": plan.installed.files, "files_verified": plan.verified, "backups_kept": plan.installed.backups.len()}),
     )
 }
 
@@ -503,8 +636,10 @@ mod tests {
                 comfy_url: format!("http://{address}"),
                 ..Settings::default()
             },
+            None,
             &AtomicBool::new(false),
             &progress,
+            &mut TransferPlan::default(),
         )
         .unwrap();
         fixture.join().unwrap();
@@ -570,6 +705,12 @@ mod tests {
                 })),
                 result,
                 outcome: None,
+                action: PackAction::Download,
+                pause: false,
+                resumable: Arc::default(),
+                backend: String::new(),
+                model_root: PathBuf::new(),
+                destination: None,
             }),
             ..Catalog::default()
         };
@@ -591,5 +732,83 @@ mod tests {
             "cancelled"
         );
         assert!(!catalog.downloading());
+    }
+
+    #[test]
+    fn resumes_the_same_paused_transfer_with_its_original_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let installed = Installed {
+            data_dir: dir.path().to_owned(),
+            app_dir: dir.path().join("app"),
+            token_path: dir.path().join("token"),
+            pause_flag: dir.path().join("pause"),
+            attach_only: false,
+            mcp_url: "http://127.0.0.1:8191/mcp".into(),
+            start_command: String::new(),
+            warnings: Vec::new(),
+        };
+        let settings = Settings {
+            comfy_root: dir.path().display().to_string(),
+            comfy_url: "http://127.0.0.1:9".into(),
+            ..Settings::default()
+        };
+        let (sender, result) = mpsc::channel();
+        let mut catalog = Catalog {
+            next_id: 1,
+            transfer: Some(Transfer {
+                id: 1,
+                data_dir: installed.data_dir.clone(),
+                pack: "Z-Image Turbo",
+                cancel: Arc::default(),
+                progress: Arc::new(Mutex::new(Progress {
+                    phase: "downloading",
+                    bytes: 42,
+                    total: 100,
+                })),
+                result,
+                outcome: None,
+                action: PackAction::Download,
+                pause: false,
+                resumable: Arc::new(Mutex::new(TransferPlan {
+                    targets: Some(Vec::new()),
+                    verified: 2,
+                    ..TransferPlan::default()
+                })),
+                backend: settings.comfy_url.clone(),
+                model_root: dir.path().join("models"),
+                destination: None,
+            }),
+            ..Catalog::default()
+        };
+        let ctx = egui::Context::default();
+        assert!(catalog.pause(dir.path(), 2).is_err());
+        assert_eq!(catalog.pause(dir.path(), 1).unwrap()["status"], "pausing");
+        assert!(
+            catalog
+                .resume(1, installed.clone(), settings.clone(), false, &ctx)
+                .is_err()
+        );
+        sender.send(Err(model_download::ABORTED.into())).unwrap();
+        assert!(catalog.update());
+        assert_eq!(
+            catalog.status(dir.path(), Some(1), false).unwrap()["status"],
+            "paused"
+        );
+        let mut changed = settings.clone();
+        changed.comfy_root.push_str("-other");
+        assert!(
+            catalog
+                .resume(1, installed.clone(), changed, false, &ctx)
+                .is_err()
+        );
+        let reply = catalog.resume(1, installed, settings, false, &ctx).unwrap();
+        assert_eq!(reply["transfer_id"], 1);
+        let transfer = catalog.transfer.unwrap();
+        let result = transfer
+            .result
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["files_verified"], 2);
     }
 }

@@ -49,7 +49,7 @@ class CliTests(unittest.TestCase):
         def desktop_reply(_action, body=b"", **_options):
             if _action == b"S":
                 return {"comfyui": "starting"}
-            request = json.loads(body[2:])
+            request = json.loads(body[4:] if _action == b"G" else body[2:])
             if "theme" in request and isinstance(request["theme"], dict):
                 request["theme"] = dict(sorted(request["theme"].items()))
             return {"fixture": request}
@@ -152,6 +152,32 @@ class CliTests(unittest.TestCase):
         self.failure(self.cli("list"), "missing or unreadable")
         self.failure(self.cli("call", "export_setup_config"), "missing or unreadable")
         self.assertFalse(self.token_path.exists())
+
+    def test_desktop_actions_through_live_authenticated_cli(self):
+        workflow = {"1": {"class_type": "Fixture", "inputs": {}}}
+        for name, arguments in {
+            "copy_finished_assets": {"destination": "library"},
+            "asset_copy_status": {"copy_id": 1},
+            "pause_model_pack": {"transfer_id": 1},
+            "resume_model_pack": {"transfer_id": 1},
+            "inspect_staged_node_pack": {},
+            "discard_staged_node_pack": {"stage_id": "fixture"},
+            "open_pipeline": {"name": "Fixture"},
+            "validate_pipeline_draft": {"workflow": workflow},
+            "save_pipeline": {"name": "Fixture", "workflow": workflow},
+            "validate_builtin_pipeline": {"variant": "distilled"},
+            "save_builtin_pipeline_revision": {"variant": "distilled"},
+            "test_pipeline": {"name": "Fixture", "revision": "f" * 64},
+            "pipeline_test_status": {"job_id": "fixture-job"},
+            "first_render_challenge": {},
+            "verify_first_render_receipt": {"signed_path": "/files/fixture.png"},
+        }.items():
+            with self.subTest(tool=name):
+                result = self.success(self.cli("call", name, "--stdin", input=json.dumps(arguments)))
+                request = json.loads(result["content"][0]["text"])["fixture"]
+                self.assertEqual(request.pop("operation"), name)
+                for field, value in arguments.items():
+                    self.assertEqual(request[field], value)
 
     def test_wake_waits_for_comfyui_through_the_authenticated_mcp_tool(self):
         result = self.success(self.cli("wake"))

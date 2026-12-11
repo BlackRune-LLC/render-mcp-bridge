@@ -131,8 +131,19 @@ pub struct InstallOutcome {
 pub fn install(
     targets: &[Target],
     cancelled: &AtomicBool,
-    mut on_progress: impl FnMut(u64, u64),
+    on_progress: impl FnMut(u64, u64),
 ) -> Result<InstallOutcome, String> {
+    let mut outcome = InstallOutcome::default();
+    install_into(targets, cancelled, on_progress, &mut outcome)?;
+    Ok(outcome)
+}
+
+pub(crate) fn install_into(
+    targets: &[Target],
+    cancelled: &AtomicBool,
+    mut on_progress: impl FnMut(u64, u64),
+    outcome: &mut InstallOutcome,
+) -> Result<(), String> {
     check_cancel(cancelled)?;
     let mut pending = Vec::new();
     let mut total = 0_u64;
@@ -178,7 +189,6 @@ pub fn install(
         .timeout_per_read(Some(Duration::from_secs(15)))
         .build()
         .into();
-    let mut outcome = InstallOutcome::default();
     let mut finished = 0;
     let mut next_update = Instant::now();
     for entry in pending {
@@ -230,7 +240,7 @@ pub fn install(
         finished += entry.target.file.size;
         on_progress(finished, total);
     }
-    Ok(outcome)
+    Ok(())
 }
 
 struct Pending<'a> {
@@ -631,17 +641,18 @@ fn request_file(
                 request
             }
         };
-        let mut response = request().call().map_err(|_| DOWNLOAD_ERROR)?;
+        let response = request().call();
+        check_cancel(cancelled)?;
+        let mut response = response.map_err(|_| DOWNLOAD_ERROR)?;
         if hop == 0
             && matches!(response.status().as_u16(), 401 | 403)
             && let Some(header) = auth_header()
         {
             drop(response);
             check_cancel(cancelled)?;
-            response = request()
-                .header("Authorization", header)
-                .call()
-                .map_err(|_| DOWNLOAD_ERROR)?;
+            let authenticated = request().header("Authorization", header).call();
+            check_cancel(cancelled)?;
+            response = authenticated.map_err(|_| DOWNLOAD_ERROR)?;
         }
         match response.status().as_u16() {
             status @ (200 | 206) => {
@@ -782,7 +793,9 @@ fn write_partial(
     let mut buffer = [0; 64 * 1024];
     loop {
         check_cancel(cancelled)?;
-        let count = reader.read(&mut buffer).map_err(|_| INTERRUPTED)?;
+        let read = reader.read(&mut buffer);
+        check_cancel(cancelled)?;
+        let count = read.map_err(|_| INTERRUPTED)?;
         if count == 0 {
             break;
         }

@@ -605,6 +605,20 @@ struct ManagementPanel {
     message: Option<(bool, String)>,
 }
 
+impl NodePanel {
+    pub(crate) fn stage_action(
+        &mut self,
+        target: &Target,
+        discard: Option<&str>,
+    ) -> Result<Value, String> {
+        let result = StagedPack::action(&mut self.management.staged, target, discard);
+        if self.management.staged.is_none() {
+            self.management.trusted = false;
+        }
+        result
+    }
+}
+
 enum ManagementResult {
     Inventory(Vec<ManagedPack>),
     Reviewed(StagedPack),

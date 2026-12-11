@@ -21,6 +21,7 @@ pub(crate) enum Action {
     Restart,
     Status,
     Catalog(crate::catalog_control::Operation),
+    Desktop(crate::desktop_actions::Operation),
     Preferences(crate::app_preferences::Operation),
 }
 
@@ -171,23 +172,28 @@ fn authenticate(stream: &mut TcpStream, key: &hmac::Key) -> io::Result<Action> {
     read_before(stream, &mut frame, deadline)?;
     let mut message = Vec::from(nonce);
     message.push(frame[0]);
-    if matches!(frame[0], b'C' | b'P') {
-        let mut length = [0_u8; 2];
-        read_before(stream, &mut length, deadline)?;
-        let size = usize::from(u16::from_be_bytes(length));
-        let limit = if frame[0] == b'P' { 20 * 1024 } else { 1024 };
+    if matches!(frame[0], b'C' | b'P' | b'G') {
+        let mut length = [0_u8; 4];
+        let offset = if frame[0] == b'G' { 0 } else { 2 };
+        read_before(stream, &mut length[offset..], deadline)?;
+        let size = u32::from_be_bytes(length) as usize;
+        let limit = match frame[0] {
+            b'G' => crate::workflow_editor::MAX_WORKFLOW_BYTES as usize + 8192,
+            b'P' => 20 * 1024,
+            _ => 1024,
+        };
         if size > limit {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        message.extend_from_slice(&length);
+        message.extend_from_slice(&length[offset..]);
         let body = message.len();
         message.resize(body + size, 0);
         read_before(stream, &mut message[body..], deadline)?;
         hmac::verify(key, &message, &frame[1..]).map_err(|_| io::ErrorKind::PermissionDenied)?;
-        return if frame[0] == b'C' {
-            serde_json::from_slice(&message[body..]).map(Action::Catalog)
-        } else {
-            serde_json::from_slice(&message[body..]).map(Action::Preferences)
+        return match frame[0] {
+            b'C' => serde_json::from_slice(&message[body..]).map(Action::Catalog),
+            b'G' => serde_json::from_slice(&message[body..]).map(Action::Desktop),
+            _ => serde_json::from_slice(&message[body..]).map(Action::Preferences),
         }
         .map_err(io::Error::other);
     }
@@ -320,14 +326,19 @@ mod tests {
                 .unwrap();
             let mut nonce = [0; 16];
             stream.read_exact(&mut nonce).unwrap();
-            let length = (body.len() as u16).to_be_bytes();
-            let mut message = [nonce.as_slice(), action, &length, body].concat();
+            let length = (body.len() as u32).to_be_bytes();
+            let length = if action == b"G" {
+                &length[..]
+            } else {
+                &length[2..]
+            };
+            let mut message = [nonce.as_slice(), action, length, body].concat();
             if alter_proof {
                 *message.last_mut().unwrap() ^= 1;
             }
             let proof = hmac::sign(&key, &message);
             stream
-                .write_all(&[action, proof.as_ref(), &length, body].concat())
+                .write_all(&[action, proof.as_ref(), length, body].concat())
                 .unwrap();
             stream
         };
@@ -346,10 +357,33 @@ mod tests {
             send(b"P", br#"{"operation":"get_network_state","active_address":"http://fixture:secret@localhost","network_listening":true,"public_urls_overridden":true}"#, false),
             send(b"C", br#"{"operation":"verify_model_pack","name":"Fixture","repair":true}"#, false),
             send(b"C", br#"{"operation":"list_installed_models","offset":-5}"#, false),
+            send(b"G", br#"{"operation":"open_pipeline","name":"Fixture"}"#, true),
+            send(b"G", br#"{"operation":"copy_finished_assets","destination":"library","path":"../outside"}"#, false),
+            send(b"G", br#"{"operation":"test_pipeline","name":"Fixture","revision":"abc","url":"https://example.invalid"}"#, false),
         ] {
             assert_eq!(rejected.read(&mut [0]).unwrap(), 0);
             assert!(channel.pending().is_none());
         }
+        let mut body = br#"{"operation":"open_pipeline","name":"Fixture"}"#.to_vec();
+        body.resize(70_000, b' ');
+        let client = send(b"G", &body, false);
+        channel
+            .receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .dispatch(|action, reply| {
+                assert_eq!(
+                    action,
+                    Action::Desktop(crate::desktop_actions::Operation::OpenPipeline {
+                        name: "Fixture".into()
+                    })
+                );
+                reply.send(Ok(json!({"name": "Fixture"})));
+            });
+        assert_eq!(
+            serde_json::from_reader::<_, Value>(client).unwrap(),
+            json!({"name": "Fixture"})
+        );
         let client = send(b"C", valid, false);
         channel
             .receiver

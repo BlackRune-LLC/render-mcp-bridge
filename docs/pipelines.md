@@ -215,3 +215,12 @@ Pixal3D and TRELLIS.2 produce textured GLBs. The optional Hunyuan 3D 2.1 path us
 2. Use **Export (API)** in ComfyUI. The result should be an object keyed by node ID, with `class_type` and `inputs` for each node.
 3. If the graph uses local images and your agent is on another machine, use `upload_link` to stage them on the Render Bridge host. Use the returned filenames and subfolders in the graph inputs.
 4. Ask your agent to pass the API graph object to `run_workflow`. It can return links to saved images, videos, or models reported by the workflow. Use `start_job` and `get_job` if the workflow will take a while.
+
+### Edit and test a saved workflow from an agent
+
+1. Call `open_pipeline` for an existing name, or begin with ComfyUI API JSON. Save copies of intermediate drafts on the client if you need an undo history.
+2. Edit the draft, including the model inputs on compatible loaders. Call `validate_pipeline_draft` while the configured engine is running. Fix the reported graph and dependency issues.
+3. Call `save_pipeline` with the new graph. To update an existing pipeline, pass the revision from `open_pipeline`. If the saved pipeline changed, reopen it or save under another name.
+4. To run a guarded image test, call `test_pipeline` with the saved name and returned revision. With Images mode on, the app checks local node types, dependencies and the idle queue before sending the saved graph. Call `pipeline_test_status` with its job ID to retrieve results. Test workflows use supported built-in image nodes. LoadImage takes a filename from the input root and SaveImage takes a filename prefix. Model selectors must match values reported by ComfyUI.
+
+For Wan Animate 2 presets, call `validate_builtin_pipeline` and `save_builtin_pipeline_revision` with the chosen variant and typed options. Supported options are `source` (`input` or `output`), `fps` (1 to 120), `size` (320 to 832), and `preview` (boolean). Export the numbered revision with `export_pipeline` to retrieve the corresponding `animate_from_clip` arguments.
