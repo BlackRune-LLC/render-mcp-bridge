@@ -33,6 +33,7 @@ pub(crate) struct Request {
 pub(crate) struct Reply {
     stream: TcpStream,
     received: Instant,
+    agent_name: Option<String>,
 }
 
 impl Request {
@@ -48,6 +49,19 @@ impl Request {
 }
 
 impl Reply {
+    pub(crate) fn agent_name(&self) -> Option<&str> {
+        self.agent_name.as_deref()
+    }
+
+    pub(crate) fn waiting(&self) -> bool {
+        if self.stream.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let result = self.stream.peek(&mut [0]);
+        self.stream.set_nonblocking(false).is_ok()
+            && matches!(result, Err(error) if error.kind() == io::ErrorKind::WouldBlock)
+    }
+
     pub(crate) fn send(self, result: Result<Value, String>) {
         let reply = match result {
             Ok(value) => value,
@@ -116,7 +130,7 @@ impl Channel {
                     if shutdown.load(Ordering::Acquire) {
                         break;
                     }
-                    let Ok(action) = authenticate(&mut stream, &key) else {
+                    let Ok((action, agent_name)) = authenticate(&mut stream, &key) else {
                         continue;
                     };
                     let request = Request {
@@ -124,6 +138,7 @@ impl Channel {
                         reply: Reply {
                             stream,
                             received: Instant::now(),
+                            agent_name,
                         },
                     };
                     match sender.try_send(request) {
@@ -161,7 +176,39 @@ impl Drop for Channel {
     }
 }
 
-fn authenticate(stream: &mut TcpStream, key: &hmac::Key) -> io::Result<Action> {
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamedRequest<T> {
+    agent_name: String,
+    request: T,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Payload<T> {
+    Named(NamedRequest<T>),
+    Plain(T),
+}
+
+fn parse_request<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    action: impl FnOnce(T) -> Action,
+) -> io::Result<(Action, Option<String>)> {
+    let (request, name) = match serde_json::from_slice(bytes).map_err(io::Error::other)? {
+        Payload::Named(named) => (named.request, Some(named.agent_name)),
+        Payload::Plain(request) => (request, None),
+    };
+    let name = name.filter(|name| {
+        !name.trim().is_empty()
+            && name.len() <= 160
+            && name.chars().all(|ch| {
+                !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+    });
+    Ok((action(request), name))
+}
+
+fn authenticate(stream: &mut TcpStream, key: &hmac::Key) -> io::Result<(Action, Option<String>)> {
     let nonce = rand::generate::<[u8; 16]>(&rand::SystemRandom::new())
         .map_err(|_| io::Error::other("Could not generate a control challenge"))?
         .expose();
@@ -191,18 +238,17 @@ fn authenticate(stream: &mut TcpStream, key: &hmac::Key) -> io::Result<Action> {
         read_before(stream, &mut message[body..], deadline)?;
         hmac::verify(key, &message, &frame[1..]).map_err(|_| io::ErrorKind::PermissionDenied)?;
         return match frame[0] {
-            b'C' => serde_json::from_slice(&message[body..]).map(Action::Catalog),
-            b'G' => serde_json::from_slice(&message[body..]).map(Action::Desktop),
-            _ => serde_json::from_slice(&message[body..]).map(Action::Preferences),
-        }
-        .map_err(io::Error::other);
+            b'C' => parse_request(&message[body..], Action::Catalog),
+            b'G' => parse_request(&message[body..], Action::Desktop),
+            _ => parse_request(&message[body..], Action::Preferences),
+        };
     }
     hmac::verify(key, &message, &frame[1..]).map_err(|_| io::ErrorKind::PermissionDenied)?;
     match frame[0] {
-        b'S' => Ok(Action::Start),
-        b'T' => Ok(Action::Stop),
-        b'R' => Ok(Action::Restart),
-        b'Q' => Ok(Action::Status),
+        b'S' => Ok((Action::Start, None)),
+        b'T' => Ok((Action::Stop, None)),
+        b'R' => Ok((Action::Restart, None)),
+        b'Q' => Ok((Action::Status, None)),
         _ => Err(io::ErrorKind::InvalidData.into()),
     }
 }
@@ -246,8 +292,47 @@ fn write_reply(mut stream: TcpStream, reply: Value) {
 }
 
 #[cfg(test)]
+pub(crate) fn reply_fixture() -> (Reply, TcpStream) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let (stream, _) = listener.accept().unwrap();
+    (
+        Reply {
+            stream,
+            received: Instant::now(),
+            agent_name: None,
+        },
+        client,
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_connection_name_is_attribution_only_and_values_stay_strict() {
+        let parse = |body: &[u8]| parse_request(body, Action::Preferences);
+        let body = br#"{"agent_name":"Fixture client","request":{"operation":"set_start_at_sign_in","enabled":true}}"#;
+        let (action, name) = parse(body).unwrap();
+        assert_eq!(name.as_deref(), Some("Fixture client"));
+        assert_eq!(
+            action,
+            Action::Preferences(crate::app_preferences::Operation::SetStartAtSignIn {
+                enabled: true
+            })
+        );
+        for bad in [
+            br#"{"operation":"set_start_at_sign_in","enabled":true,"enabled":false}"#.as_slice(),
+            br#"{"operation":"approve_confirmation","approved":true}"#,
+            br#"{"agent_name":"Fixture","request":{"operation":"set_start_at_sign_in","enabled":true},"approved":true}"#,
+        ] {
+            assert!(parse(bad).is_err());
+        }
+    }
 
     #[cfg(windows)]
     #[test]

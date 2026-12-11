@@ -114,13 +114,19 @@ impl Library {
     }
 
     pub fn has(&self, file: &ModelFile) -> bool {
-        model_category(file)
-            .and_then(|category| self.files.get(category))
-            .is_some_and(|names| {
-                names
-                    .iter()
-                    .any(|name| name.rsplit(['/', '\\']).next() == Some(file.filename))
-            })
+        model_category(file).is_some_and(|category| self.has_filename(category, file.filename))
+    }
+
+    pub(crate) fn has_filename(&self, category: &str, filename: &str) -> bool {
+        self.files.get(category).is_some_and(|names| {
+            names
+                .iter()
+                .any(|name| name.rsplit(['/', '\\']).next() == Some(filename))
+        })
+    }
+
+    pub(crate) fn has_category(&self, category: &str) -> bool {
+        self.files.contains_key(category)
     }
 
     pub fn paths_reported(&self) -> bool {
@@ -135,6 +141,15 @@ impl Library {
     ) -> Result<PathBuf, String> {
         let category =
             model_category(file).ok_or("This download has an invalid model category.")?;
+        self.destination_in_category(requested, fallback, category)
+    }
+
+    pub(crate) fn destination_in_category(
+        &self,
+        requested: Option<&Path>,
+        fallback: &Path,
+        category: &str,
+    ) -> Result<PathBuf, String> {
         let Some(paths) = self.category_paths(category) else {
             return category_location(&requested.unwrap_or(fallback).join(category))
                 .ok_or_else(|| "Choose the model folder used by this ComfyUI build.".into());
