@@ -54,6 +54,12 @@ pub(crate) fn window_error() {
     record("window_error", None);
 }
 
+pub(crate) fn server_lifecycle(event: &'static str) {
+    if let Some(directory) = directory() {
+        let _ = write_named_report(&directory, "server-lifecycle.json", event, None);
+    }
+}
+
 fn record(event: &'static str, origin: Option<(&str, u32)>) {
     if let Some(directory) = directory() {
         let _ = write_report(&directory, event, origin);
@@ -62,6 +68,15 @@ fn record(event: &'static str, origin: Option<(&str, u32)>) {
 
 fn write_report(
     directory: &Path,
+    event: &'static str,
+    origin: Option<(&str, u32)>,
+) -> io::Result<()> {
+    write_named_report(directory, "desktop.json", event, origin)
+}
+
+fn write_named_report(
+    directory: &Path,
+    filename: &str,
     event: &'static str,
     origin: Option<(&str, u32)>,
 ) -> io::Result<()> {
@@ -97,7 +112,7 @@ fn write_report(
         setup::create_private_dir(folder)?;
         asset_folders::check_directory(folder)?;
     }
-    setup::atomic_write(&directory.join("desktop.json"), &data)
+    setup::atomic_write(&directory.join(filename), &data)
 }
 
 #[cfg(test)]

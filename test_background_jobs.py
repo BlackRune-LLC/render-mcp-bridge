@@ -208,6 +208,35 @@ class ModelLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(str(server.COMFY_DIRS["output"]), proof.text)
         self.assertNotIn(key, proof.text)
 
+    async def test_loopback_health_checks_jobs_and_in_flight_mcp_requests(self):
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def pending_request(_scope, receive, send):
+            started.set()
+            await finish.wait()
+            await server.PlainTextResponse("done")(_scope, receive, send)
+
+        app = server.BearerAuth(pending_request, "fixture")
+        local = httpx.ASGITransport(app)
+        remote = httpx.ASGITransport(app, client=("192.0.2.1", 1234))
+        with patch.object(server, "comfy_up", AsyncMock(return_value=True)), patch.object(server, "_jobs", {}):
+            async with (
+                httpx.AsyncClient(transport=local, base_url="http://127.0.0.1") as panel,
+                httpx.AsyncClient(transport=remote, base_url="http://127.0.0.1") as agent,
+            ):
+                request = asyncio.create_task(agent.post("/mcp", headers={"Authorization": "Bearer fixture"}))
+                try:
+                    await asyncio.wait_for(started.wait(), 2)
+                    self.assertIs((await panel.get("/health")).json()["jobs_active"], True)
+                    self.assertNotIn("jobs_active", (await agent.get("/health")).json())
+                finally:
+                    finish.set()
+                    await request
+                self.assertIs((await panel.get("/health")).json()["jobs_active"], False)
+                server._jobs["fixture"] = {"status": "running"}
+                self.assertIs((await panel.get("/health")).json()["jobs_active"], True)
+
     async def test_pending_jobs_or_unknown_queue_never_trigger_idle_unload(self):
         for queue in [response(queue_running=[], queue_pending=[{}]), response(state="unknown")]:
             with self.subTest(queue=queue.json()):
