@@ -14,28 +14,40 @@ use std::time::{Duration, Instant};
 
 pub(crate) const CONTROL_ENV: &str = "RENDER_BRIDGE_APP_CONTROL";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Action {
     Start,
     Stop,
     Restart,
+    Catalog(crate::catalog_control::Operation),
 }
 
 pub(crate) struct Request {
-    pub(crate) action: Action,
+    action: Action,
+    reply: Reply,
+}
+
+pub(crate) struct Reply {
     stream: TcpStream,
     received: Instant,
 }
 
 impl Request {
-    pub(crate) fn respond(self, run: impl FnOnce(Action) -> Result<&'static str, String>) {
-        let result = if self.received.elapsed() < Duration::from_secs(2) {
-            run(self.action)
+    pub(crate) fn dispatch(self, run: impl FnOnce(Action, Reply)) {
+        if self.reply.received.elapsed() < Duration::from_secs(2) {
+            run(self.action, self.reply);
         } else {
-            Err("The desktop app did not accept the request in time.".into())
-        };
+            self.reply.send(Err(
+                "The desktop app did not accept the request in time.".into()
+            ));
+        }
+    }
+}
+
+impl Reply {
+    pub(crate) fn send(self, result: Result<Value, String>) {
         let reply = match result {
-            Ok(status) => json!({ "comfyui": status }),
+            Ok(value) => value,
             Err(message) => json!({ "error": message }),
         };
         write_reply(self.stream, reply);
@@ -78,13 +90,15 @@ impl Channel {
                     };
                     let request = Request {
                         action,
-                        stream,
-                        received: Instant::now(),
+                        reply: Reply {
+                            stream,
+                            received: Instant::now(),
+                        },
                     };
                     match sender.try_send(request) {
                         Ok(()) => ctx.request_repaint(),
                         Err(mpsc::TrySendError::Full(request)) => write_reply(
-                            request.stream,
+                            request.reply.stream,
                             json!({ "error": "The desktop app is handling another request." }),
                         ),
                         Err(mpsc::TrySendError::Disconnected(_)) => break,
@@ -120,9 +134,41 @@ fn authenticate(stream: &mut TcpStream, key: &hmac::Key) -> io::Result<Action> {
         .expose();
     stream.set_write_timeout(Some(Duration::from_millis(250)))?;
     stream.write_all(&nonce)?;
-    let mut frame = [0_u8; 33];
     let deadline = Instant::now() + Duration::from_millis(500);
-    let mut remaining = frame.as_mut_slice();
+    let mut frame = [0_u8; 33];
+    read_before(stream, &mut frame, deadline)?;
+    let mut message = Vec::from(nonce);
+    message.push(frame[0]);
+    if frame[0] == b'C' {
+        let mut length = [0_u8; 2];
+        read_before(stream, &mut length, deadline)?;
+        let size = usize::from(u16::from_be_bytes(length));
+        if size > 1024 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        message.extend_from_slice(&length);
+        let body = message.len();
+        message.resize(body + size, 0);
+        read_before(stream, &mut message[body..], deadline)?;
+        hmac::verify(key, &message, &frame[1..]).map_err(|_| io::ErrorKind::PermissionDenied)?;
+        return serde_json::from_slice(&message[body..])
+            .map(Action::Catalog)
+            .map_err(io::Error::other);
+    }
+    hmac::verify(key, &message, &frame[1..]).map_err(|_| io::ErrorKind::PermissionDenied)?;
+    match frame[0] {
+        b'S' => Ok(Action::Start),
+        b'T' => Ok(Action::Stop),
+        b'R' => Ok(Action::Restart),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
+fn read_before(
+    stream: &mut TcpStream,
+    mut remaining: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
     while !remaining.is_empty() {
         let timeout = deadline.saturating_duration_since(Instant::now());
         if timeout.is_zero() {
@@ -135,30 +181,86 @@ fn authenticate(stream: &mut TcpStream, key: &hmac::Key) -> io::Result<Action> {
         }
         remaining = &mut remaining[read..];
     }
-    let mut message = [0_u8; 17];
-    message[..16].copy_from_slice(&nonce);
-    message[16] = frame[0];
-    hmac::verify(key, &message, &frame[1..]).map_err(|_| io::ErrorKind::PermissionDenied)?;
-    match frame[0] {
-        b'S' => Ok(Action::Start),
-        b'T' => Ok(Action::Stop),
-        b'R' => Ok(Action::Restart),
-        _ => Err(io::ErrorKind::InvalidData.into()),
-    }
+    Ok(())
 }
 
 fn write_reply(mut stream: TcpStream, reply: Value) {
+    const MAX_REPLY: usize = 4 * 1024 * 1024;
     if stream
         .set_write_timeout(Some(Duration::from_millis(250)))
         .is_ok()
     {
-        let _ = writeln!(stream, "{reply}");
+        let encoded = reply.to_string();
+        if encoded.len() < MAX_REPLY {
+            let _ = writeln!(stream, "{encoded}");
+        } else {
+            let _ = writeln!(
+                stream,
+                r#"{{"error":"Catalog reply exceeds the size limit."}}"#
+            );
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_proof_covers_the_payload_and_rejects_unknown_fields() {
+        let (channel, config) = Channel::open(egui::Context::default()).unwrap();
+        let secret: Vec<_> = config
+            .split_once(':')
+            .unwrap()
+            .1
+            .as_bytes()
+            .chunks_exact(2)
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &secret);
+        let send = |body: &[u8], alter_proof: bool| {
+            let mut stream = TcpStream::connect(channel.address).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut nonce = [0; 16];
+            stream.read_exact(&mut nonce).unwrap();
+            let length = (body.len() as u16).to_be_bytes();
+            let mut message = [nonce.as_slice(), b"C", &length, body].concat();
+            if alter_proof {
+                *message.last_mut().unwrap() ^= 1;
+            }
+            let proof = hmac::sign(&key, &message);
+            stream
+                .write_all(&[b"C", proof.as_ref(), &length, body].concat())
+                .unwrap();
+            stream
+        };
+        let valid = br#"{"operation":"list_model_packs"}"#;
+        for mut rejected in [
+            send(valid, true),
+            send(br#"{"operation":"download_model_pack","name":"Z-Image Turbo","path":"../outside"}"#, false),
+        ] {
+            assert_eq!(rejected.read(&mut [0]).unwrap(), 0);
+            assert!(channel.pending().is_none());
+        }
+        let client = send(valid, false);
+        channel
+            .receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .dispatch(|action, reply| {
+                assert_eq!(
+                    action,
+                    Action::Catalog(crate::catalog_control::Operation::ListModelPacks)
+                );
+                reply.send(Ok(json!({"packs": []})));
+            });
+        assert_eq!(
+            serde_json::from_reader::<_, Value>(client).unwrap(),
+            json!({"packs": []})
+        );
+    }
 
     #[test]
     fn rejects_missing_invalid_and_replayed_proofs_and_dispatches_a_valid_request() {
@@ -198,9 +300,9 @@ mod tests {
             .receiver
             .recv_timeout(Duration::from_secs(2))
             .unwrap();
-        request.respond(|action| {
+        request.dispatch(|action, reply| {
             assert_eq!(action, Action::Stop);
-            Ok("stopped")
+            reply.send(Ok(json!({"comfyui": "stopped"})));
         });
         let response: Value = serde_json::from_reader(client).unwrap();
         assert_eq!(response, json!({ "comfyui": "stopped" }));

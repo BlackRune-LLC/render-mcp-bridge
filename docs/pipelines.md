@@ -63,6 +63,8 @@ The current installer includes the advanced categories below. If you copied YAML
 
 Restart the selected ComfyUI build after saving the paths. Use **Refresh** on the **Models** page or call `list_models` from your agent to confirm the model filenames are available.
 
+An authenticated agent connected to the desktop-launched Bridge can use the same model catalog. Downloads and repairs require existing local folders reported by the active ComfyUI build. A build that cannot report its registered folders can still use the desktop Models panel. [Desktop catalog tools](connections.md#desktop-catalog-tools)
+
 ## Review pipelines and nodes
 
 Open **Pipelines**, or choose **Use in pipeline** on the Wan Animate 2 pack. Open any graph step to see its menu. The **Motion model** menu switches between **Distilled** and **Full quality**. Full quality uses another diffusion weight, the Lightx2v LoRA, and a different step count. The **Character**, **Driving clip**, **Animate**, and **Save video** menus control image source, the frame rate for image sequences, render size, and contact-sheet preview. **VAE decode** shows the VAE used by the built-in preset. Validate the required models and nodes before saving a revision, then use **Copy agent options** to give your agent the selected settings for a new `animate_from_clip` call.

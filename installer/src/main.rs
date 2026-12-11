@@ -7,6 +7,7 @@ mod asset_folders;
 mod asset_ui;
 #[cfg(windows)]
 mod attached_mcp;
+mod catalog_control;
 mod connection;
 mod diagnostics;
 mod discovery;
@@ -4009,6 +4010,44 @@ impl Installer {
         }
     }
 
+    fn handle_catalog_control(
+        &mut self,
+        operation: catalog_control::Operation,
+        ctx: &egui::Context,
+        reply: host_control::Reply,
+    ) {
+        let installation = (|| {
+            if self.worker.is_some() || self.update_in_progress() {
+                return Err("The desktop app is busy. Try again after it finishes.".into());
+            }
+            let installed = self
+                .controls
+                .as_ref()
+                .and_then(|controls| controls.data_dir.as_deref())
+                .or(self.installation_dir.as_deref())
+                .and_then(setup::existing_install_at)
+                .ok_or("The desktop app has no active installation.")?;
+            let settings = setup::saved_install_settings(&installed)?;
+            if !self
+                .running
+                .as_ref()
+                .is_some_and(|bridge| bridge.matches_installation(&installed, &settings))
+            {
+                return Err(
+                    "The desktop setup changed. Reconnect its Bridge before using the catalog."
+                        .into(),
+                );
+            }
+            Ok((installed, settings))
+        })();
+        match installation {
+            Ok((installed, settings)) => self
+                .model_manager
+                .handle_catalog(operation, installed, settings, ctx, reply),
+            Err(message) => reply.send(Err(message)),
+        }
+    }
+
     fn select_workspace(&mut self, ctx: &egui::Context, tab: WorkspaceTab) {
         if self.workspace_tab == tab {
             return;
@@ -4504,7 +4543,15 @@ impl eframe::App for Installer {
             .and_then(|bridge| bridge.control.as_ref())
             .and_then(host_control::Channel::pending)
         {
-            request.respond(|action| self.handle_host_control(action));
+            request.dispatch(|action, reply| match action {
+                host_control::Action::Catalog(operation) => {
+                    self.handle_catalog_control(operation, ctx, reply)
+                }
+                lifecycle => reply.send(
+                    self.handle_host_control(lifecycle)
+                        .map(|status| serde_json::json!({"comfyui": status})),
+                ),
+            });
         }
         #[cfg(windows)]
         if self.finish_requested && self.worker.is_none() {

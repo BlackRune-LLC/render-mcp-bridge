@@ -62,6 +62,19 @@ pub fn inspect(url: &str) -> Result<Library, String> {
 }
 
 impl Library {
+    pub(crate) fn require_registered_folders(&mut self) -> Result<(), String> {
+        let paths = self
+            .paths
+            .as_mut()
+            .ok_or("ComfyUI must report its registered model folders for agent transfers.")?;
+        for directories in paths.values_mut() {
+            directories.retain(|path| {
+                existing_local_directory(path).is_some_and(|path| external_folder_allowed(&path))
+            });
+        }
+        Ok(())
+    }
+
     pub fn reports_category(&self, file: &ModelFile) -> bool {
         model_category(file).is_some_and(|category| self.files.contains_key(category))
     }
@@ -432,6 +445,34 @@ mod tests {
 
     fn pack() -> &'static [ModelFile] {
         crate::models::STARTER_PIPELINES[0].files
+    }
+
+    #[test]
+    fn agent_transfers_require_reported_existing_local_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let fallback = root.join("models");
+        let unregistered = fallback.join("diffusion_models");
+        fs::create_dir_all(&unregistered).unwrap();
+        let mut library = Library::default();
+        assert!(library.require_registered_folders().is_err());
+        // Path::join normalizes parent segments on Windows verbatim paths.
+        let separator = std::path::MAIN_SEPARATOR;
+        let traversal = format!(
+            "{}{separator}other{separator}..{separator}models{separator}diffusion_models",
+            root.display()
+        );
+        library.paths = reported_paths(&json!({
+            "diffusion_models": [root.join("missing").to_string_lossy(), traversal]
+        }));
+        library.require_registered_folders().unwrap();
+        assert!(library.destination(None, &fallback, &pack()[0]).is_err());
+        library.paths = reported_paths(&json!({"diffusion_models": [unregistered]}));
+        library.require_registered_folders().unwrap();
+        assert_eq!(
+            library.destination(None, &fallback, &pack()[0]).unwrap(),
+            unregistered
+        );
     }
 
     #[test]

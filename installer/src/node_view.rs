@@ -113,6 +113,25 @@ fn inspect(backend: &str) -> Result<Vec<Node>, String> {
     parse_inventory(value)
 }
 
+pub(crate) fn inventory_page(backend: &str, offset: usize) -> Result<Value, String> {
+    let nodes = inspect(backend)?;
+    let page: Vec<_> = nodes
+        .iter()
+        .skip(offset)
+        .take(200)
+        .map(|node| {
+            serde_json::json!({
+                "name": node.id, "title": node.title, "origin": node.origin.label(),
+                "category": node.category, "module": node.module, "version": node.version
+            })
+        })
+        .collect();
+    let next = offset.saturating_add(page.len());
+    Ok(serde_json::json!({
+        "nodes": page, "total": nodes.len(), "next_offset": (next < nodes.len()).then_some(next)
+    }))
+}
+
 #[derive(Default)]
 pub struct NodePanel {
     backend: Option<String>,

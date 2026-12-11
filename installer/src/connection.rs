@@ -97,6 +97,16 @@ impl RunningBridge {
     pub(crate) fn matches_settings(&self, settings: &setup::Settings) -> bool {
         &self.settings == settings
     }
+
+    pub(crate) fn matches_installation(
+        &self,
+        installed: &Installed,
+        settings: &setup::Settings,
+    ) -> bool {
+        self.marker.path().parent() == Some(installed.app_dir.as_path())
+            && self.mcp_url == installed.mcp_url
+            && self.matches_settings(settings)
+    }
 }
 
 /// Listen variables cleared for the app's launches, so the installation's
