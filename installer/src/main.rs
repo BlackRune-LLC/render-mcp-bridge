@@ -36,6 +36,10 @@ mod pipeline_command;
 mod pipeline_ui;
 #[cfg(windows)]
 mod python_install;
+#[cfg(windows)]
+mod quit;
+#[cfg(windows)]
+mod quit_notice;
 mod server_lifecycle;
 mod server_options;
 #[cfg(windows)]
@@ -208,6 +212,8 @@ enum ServerAction {
     StartSilently,
     Stop,
     Exit,
+    CancelQuit,
+    QuitNow,
 }
 
 #[cfg(windows)]
@@ -1094,7 +1100,7 @@ impl TrayPanel {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
-    fn update(&mut self, ctx: &egui::Context, guard_exit: bool) -> bool {
+    fn update(&mut self, ctx: &egui::Context) -> bool {
         while let Some(event) = self.icon.try_recv() {
             match event {
                 event @ (tray::TrayEvent::Open
@@ -1115,17 +1121,11 @@ impl TrayPanel {
                 tray::TrayEvent::StartSilently if !self.exiting && self.server_action.is_none() => {
                     self.server_action = Some(ServerAction::StartSilently);
                 }
-                tray::TrayEvent::Exit if guard_exit => {
-                    self.hidden = false;
-                    self.server_action = Some(ServerAction::Exit);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
                 tray::TrayEvent::Exit => {
-                    self.exiting = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.server_action = Some(ServerAction::Exit);
                 }
+                tray::TrayEvent::CancelQuit => self.server_action = Some(ServerAction::CancelQuit),
+                tray::TrayEvent::QuitNow => self.server_action = Some(ServerAction::QuitNow),
                 _ => {}
             }
         }
@@ -1438,6 +1438,8 @@ struct Installer {
     #[cfg(windows)]
     tray_panel: Option<TrayPanel>,
     #[cfg(windows)]
+    quit: quit::Quit,
+    #[cfg(windows)]
     tray_error: Option<String>,
     #[cfg(windows)]
     startup_setting: Option<StartupSetting>,
@@ -1448,6 +1450,8 @@ struct Installer {
     /// Open the installed app when setup closes on Connect. On by default.
     #[cfg(windows)]
     open_app_on_close: bool,
+    #[cfg(windows)]
+    open_monitor_after_finish: bool,
     #[cfg(windows)]
     uninstall: uninstall_ui::UninstallDialog,
     #[cfg(windows)]
@@ -1472,14 +1476,6 @@ struct RecoverableServer {
 
 #[cfg(windows)]
 impl RecoverableServer {
-    fn capture(server: &TrackedServer) -> Option<Self> {
-        Some(Self {
-            identity: server.process.identity()?,
-            backend: server.backend.clone(),
-            mcp_url: server.mcp_url.clone(),
-        })
-    }
-
     fn reopen(self) -> Option<TrackedServer> {
         Some(TrackedServer {
             process: server_lifecycle::OwnedProcess::recover(self.identity)?,
@@ -1508,12 +1504,6 @@ impl DetachedServers {
         file.take(64 * 1024).read_to_end(&mut bytes).ok()?;
         let record = server_lifecycle::protect_recovery(directory, &bytes, false).ok()?;
         serde_json::from_slice(&record).ok()
-    }
-
-    fn save(&self, directory: &Path) -> std::io::Result<()> {
-        let bytes =
-            server_lifecycle::protect_recovery(directory, &serde_json::to_vec(self)?, true)?;
-        setup::atomic_write(&directory.join(Self::FILE), &bytes)
     }
 }
 
@@ -1588,6 +1578,8 @@ impl Installer {
             finish_requested: false,
             #[cfg(windows)]
             open_app_on_close: true,
+            #[cfg(windows)]
+            open_monitor_after_finish: false,
             verify_claude: false,
             verify_codex: false,
             codex_profile: String::new(),
@@ -1595,6 +1587,8 @@ impl Installer {
             controls: None,
             #[cfg(windows)]
             tray_panel: None,
+            #[cfg(windows)]
+            quit: quit::Quit::default(),
             #[cfg(windows)]
             tray_error: None,
             #[cfg(windows)]
@@ -1817,11 +1811,11 @@ impl Installer {
 
     #[cfg(windows)]
     fn request_server_action(&mut self, ctx: &egui::Context, action: ServerAction) {
-        if matches!(action, ServerAction::Exit) && self.model_manager.downloading() {
-            self.select_workspace(ctx, WorkspaceTab::Models);
-            self.queue_dialog = None;
-            self.model_manager.cancel();
-            return;
+        match action {
+            ServerAction::Exit => return quit::Quit::request(self, ctx),
+            ServerAction::CancelQuit => return quit::Quit::cancel(self),
+            ServerAction::QuitNow => return quit::Quit::stop_now(self, ctx),
+            _ => {}
         }
         if self.worker.is_some() || self.update.blocks_controls() {
             return;
@@ -1835,7 +1829,6 @@ impl Installer {
             .installed
             .clone()
             .filter(|installed| !installed.may_manage_server())
-            && !matches!(action, ServerAction::Exit)
         {
             if !matches!(action, ServerAction::Start | ServerAction::Stop) {
                 return;
@@ -1873,7 +1866,7 @@ impl Installer {
                     self.show_jobs(QueueAction::StopBridge);
                 }
             }
-            ServerAction::Exit => {}
+            _ => unreachable!(),
         }
     }
 
@@ -2236,7 +2229,7 @@ impl Installer {
     #[cfg(windows)]
     fn app_to_open_on_exit(&self) -> Option<&Installed> {
         app_to_open(
-            self.open_app_on_close,
+            self.open_app_on_close && self.open_monitor_after_finish,
             self.controls.is_none(),
             self.step,
             self.installed.as_ref(),
@@ -4373,13 +4366,20 @@ impl Installer {
             tray.hide(ctx);
             return;
         }
-        if self.model_manager.downloading() {
-            self.select_workspace(ctx, WorkspaceTab::Models);
-            self.model_manager.cancel();
-            return;
+        #[cfg(windows)]
+        {
+            quit::Quit::request(self, ctx);
         }
-        if self.worker.is_none() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        #[cfg(not(windows))]
+        {
+            if self.model_manager.downloading() {
+                self.select_workspace(ctx, WorkspaceTab::Models);
+                self.model_manager.cancel();
+                return;
+            }
+            if self.worker.is_none() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
     }
 
@@ -4724,7 +4724,7 @@ impl Installer {
                     #[cfg(windows)]
                     if self.step == Step::Connect && self.installed.is_some() {
                         ui.checkbox(&mut self.open_app_on_close, "Open Render Bridge now")
-                            .on_hover_text("Open the Render Bridge app when setup closes.");
+                            .on_hover_text("Open the Render Bridge app when you finish setup.");
                     }
                     if matches!(self.step, Step::Comfy | Step::Models | Step::Install)
                         && secondary(ui, "Back", idle).clicked()
@@ -4760,14 +4760,7 @@ impl Installer {
                                 ("Close setup", idle)
                             }
                             #[cfg(windows)]
-                            Step::Connect if self.finish_ready() => (
-                                if self.panel_manages_listener() == Some(true) {
-                                    "Finish and keep running"
-                                } else {
-                                    "Finish setup"
-                                },
-                                idle,
-                            ),
+                            Step::Connect if self.finish_ready() => ("Finish setup", idle),
                             Step::Connect if self.running.is_some() => ("Verify again", idle),
                             Step::Connect => ("Start & Verify", idle),
                         };
@@ -4790,6 +4783,8 @@ impl Installer {
                                 Step::Models => self.change_step(Step::Install),
                                 Step::Install => self.start_install(ctx),
                                 Step::Connect if self.installed.as_ref().is_some_and(|installed| installed.attach_only) => {
+                                    #[cfg(windows)]
+                                    { self.open_monitor_after_finish = true; }
                                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                 }
                                 Step::Connect => {
@@ -4818,8 +4813,38 @@ impl eframe::App for Installer {
         }
     }
 
-    // eframe runs logic for repaint requests even when the tray has hidden the panel.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.desktop_logic(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.desktop_ui(ui);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.confirmations.dismiss("The desktop app is closing.");
+        #[cfg(windows)]
+        {
+            self.model_manager.cancel();
+            self.stop_owned_servers();
+            if !quit::ending_session()
+                && let Some(installed) = self.app_to_open_on_exit()
+            {
+                let _ = shortcuts::open_monitor(installed);
+            }
+        }
+        #[cfg(not(windows))]
+        self.finish_unix_servers();
+    }
+}
+
+impl Installer {
+    // eframe runs logic for repaint requests even when the tray has hidden the panel.
+    fn desktop_logic(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        if quit::ending_session() || self.quit.closing() {
+            return;
+        }
         self.receive_updates();
         #[cfg(windows)]
         self.uninstall.poll();
@@ -4855,24 +4880,14 @@ impl eframe::App for Installer {
         if self.finish_requested && self.worker.is_none() {
             self.finish_requested = false;
             if self.finish_ready() {
+                self.open_monitor_after_finish = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
             }
         }
         self.model_manager.update(ctx);
-        let can_hide = {
-            #[cfg(windows)]
-            {
-                self.tray_panel.is_some()
-            }
-            #[cfg(not(windows))]
-            {
-                false
-            }
-        };
-        if self.model_manager.downloading()
-            && ctx.input(|input| input.viewport().close_requested())
-            && !can_hide
+        #[cfg(not(windows))]
+        if self.model_manager.downloading() && ctx.input(|input| input.viewport().close_requested())
         {
             self.model_manager.cancel();
             self.queue_dialog = None;
@@ -4898,13 +4913,10 @@ impl eframe::App for Installer {
                     );
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 }
-                let guard_exit = self.worker.is_some()
-                    || self.model_manager.downloading()
-                    || self.update.blocks_controls();
                 let hidden = self
                     .tray_panel
                     .as_mut()
-                    .is_some_and(|tray| tray.update(ctx, guard_exit));
+                    .is_some_and(|tray| tray.update(ctx));
                 let busy = self.worker.is_some() || self.update.blocks_controls();
                 let action = self.tray_panel.as_mut().and_then(|tray| {
                     if busy && matches!(tray.server_action, Some(ServerAction::StartSilently)) {
@@ -4913,9 +4925,6 @@ impl eframe::App for Installer {
                     tray.server_action.take()
                 });
                 if let Some(action) = action {
-                    if matches!(action, ServerAction::Exit) {
-                        self.confirmations.dismiss("The desktop app is closing.");
-                    }
                     if matches!(action, ServerAction::Start | ServerAction::Stop) {
                         self.load_controls(ctx);
                         self.select_workspace(ctx, WorkspaceTab::Jobs);
@@ -4933,13 +4942,11 @@ impl eframe::App for Installer {
             }
             #[cfg(windows)]
             if self.tray_panel.is_none() && ctx.input(|input| input.viewport().close_requested()) {
-                if self.model_manager.downloading()
-                    || self.worker.is_some()
-                    || self.update.blocks_controls()
-                {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                quit::Quit::request(self, ctx);
             }
+            #[cfg(windows)]
+            quit::Quit::tick(self, ctx);
             return;
         }
         let close_requested = ctx.input(|input| input.viewport().close_requested());
@@ -4949,6 +4956,7 @@ impl eframe::App for Installer {
         #[cfg(windows)]
         if close_requested && self.uninstall.is_running() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
         }
         if matches!(self.step, Step::Install | Step::Connect)
             && self.worker.is_some()
@@ -4958,17 +4966,33 @@ impl eframe::App for Installer {
                 cancel.store(true, Ordering::Relaxed);
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
         }
+        #[cfg(windows)]
+        if close_requested {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            quit::Quit::request(self, ctx);
+        }
+        #[cfg(windows)]
+        quit::Quit::tick(self, ctx);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn desktop_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx();
+        #[cfg(windows)]
+        if quit::ending_session() || self.quit.closing() {
+            return;
+        }
         #[cfg(windows)]
         if self
             .tray_panel
             .as_ref()
             .is_some_and(|tray| tray.hidden || tray.exiting)
         {
+            return;
+        }
+        #[cfg(windows)]
+        if quit::Quit::show(self, ctx) {
             return;
         }
         if !ctx.input(|input| input.viewport().close_requested()) {
@@ -5012,8 +5036,40 @@ impl eframe::App for Installer {
         self.uninstall.show(ctx);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    #[cfg(windows)]
+    fn stop_owned_servers(&mut self) {
         self.confirmations.dismiss("The desktop app is closing.");
+        self.comfy_idle_watch = None;
+        let mut stopped = true;
+        for process in [
+            self.running.as_mut().map(|server| &mut server.process),
+            self.attached_process
+                .as_mut()
+                .map(|server| &mut server.process),
+            self.comfy_process
+                .as_mut()
+                .map(|server| &mut server.process),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if process.owns_shutdown() && process.stop().is_err() {
+                diagnostics::server_lifecycle("quit_stop_failed");
+                stopped = false;
+            }
+        }
+        if stopped
+            && let Some(directory) = self
+                .controls
+                .as_ref()
+                .and_then(|controls| controls.data_dir.as_deref())
+        {
+            let _ = std::fs::remove_file(directory.join(DetachedServers::FILE));
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn finish_unix_servers(&mut self) {
         let mut servers = Vec::new();
         let mut backends = std::collections::BTreeSet::new();
         let mut mcp_endpoints = std::collections::BTreeSet::new();
@@ -5023,14 +5079,6 @@ impl eframe::App for Installer {
             backends.insert(bridge.backend_url().to_owned());
             mcp_endpoints.insert(bridge.mcp_url.clone());
             servers.push(&mut bridge.process);
-        }
-        #[cfg(windows)]
-        if let Some(attached) = &mut self.attached_process
-            && attached.process.is_running()
-        {
-            backends.insert(attached.backend.clone());
-            mcp_endpoints.insert(attached.mcp_url.clone());
-            servers.push(&mut attached.process);
         }
         if let Some(comfy) = &mut self.comfy_process
             && comfy.process.is_running()
@@ -5061,39 +5109,6 @@ impl eframe::App for Installer {
             }
             Ok(true)
         });
-        #[cfg(windows)]
-        if let Some(directory) = self
-            .controls
-            .as_ref()
-            .and_then(|controls| controls.data_dir.as_deref())
-            .or(self.installation_dir.as_deref())
-            .or(self
-                .installed
-                .as_ref()
-                .map(|installed| installed.data_dir.as_path()))
-        {
-            let detached = DetachedServers {
-                comfy: self
-                    .comfy_process
-                    .as_ref()
-                    .and_then(RecoverableServer::capture),
-                attached: self
-                    .attached_process
-                    .as_ref()
-                    .and_then(RecoverableServer::capture),
-                bridge: self.running.as_ref().and_then(RunningBridge::recovery),
-            };
-            // Setup exits without claiming the monitor's record. Only a
-            // monitor that recovered a detached job can clear that record.
-            if detached.comfy.is_some() || detached.attached.is_some() || detached.bridge.is_some()
-            {
-                if matches!(outcome, QuitOutcome::Stopped) {
-                    let _ = std::fs::remove_file(directory.join(DetachedServers::FILE));
-                } else if detached.save(directory).is_err() {
-                    diagnostics::server_lifecycle("quit_save_server_ownership_failed");
-                }
-            }
-        }
         match outcome {
             QuitOutcome::Stopped => {}
             QuitOutcome::Busy => diagnostics::server_lifecycle("quit_left_servers_running_busy"),
@@ -5102,11 +5117,6 @@ impl eframe::App for Installer {
             }
             QuitOutcome::DetachFailed => diagnostics::server_lifecycle("quit_detach_failed"),
             QuitOutcome::StopFailed => diagnostics::server_lifecycle("quit_stop_failed"),
-        }
-        // A running app only brings its panel forward, so this never opens a second copy.
-        #[cfg(windows)]
-        if let Some(installed) = self.app_to_open_on_exit() {
-            let _ = shortcuts::open_monitor(installed);
         }
     }
 }
@@ -6895,6 +6905,17 @@ fn open_app() -> eframe::Result {
                 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
                 let mut installer = installer;
                 installer.startup_setting = startup_setting;
+                let root = creation
+                    .window_handle()
+                    .ok()
+                    .and_then(|window| match window.as_raw() {
+                        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+                        _ => None,
+                    });
+                installer.quit.window = root;
+                if !root.is_some_and(quit::watch_session) {
+                    diagnostics::server_lifecycle("quit_session_watcher_unavailable");
+                }
                 if let Some(key) = key {
                     let server_controls = installer
                         .controls
@@ -6906,14 +6927,6 @@ fn open_app() -> eframe::Result {
                                     .as_ref()
                                     .is_some_and(attached_mcp::configured)
                         });
-                    let root =
-                        creation
-                            .window_handle()
-                            .ok()
-                            .and_then(|window| match window.as_raw() {
-                                RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
-                                _ => None,
-                            });
                     let tray = root
                         .ok_or_else(|| {
                             "Windows did not provide the Render Bridge window handle.".to_owned()
