@@ -151,14 +151,18 @@ fn decision(close: bool, deny: bool, allow: bool, expired: bool) -> Decision {
 }
 
 impl Queue {
+    pub(crate) fn has_capacity(&mut self) -> bool {
+        self.preparing.retain(|worker| !worker.is_finished());
+        self.requests.len() < CAPACITY && self.preparing.len() < CAPACITY
+    }
+
     pub(crate) fn submit(
         &mut self,
         ctx: &egui::Context,
         reply: Reply,
         prepare: impl FnOnce(&AtomicBool) -> Result<Prompt, String> + Send + 'static,
     ) {
-        self.preparing.retain(|worker| !worker.is_finished());
-        if self.requests.len() >= CAPACITY || self.preparing.len() >= CAPACITY {
+        if !self.has_capacity() {
             reply.send(Err(
                 "The confirmation queue is full. Try again later.".into()
             ));

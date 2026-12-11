@@ -124,6 +124,7 @@ impl Catalog {
         operation: Operation,
         installed: Installed,
         settings: Settings,
+        wake: bool,
     ) -> Result<
         impl FnOnce(&AtomicBool) -> Result<crate::confirmation::Prompt, String> + Send + 'static,
         String,
@@ -174,7 +175,12 @@ impl Catalog {
             )?),
             _ => return Err("Unknown model confirmation action.".into()),
         };
-        Ok(move |cancel: &AtomicBool| request.prepare(installed, settings, selected, cancel))
+        Ok(move |cancel: &AtomicBool| {
+            if wake {
+                wait_for_comfy(&installed, &settings, cancel)?;
+            }
+            request.prepare(installed, settings, selected, cancel)
+        })
     }
 
     pub(crate) fn downloading(&self) -> bool {
@@ -458,6 +464,37 @@ impl Transfer {
             "phase": progress.phase, "bytes_done": progress.bytes, "bytes_total": progress.total,
             "result": result, "message": error
         })
+    }
+}
+
+fn wait_for_comfy(
+    installed: &Installed,
+    settings: &Settings,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    use std::time::{Duration, Instant};
+
+    let origin = crate::setup::validate_comfy_url(&settings.comfy_url)?;
+    let agent = crate::setup::loopback_agent(Duration::from_secs(2));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(model_download::ABORTED.into());
+        }
+        if installed.pause_flag.exists() {
+            return Err(
+                "Switch Render Bridge to Images mode before preparing a model transfer.".into(),
+            );
+        }
+        if crate::setup::fetch_json(&agent, &origin, "/system_stats").is_some() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(
+                "ComfyUI did not become ready. Check the selected build and try again.".into(),
+            );
+        }
+        thread::sleep(Duration::from_millis(250));
     }
 }
 
@@ -795,6 +832,55 @@ fn export(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_confirmation_preparation_waits_for_managed_backend_readiness() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fixture = thread::spawn({
+            let listener = listener.try_clone().unwrap();
+            move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                assert!(request.starts_with("GET /system_stats "));
+                loop {
+                    request.clear();
+                    if reader.read_line(&mut request).unwrap() == 0 || request == "\r\n" {
+                        break;
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                )
+                .unwrap();
+            }
+        });
+        let settings = Settings {
+            comfy_url: format!("http://{}", listener.local_addr().unwrap()),
+            ..Settings::default()
+        };
+        let installed = Installed {
+            data_dir: dir.path().into(),
+            app_dir: dir.path().join("app"),
+            token_path: dir.path().join("unused-fixture-credential"),
+            pause_flag: dir.path().join("pause"),
+            attach_only: false,
+            mcp_url: "http://127.0.0.1:8191/mcp".into(),
+            start_command: String::new(),
+            warnings: Vec::new(),
+        };
+        wait_for_comfy(&installed, &settings, &AtomicBool::new(false)).unwrap();
+        fixture.join().unwrap();
+        std::fs::write(&installed.pause_flag, "fixture").unwrap();
+        let error = wait_for_comfy(&installed, &settings, &AtomicBool::new(false)).unwrap_err();
+        assert!(error.contains("Images mode"));
+    }
 
     #[test]
     fn a_transfer_without_the_captured_target_plan_cannot_write() {

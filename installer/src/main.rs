@@ -4218,14 +4218,27 @@ impl Installer {
             | RepairModelPack { .. }
             | ResumeModelPack { .. }
             | DownloadModel { .. } => {
-                match self
+                let wake =
+                    !matches!(operation, ResumeModelPack { .. }) && installed.may_manage_server();
+                let prepare = match self
                     .model_manager
                     .catalog
-                    .confirmation(operation, installed, settings)
+                    .confirmation(operation, installed, settings, wake)
                 {
-                    Ok(prepare) => self.confirmations.submit(ctx, reply, prepare),
-                    Err(error) => reply.send(Err(error)),
+                    Ok(prepare) => prepare,
+                    Err(error) => return reply.send(Err(error)),
+                };
+                if !self.confirmations.has_capacity() {
+                    return reply.send(Err(
+                        "The confirmation queue is full. Try again later.".into()
+                    ));
                 }
+                if wake
+                    && let Err(error) = self.handle_host_control(host_control::Action::Start, ctx)
+                {
+                    return reply.send(Err(error));
+                }
+                self.confirmations.submit(ctx, reply, prepare);
             }
             _ => self
                 .model_manager

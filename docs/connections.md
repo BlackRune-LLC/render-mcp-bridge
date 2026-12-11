@@ -362,6 +362,6 @@ to allow at least five minutes if you want it to wait for the full countdown.
 
 Use `download_model_pack` for built-in packs or `download_model` for a public,
 root-level Hugging Face `.safetensors` file. Provide the repository, full commit
-ID, filename and a model category registered with ComfyUI. Keep ComfyUI running
-while Render Bridge checks its registered folders. The app reads the source's
+ID, filename and a model category registered with ComfyUI. Render Bridge checks registered folders before prompting. It wakes app-managed
+ComfyUI when needed. Start attached builds through their usual launcher. The app reads the source's
 licence, size and checksum before showing the download prompt.
