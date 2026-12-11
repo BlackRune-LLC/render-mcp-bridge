@@ -1,9 +1,15 @@
 """Check the memory safety net, the out-of-memory retry, and the fallback to system RAM."""
 
+import json
 import subprocess
 import sys
+import tempfile
+import time
 import unittest
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
+
+import httpx
 
 import comfy_mcp_server as bridge
 
@@ -83,7 +89,7 @@ class MakeRoomTests(unittest.IsolatedAsyncioTestCase):
         with self.readings(*[stats(1)] * 6):
             note = await bridge.make_room()
         self.assertIn("system RAM", note)
-        self.assertIn("slower", note)
+        self.assertIn("may offload", note)
 
     async def test_still_short_with_little_ram_is_refused(self):
         with self.readings(*[stats(1, ram_free_gb=3)] * 6), self.assertRaises(bridge.ToolError) as caught:
@@ -150,6 +156,98 @@ class OutOfMemoryTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(bridge, "MIN_FREE_VRAM_BYTES", 2 * GB), self.assertRaises(bridge._OutOfMemory):
             await bridge.queue_and_wait({})
         self.assertEqual(attempts.await_count, 2)
+
+
+class SpillEstimateTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.graph = {"1": {"class_type": "UNETLoader", "inputs": {"unet_name": "model.safetensors"}}}
+        self.enterContext(patch.object(bridge, "MIN_FREE_VRAM_BYTES", 2 * GB))
+        self.enterContext(patch.object(bridge, "MIN_FREE_RAM_BYTES", 8 * GB))
+        self.enterContext(patch.object(bridge, "RAM_FALLBACK", True))
+        self.size = self.enterContext(patch.object(bridge, "_model_file_bytes", AsyncMock(return_value=14 * GB)))
+        self.readings = self.enterContext(patch.object(bridge, "memory_stats", AsyncMock(return_value=stats(12, 15))))
+        self.mode = self.enterContext(patch.object(bridge, "comfy_memory_mode", AsyncMock(return_value="normal (automatic)")))
+
+    async def test_counts_only_ram_above_the_reserve_and_honors_engine_vram_reserve(self):
+        self.mode.return_value = "lowvram, 3 GB reserved"
+        result = await bridge.estimate_memory_spill(self.graph)
+        self.assertEqual(result["status"], "spill_expected")
+        self.assertEqual(result["gpu_budget_bytes"], 9 * GB)
+        self.assertEqual(result["ram_budget_bytes"], 7 * GB)
+        self.assertEqual(result["estimated_spill_bytes"], 5 * GB)
+        self.readings.assert_awaited_once_with(reclaim_cached=False)
+
+    async def test_reports_when_model_fits_the_gpu_estimate(self):
+        self.size.return_value = 10 * GB
+        result = await bridge.estimate_memory_spill(self.graph)
+        self.assertEqual(result["status"], "within_gpu_budget")
+        self.assertEqual(result["estimated_spill_bytes"], 0)
+
+    async def test_warns_when_even_the_combined_budget_is_short(self):
+        self.size.return_value = 18 * GB
+        result = await bridge.estimate_memory_spill(self.graph)
+        self.assertEqual(result["status"], "over_budget")
+        self.assertIn("8.0 GiB", result["warning"])
+
+    async def test_does_not_count_ram_for_disabled_fallback_or_gpu_only(self):
+        for mode in ("gpu-only", "highvram", None):
+            self.mode.return_value = mode
+            result = await bridge.estimate_memory_spill(self.graph)
+            self.assertEqual(result["ram_budget_bytes"], 0)
+            self.assertEqual(result["status"], "over_budget")
+        self.mode.return_value = "lowvram"
+        with patch.object(bridge, "RAM_FALLBACK", False):
+            result = await bridge.estimate_memory_spill(self.graph)
+        self.assertEqual(result["ram_budget_bytes"], 0)
+
+    async def test_missing_sizes_or_unsupported_device_do_not_invent_a_fit(self):
+        self.size.return_value = None
+        self.assertEqual((await bridge.estimate_memory_spill(self.graph))["status"], "unavailable")
+        self.size.return_value = 14 * GB
+        self.readings.return_value = None
+        self.assertEqual((await bridge.estimate_memory_spill(self.graph))["status"], "unavailable")
+
+    async def test_oversized_estimate_remains_advisory_at_the_prompt_boundary(self):
+        self.size.return_value = 18 * GB
+        state = {"last_activity": time.time(), "models_loaded": False, "last_unload": 0, "last_unload_reason": None}
+        req = httpx.Request("POST", "http://127.0.0.1/prompt")
+        post = AsyncMock(return_value=httpx.Response(200, request=req, json={"prompt_id": "fixture"}))
+
+        async def history(*args, **kwargs):
+            queue = httpx.Response(200, json={"queue_running": [[0, "fixture"]], "queue_pending": []})
+            with (patch.object(bridge, "comfy_up", AsyncMock(return_value=True)),
+                  patch.object(bridge, "gpu_info", AsyncMock(return_value={})),
+                  patch.object(bridge._http, "get", AsyncMock(return_value=queue))):
+                running = json.loads(await bridge.server_status())["memory_safety"]["running_estimates"]
+                self.assertEqual([estimate["status"] for estimate in running], ["over_budget"])
+            return httpx.Response(200, json={"fixture": {}})
+
+        scratch = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with (patch.object(bridge, "make_room", AsyncMock()), patch.object(bridge, "_state", state),
+              patch.object(bridge, "_active_memory_estimates", {}),
+              patch.object(bridge, "_recent_prompt_ids", []), patch.object(bridge, "PAUSE_FLAG", scratch / "pause.flag"),
+              patch.object(bridge, "UNLOAD_LOCAL_LLMS", False), patch.object(bridge._http, "post", post),
+              patch.object(bridge._http, "get", history), patch.object(bridge, "_prompt_state", AsyncMock(return_value="running"))):
+            self.assertEqual((await bridge._queue_and_wait(self.graph, 60))[0], "fixture")
+            self.assertEqual(bridge._active_memory_estimates, {})
+        post.assert_awaited_once()
+        self.assertEqual(state["last_memory_estimate"]["status"], "over_budget")
+
+
+class ModelSizeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stats_registered_subfolder_files_without_reading_weights(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            (folder / "nested").mkdir()
+            (folder / "nested" / "fixture.safetensors").write_bytes(b"test")
+            response = httpx.Response(200, request=httpx.Request("GET", "http://127.0.0.1/internal/folder_paths"),
+                                      json={"diffusion_models": [temp]})
+            get = AsyncMock(return_value=response)
+            with patch.object(bridge._http, "get", get):
+                refs = {("diffusion_models", "nested/fixture.safetensors")}
+                self.assertEqual(await bridge._model_file_bytes(refs), 4)
+                self.assertIsNone(await bridge._model_file_bytes({("diffusion_models", "../fixture.safetensors")}))
+            get.assert_awaited_with("/internal/folder_paths", timeout=2)
 
 
 class ComfyMemoryModeTests(unittest.IsolatedAsyncioTestCase):

@@ -86,7 +86,7 @@ Set other environment variables on the render host before starting Render Bridge
 | `IDLE_UNLOAD_MIN` | Minutes before requesting model unload after confirmed inactivity. Defaults to 10. Set to 0 to disable. |
 | `JOB_TIMEOUT_MIN`, `QUEUE_WAIT_MAX_MIN`, `COMFY_BUSY_WAIT_S` | Time to run a job, wait in the queue, and wait for a busy backend. Defaults are 15 minutes, 240 minutes, and 60 seconds. |
 | `UPLOAD_MAX_MB`, `DOWNLOAD_LINK_DAYS` | Upload size limit and lifetime for signed downloads, default 2048 MiB and one day. |
-| `MIN_FREE_VRAM_GB`, `MIN_FREE_RAM_GB`, `RAM_FALLBACK` | The memory safety net: free GPU memory to keep before each job (default 2 GB, `0` turns the net off), free system RAM needed to run a job partly in RAM (default 8 GB), and whether that fallback is allowed (`1`, the default, or `0`). |
+| `MIN_FREE_VRAM_GB`, `MIN_FREE_RAM_GB`, `RAM_FALLBACK` | Free GPU memory floor (2 GiB by default, `0` disables the safety net), system RAM reserve (8 GiB by default), and whether the Bridge allows fallback below the VRAM floor (`1` by default, `0` to disable). |
 | `UNLOAD_LOCAL_LLMS` | `1` asks Ollama and LM Studio on this computer to unload their models before each image job. Off by default. |
 | `PAUSE_FLAG`, `PROVENANCE_DIR` | Optional local paths for Gaming Mode state and asset provenance. |
 | `COMFY_3D_WORKFLOW`, `GLTF_TRANSFORM_CLI` | Optional 3D workflow and GLB processing integrations. |
@@ -94,6 +94,21 @@ Set other environment variables on the render host before starting Render Bridge
 On Windows, **Settings → Server** saves the network address, the idle unload, job time, queue wait, upload size, and download link options, the memory safety net, and the local LLM unload in the installation's `server.json`. The server reads that file at every start, from the app or the terminal command setup shows. A limit variable from the table, or `PUBLIC_URLS`, set in the environment that starts it still wins over the file; Settings → Server says so when one of them is set in your Windows environment. The app's launches and the terminal command clear `MCP_HOST` and `MCP_ALLOW_REMOTE`, so `server.json` decides where the server listens. Fields left empty use the defaults above. A `server.json` with an unknown setting, a value out of range, or a network address that is not a private IPv4 address stops the server with a message saying which.
 
 Use `server_status` after a restart to check the backend, queue, and idle unload timeout. Verify a remote connection on the device where the client runs. [Remote connections](connections.md#connect-from-another-device)
+
+### Model memory estimates
+
+In `server.json`, `ram_fallback` is a boolean and `min_free_ram_gb` is the reserve in GiB (0 to 1024). They use the same values as the existing RAM settings in the desktop app. When the Windows desktop app started the Bridge, an authenticated client can save them with `set_memory_options`. Changes apply the next time the Bridge starts. Launch environment overrides still take precedence. [CLI example](connections.md#use-the-local-command-line)
+
+The estimate adds the on-disk sizes of distinct named model files it can identify in the prompt and resolve in ComfyUI's registered local model folders. It subtracts the greater of the Bridge VRAM floor and ComfyUI's reported `--reserve-vram` from free VRAM. Available RAM for spill is free system RAM above the reserve, if fallback is enabled and the reported engine mode supports offload. The estimate uses CUDA-reported devices and skips CPU and Apple unified-memory devices to avoid adding shared memory twice.
+
+`server_status` exposes `memory_safety.last_estimate` and `memory_safety.running_estimates`. `get_job` and `list_jobs` include `memory_estimate` for prompts that have reached preflight. The result includes byte counts and one of these states.
+
+- `within_gpu_budget` means the named file sizes fit the GPU budget at the time of the check.
+- `spill_expected` means the named file sizes need some of the allowed system RAM in the estimate.
+- `over_budget` warns that the estimated spill exceeds the allowed RAM. The warning does not change the queue decision.
+- `unavailable` means there was no usable estimate, for example when a file could not be resolved or the backend did not report usable memory figures. `disabled` means the VRAM floor is zero.
+
+Model file sizes can differ from loaded sizes. The check does not measure activations, dtype conversions, hidden custom-node weights, allocator overhead, or changes while queued. ComfyUI can offload weights in compatible modes even when Bridge fallback is off. Its `/system_stats` supplies aggregate memory figures, so the status describes predicted spill and does not measure the placement or the system RAM available during execution.
 
 ### Managed engine idle timeout
 

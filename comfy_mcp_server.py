@@ -29,9 +29,9 @@ import time
 import uuid
 from collections import deque
 from functools import cache
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
-from pydantic import StrictBool, StrictInt
+from pathlib import Path, PureWindowsPath
+from typing import TYPE_CHECKING, Annotated, Any, Literal
+from pydantic import Field, StrictBool, StrictInt
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 from setup_render_bridge import (
@@ -706,16 +706,18 @@ COMFY_MEMORY_FLAGS = ("--gpu-only", "--highvram", "--normalvram", "--lowvram", "
 async def comfy_memory_mode() -> str | None:
     """How ComfyUI was started to use VRAM and system RAM, from its launch arguments."""
     try:
-        argv = (await _http.get("/system_stats", timeout=5)).json().get("system", {}).get("argv", [])
+        argv = (await _http.get("/system_stats", timeout=5)).json().get("system", {}).get("argv")
     except (httpx.HTTPError, ValueError, AttributeError):
         return None
     if not isinstance(argv, list):
         return None
     flags = [str(a) for a in argv if str(a) in COMFY_MEMORY_FLAGS]
     mode = flags[-1].removeprefix("--") if flags else "normal (automatic)"
-    for index, arg in enumerate(argv[:-1]):
-        if arg == "--reserve-vram":
+    for index, arg in enumerate(argv):
+        if arg == "--reserve-vram" and index + 1 < len(argv):
             mode += f", {argv[index + 1]} GB reserved"
+        elif isinstance(arg, str) and arg.startswith("--reserve-vram="):
+            mode += f", {arg.split('=', 1)[1]} GB reserved"
     return mode
 
 
@@ -732,7 +734,7 @@ def _is_out_of_memory(detail: Any) -> bool:
     return any(marker in text for marker in OOM_MARKERS)
 
 
-async def memory_stats() -> dict[str, int] | None:
+async def memory_stats(*, reclaim_cached: bool = True) -> dict[str, int] | None:
     """VRAM other programs leave for ComfyUI on its first GPU, total VRAM, and free system RAM, in bytes.
 
     ComfyUI's vram_free counts its own cached models as used. Those it frees by itself when a job needs the room,
@@ -742,13 +744,23 @@ async def memory_stats() -> dict[str, int] | None:
     try:
         stats = (await _http.get("/system_stats", timeout=5)).json()
         system = stats.get("system", {})
-        for device in stats.get("devices", []):
+        devices = stats.get("devices", [])
+        for device in devices if reclaim_cached else devices[:1]:
             total = int(device.get("vram_total") or 0)
-            if total > 0 and str(device.get("type", "cuda")) != "cpu":
+            kind = device.get("type", "cuda" if reclaim_cached else None)
+            if total > 0 and kind != "cpu":
+                if not reclaim_cached:
+                    # Do not add shared-memory devices or assume active allocations can be reclaimed.
+                    vram_free = device.get("vram_free")
+                    ram_free = system.get("ram_free")
+                    if (kind != "cuda" or type(vram_free) is not int or type(ram_free) is not int
+                            or not 0 <= vram_free <= total or ram_free < 0):
+                        return None
+                    return {"vram_free": vram_free, "vram_total": total, "ram_free": ram_free}
                 held = max(0, int(device.get("torch_vram_total") or 0) - int(device.get("torch_vram_free") or 0))
                 return {"vram_free": min(total, int(device.get("vram_free") or 0) + held), "vram_total": total,
                         "ram_free": int(system.get("ram_free") or 0)}
-    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError, OverflowError):
         pass
     return None
 
@@ -806,8 +818,8 @@ async def make_room() -> str | None:
                         "it cannot use system RAM. Nothing was queued. Ask the user to close the program using the "
                         "GPU, or to start ComfyUI without that flag, then retry.")
     if RAM_FALLBACK and stats["ram_free"] >= MIN_FREE_RAM_BYTES:
-        note = (f"{short} The job runs with part of the model in system RAM ({_gb(stats['ram_free'])} free), "
-                "so it is slower than usual.")
+        note = (f"{short} ComfyUI may offload part of the model to system RAM "
+                f"({_gb(stats['ram_free'])} free at the check).")
         _state["last_memory_check"] = note
         log(note)
         return note
@@ -816,6 +828,145 @@ async def make_room() -> str | None:
            if RAM_FALLBACK else "")
     raise ToolError(f"{short}{ram} Nothing was queued. Ask the user to close the program using the GPU, or "
                     "switch Render Bridge to Local LLM Mode while the GPU is busy, then retry.")
+
+
+MODEL_FILE_FIELDS = {
+    "ckpt_name": "checkpoints", "checkpoint_name": "checkpoints", "unet_name": "diffusion_models",
+    "diffusion_model_name": "diffusion_models", "vae_name": "vae", "clip_name": "text_encoders",
+    "clip_name1": "text_encoders", "clip_name2": "text_encoders", "clip_name3": "text_encoders",
+    "clip_name4": "text_encoders", "clip_vision_name": "clip_vision", "lora_name": "loras",
+    "control_net_name": "controlnet", "controlnet_name": "controlnet", "bg_removal_name": "background_removal",
+    "style_model_name": "style_models", "gligen_name": "gligen", "upscale_model_name": "upscale_models",
+}
+MODEL_NAME_CATEGORIES = {
+    "UpscaleModelLoader": "upscale_models", "LoadMoGeModel": "geometry_estimation",
+    "FrameInterpolationModelLoader": "frame_interpolation",
+}
+MODEL_FILE_SUFFIXES = {".bin", ".ckpt", ".gguf", ".pkl", ".pt", ".pt2", ".pth", ".safetensors", ".sft"}
+_active_memory_estimates: dict[str, dict[str, Any]] = {}
+
+
+def _model_sizes(folders: dict[str, Any], refs: set[tuple[str, str]]) -> int | None:
+    """Read file metadata only, without following links or leaving registered local roots."""
+    if not isinstance(folders, dict):
+        return None
+    total = 0
+    seen: set[Path] = set()
+    for category, name in refs:
+        parts = name.replace("\\", "/").split("/")
+        if (not 0 < len(name) <= 1024 or any(ord(char) < 32 or char in '<>:"|?*' for char in name)
+                or Path(parts[-1]).suffix.lower() not in MODEL_FILE_SUFFIXES
+                or any(not part or part.endswith((".", " ")) or PureWindowsPath(part).is_reserved()
+                       for part in parts)):
+            return None
+        roots = folders.get(category)
+        if not isinstance(roots, list) or not 0 < len(roots) <= 32:
+            return None
+        for root in roots:
+            if not isinstance(root, str) or not root or any(ord(char) < 32 for char in root):
+                return None
+            directory = Path(root)
+            if not directory.is_absolute() or ".." in directory.parts:
+                return None
+            if os.name == "nt":
+                from ctypes import windll
+
+                if (not re.fullmatch(r"[a-zA-Z]:", directory.drive)
+                        or windll.kernel32.GetDriveTypeW(directory.anchor) not in (2, 3, 5, 6)):
+                    return None
+            path = directory.joinpath(*parts)
+            try:
+                for parent in reversed(path.parents):
+                    metadata = parent.lstat()
+                    if (not stat.S_ISDIR(metadata.st_mode)
+                            or getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                        return None
+                metadata = path.lstat()
+            except FileNotFoundError:
+                continue
+            if (not stat.S_ISREG(metadata.st_mode) or metadata.st_size <= 0
+                    or getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                return None
+            if path not in seen:
+                seen.add(path)
+                total += metadata.st_size
+            break  # ComfyUI uses the first matching category root.
+        else:
+            return None
+    return total
+
+
+async def _model_file_bytes(refs: set[tuple[str, str]]) -> int | None:
+    try:
+        response = await _http.get("/internal/folder_paths", timeout=2)
+        response.raise_for_status()
+        return await asyncio.to_thread(_model_sizes, response.json(), refs)
+    except (httpx.HTTPError, ValueError, OSError):
+        return None
+
+
+async def estimate_memory_spill(graph: dict[str, Any]) -> dict[str, Any]:
+    """Report a preflight estimate for visible named weights, without making an admission decision."""
+    unavailable = {"status": "unavailable"}
+    if MIN_FREE_VRAM_BYTES <= 0:
+        return {"status": "disabled"}
+    refs = set()
+    for node in graph.values():
+        if not isinstance(node, dict) or not isinstance(inputs := node.get("inputs"), dict):
+            continue
+        class_type = node.get("class_type")
+        if not isinstance(class_type, str) or class_type == "DiffusersLoader":
+            return unavailable
+        for field, name in inputs.items():
+            if class_type == "CLIPVisionLoader" and field == "clip_name":
+                category = "clip_vision"
+            elif field == "model_name":
+                category = MODEL_NAME_CATEGORIES.get(class_type)
+                if category is None and isinstance(name, str) and Path(name).suffix.lower() in MODEL_FILE_SUFFIXES:
+                    return unavailable
+            else:
+                category = MODEL_FILE_FIELDS.get(field)
+            if category is None:
+                continue
+            if not isinstance(name, str) or not name or len(refs) >= 256:
+                return unavailable
+            refs.add((category, name.replace("\\", "/")))
+    if not refs:
+        return unavailable
+    # Bound the time a diagnostic can add before submission, including slow model storage.
+    try:
+        async with asyncio.timeout(3):
+            required = await _model_file_bytes(refs)
+            if required is None:
+                return unavailable
+            stats, mode = await asyncio.gather(memory_stats(reclaim_cached=False), comfy_memory_mode())
+    except TimeoutError:
+        return unavailable
+    if stats is None:
+        return unavailable
+    reserved_vram = MIN_FREE_VRAM_BYTES
+    mode_name, _, reserve = (mode or "").partition(", ")
+    if reserve.endswith(" GB reserved"):
+        try:
+            gib = float(reserve.removesuffix(" GB reserved"))
+            if math.isfinite(gib):
+                reserved_vram = max(reserved_vram, int(min(gib, stats["vram_total"] / 2**30) * 2**30))
+        except ValueError:
+            pass
+    gpu_budget = max(0, stats["vram_free"] - reserved_vram)
+    offload_mode = mode_name in {"normal (automatic)", "normalvram", "lowvram", "novram"}
+    ram_budget = max(0, stats["ram_free"] - MIN_FREE_RAM_BYTES) if RAM_FALLBACK and offload_mode else 0
+    spill = max(0, required - gpu_budget)
+    estimate = {"status": "within_gpu_budget", "model_file_bytes": required, "gpu_budget_bytes": gpu_budget,
+                "ram_budget_bytes": ram_budget, "estimated_spill_bytes": spill}
+    if spill > ram_budget:
+        estimate.update(status="over_budget", warning=(
+            f"Named model files exceed the estimated GPU and allowed RAM budget. Estimated spill: "
+            f"{spill / 2**30:.1f} GiB. RAM available for spill: {ram_budget / 2**30:.1f} GiB "
+            f"after allowing for the {MIN_FREE_RAM_BYTES / 2**30:.1f} GiB system RAM reserve and ComfyUI mode."))
+    elif spill:
+        estimate["status"] = "spill_expected"
+    return estimate
 
 
 async def gpu_info() -> dict[str, Any]:
@@ -949,7 +1100,8 @@ def lifecycle_status() -> dict[str, Any]:
         "unload_local_llms_before_jobs": UNLOAD_LOCAL_LLMS,
         "memory_safety": {"min_free_vram_gb": MIN_FREE_VRAM_BYTES / 2**30, "ram_fallback": RAM_FALLBACK,
                           "min_free_ram_gb": MIN_FREE_RAM_BYTES / 2**30,
-                          "last_check": _state.get("last_memory_check")},
+                          "last_check": _state.get("last_memory_check"),
+                          "last_estimate": _state.get("last_memory_estimate")},
         "network_address": NETWORK_ADDRESS or None,
         "network_listening": _state.get("network_listening"),
     }
@@ -1437,11 +1589,18 @@ async def _queue_and_wait(graph: dict[str, Any], timeout_s: int) -> tuple[str, d
     if UNLOAD_LOCAL_LLMS:
         await free_local_llms()
     memory_note = await make_room()
+    memory_estimate = await estimate_memory_spill(graph)
+    _state["last_memory_estimate"] = memory_estimate
+    if warning := memory_estimate.get("warning"):
+        log(warning)
+    if PAUSE_FLAG.exists():
+        raise ToolError(paused_message())
     t0 = time.time()
     job = _current_job.get()
-    if job is not None and memory_note:
-        job["memory"] = memory_note
     if job is not None:
+        job["memory_estimate"] = memory_estimate
+        if memory_note:
+            job["memory"] = memory_note
         if job["status"] != "running":
             raise asyncio.CancelledError
         job["submission_pending"] = True
@@ -1468,6 +1627,7 @@ async def _queue_and_wait(graph: dict[str, Any], timeout_s: int) -> tuple[str, d
         _remember_job(job)
     started: float | None = None  # when ComfyUI began running it: the run timeout counts from here
     next_check, missing = 0.0, 0
+    _active_memory_estimates[prompt_id] = memory_estimate
     try:
         while True:
             now = time.time()
@@ -1512,6 +1672,8 @@ async def _queue_and_wait(graph: dict[str, Any], timeout_s: int) -> tuple[str, d
         if started is None and job is None:
             await _dequeue(prompt_id)
         raise
+    finally:
+        _active_memory_estimates.pop(prompt_id, None)
 
 
 async def _prompt_state(prompt_id: str) -> str:
@@ -3336,6 +3498,10 @@ async def server_status() -> str:
     if running:
         q = (await _http.get("/queue", timeout=5)).json()
         out["queue"] = {"running": len(q.get("queue_running", [])), "pending": len(q.get("queue_pending", []))}
+        out["memory_safety"]["running_estimates"] = [
+            _active_memory_estimates[row[1]] for row in q.get("queue_running", [])
+            if isinstance(row, list) and len(row) > 1 and isinstance(row[1], str) and row[1] in _active_memory_estimates
+        ]
         out.update(await gpu_info())
         out["comfyui_memory_mode"] = await comfy_memory_mode()
     else:
@@ -4433,6 +4599,8 @@ def _job_public(job: dict[str, Any]) -> dict[str, Any]:
         result["gpu"] = job["gpu"]
     if job.get("memory"):
         result["memory"] = job["memory"]
+    if "memory_estimate" in job:
+        result["memory_estimate"] = job["memory_estimate"]
     if job["status"] == "cancel_unknown":
         result["note"] = "ComfyUI might still be running this work. Check its queue or try cancellation again."
     return result
@@ -5401,6 +5569,17 @@ async def check_prerequisites() -> dict[str, Any]:
 async def get_server_options() -> dict[str, Any]:
     """Read configured server options. Omitted options use defaults or launch environment overrides."""
     return await _preferences_request("get_server_options")
+
+
+@mcp.tool(structured_output=False)
+async def set_memory_options(ram_fallback: StrictBool,
+                             min_free_ram_gb: Annotated[float, Field(strict=True, ge=0, le=1024)] | None = None
+                             ) -> dict[str, Any]:
+    """Save the RAM fallback switch and optional system RAM reserve. Takes effect after a Bridge restart."""
+    arguments = {"ram_fallback": ram_fallback}
+    if min_free_ram_gb is not None:
+        arguments["min_free_ram_gb"] = min_free_ram_gb
+    return await _preferences_request("set_memory_options", **arguments)
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)

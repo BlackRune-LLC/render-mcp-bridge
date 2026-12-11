@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) const CONTROL_ENV: &str = "RENDER_BRIDGE_APP_CONTROL";
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum Action {
     Start,
     Stop,
