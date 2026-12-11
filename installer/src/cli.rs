@@ -161,7 +161,7 @@ impl<'a> Client<'a> {
         }
     }
 
-    fn perform(&mut self, action: Action<'_>) -> Result<Value, &'static str> {
+    fn perform(&mut self, action: Action<'_>) -> Result<Value, String> {
         let init = self.post(
             "initialize",
             Some(1),
@@ -192,16 +192,44 @@ impl<'a> Client<'a> {
                 .tools()?
                 .into_iter()
                 .find(|tool| tool["name"].as_str() == Some(name))
-                .ok_or("No MCP tool has that name."),
+                .ok_or_else(|| "No MCP tool has that name.".into()),
             Action::Call(name, arguments) => {
+                let confirms = matches!(
+                    name,
+                    "download_model"
+                        | "download_model_pack"
+                        | "repair_model_pack"
+                        | "resume_model_pack"
+                ) || (name == "set_start_at_sign_in"
+                    && arguments["enabled"] == true);
+                if confirms {
+                    self.agent = setup::loopback_agent(Duration::from_secs(320));
+                }
                 let result = self.post(
                     "tools/call",
                     Some(2),
                     json!({ "name": name, "arguments": arguments }),
                 )?;
                 if result["isError"].as_bool() == Some(true) {
+                    if confirms {
+                        let message = result["content"][0]["text"].as_str().unwrap_or_default();
+                        // Only surface known confirmation outcomes. Other errors can contain private paths.
+                        for status in [
+                            "Denied by the user.",
+                            "The confirmation expired.",
+                            "The desktop app is unavailable.",
+                            "The desktop app is closing.",
+                            "The desktop app closed before confirming the operation.",
+                            "The confirmation queue is full.",
+                            "The agent disconnected.",
+                        ] {
+                            if message.contains(status) {
+                                return Err(status.into());
+                            }
+                        }
+                    }
                     return Err(
-                        "The MCP tool reported an error. Check the tool name, arguments, and server status.",
+                        "The MCP tool reported an error. Check the tool name, arguments, and server status.".into(),
                     );
                 }
                 Ok(result)

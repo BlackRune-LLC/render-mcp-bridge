@@ -227,7 +227,47 @@ mod windows {
                     .map(|()| json!({"theme": theme}))
                     .map_err(|_| "Could not save the desktop theme preference.".into()),
                 ),
-                Operation::GetStartAtSignIn {} | Operation::SetStartAtSignIn { .. } => {
+                Operation::SetStartAtSignIn { enabled: true } => {
+                    let Some(setting) = &self.startup_setting else {
+                        return reply.send(Err(
+                            "Start-at-sign-in requires the installed desktop app.".into(),
+                        ));
+                    };
+                    let executable = setting.executable.clone();
+                    let arguments = setting.arguments.clone();
+                    let directory = installed.data_dir;
+                    self.confirmations.submit(ctx, reply, move |_| {
+                        Ok(crate::confirmation::Prompt {
+                            title: "Start at sign-in?",
+                            button: "Turn on",
+                            facts: vec![
+                                ("App".into(), executable.display().to_string()),
+                                ("Installation".into(), directory.display().to_string()),
+                                (
+                                    "Launch".into(),
+                                    "Open in the notification area at your next Windows sign-in."
+                                        .into(),
+                                ),
+                            ],
+                            warning: None,
+                            run: Box::new(move |app, _| {
+                                let (active, _) = app.active_control_installation()?;
+                                let setting = app
+                                    .startup_setting
+                                    .as_mut()
+                                    .filter(|setting| {
+                                        active.data_dir == directory
+                                            && setting.executable == executable
+                                            && setting.arguments == arguments
+                                    })
+                                    .ok_or("The sign-in target changed. Ask again.")?;
+                                setting.set_startup_enabled(true)?;
+                                Ok(json!({"enabled": true, "confirmation": "allowed"}))
+                            }),
+                        })
+                    });
+                }
+                Operation::GetStartAtSignIn {} | Operation::SetStartAtSignIn { enabled: false } => {
                     let result = self
                         .startup_setting
                         .as_mut()

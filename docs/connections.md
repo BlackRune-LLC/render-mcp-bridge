@@ -358,3 +358,19 @@ These tools require an authenticated connection to a Bridge started by the Windo
 | `get_storage_folders()` | Returns the Bridge data folder, ComfyUI root, input and output, default and selected model roots, and optional asset library and backup folders. Unset selections are `null`. ComfyUI can register additional per-category model folders. |
 
 Update checks fetch release metadata without fetching an installer. Storage results include local directory names and may reveal account names. The tools take no destination path or release URL. App installation, updates, repair, uninstall, custom node changes, network and server changes, token rotation, and changes to storage locations are desktop actions.
+
+## Confirm an agent action
+
+Render Bridge asks in the desktop app before an agent can download, repair, or
+resume a model transfer, or turn on **Start at sign-in**. When the app is in the
+notification area, click the notification or open the app to answer. Requests
+expire after five minutes. The tool returns the decision and, for an approved
+transfer, a transfer ID you can follow with `model_pack_status`. The same
+confirmation applies to MCP and `cli call`. Set your MCP client's tool timeout
+to allow at least five minutes if you want it to wait for the full countdown.
+
+Use `download_model_pack` for built-in packs or `download_model` for a public,
+root-level Hugging Face `.safetensors` file. Provide the repository, full commit
+ID, filename and a model category registered with ComfyUI. Render Bridge checks registered folders before prompting. It wakes app-managed
+ComfyUI when needed. Start attached builds through their usual launcher. The app reads the source's
+licence, size and checksum before showing the download prompt.

@@ -160,12 +160,14 @@ class HostControlsTests(unittest.IsolatedAsyncioTestCase):
     async def test_catalog_operations_that_read_the_engine_wait_for_it(self):
         with patch.object(bridge, "ensure_comfy", AsyncMock(side_effect=bridge.ToolError("Engine failed"))) as ready, \
                 patch.object(bridge, "_app_request", AsyncMock(return_value={})) as panel:
-            for fn, args in [(bridge.list_nodes, ()), (bridge.download_model_pack, ("Fixture",)),
-                             (bridge.repair_model_pack, ("Fixture",))]:
-                with self.assertRaisesRegex(bridge.ToolError, "Engine failed"):
-                    await fn(*args)
-            self.assertEqual(ready.await_count, 3)
+            with self.assertRaisesRegex(bridge.ToolError, "Engine failed"):
+                await bridge.list_nodes()
+            ready.assert_awaited_once()
             panel.assert_not_awaited()
+            for fn in (bridge.download_model_pack, bridge.repair_model_pack):
+                await fn("Fixture")
+                self.assertEqual(panel.call_args.kwargs["timeout"], bridge._CONFIRMATION_REPLY_TIMEOUT)
+            ready.assert_awaited_once()
 
     async def test_app_preferences_require_auth_and_validate_before_contacting_app(self):
         calls = {
@@ -259,13 +261,19 @@ class HostControlsTests(unittest.IsolatedAsyncioTestCase):
                     "list_nodes": {}, "list_node_packs": {}, "list_model_packs": {},
                     "download_model_pack": {"name": "Z-Image Turbo"},
                     "repair_model_pack": {"name": "Z-Image Turbo"},
+                    "download_model": {"repository": "owner/model", "revision": "1" * 40,
+                                       "filename": "model.safetensors", "category": "loras"},
+                    "approve_confirmation": {"approved": True},
                     "model_pack_status": {}, "cancel_model_pack": {"transfer_id": 1},
                     "list_pipelines": {}, "export_pipeline": {"name": "Fixture"},
                 }.items():
-                    denied = await client.post("/mcp", json={
-                        **call, "params": {"name": name, "arguments": arguments},
-                    })
-                    self.assertEqual(denied.status_code, 401, name)
+                    payload = {**call, "params": {"name": name, "arguments": arguments}}
+                    for headers in ({}, {"Authorization": "Bearer wrong"}):
+                        denied = await client.post("/mcp", json=payload, headers=headers)
+                        self.assertEqual(denied.status_code, 401, name)
+                    if name == "approve_confirmation":
+                        rejected = await client.post("/mcp", json=payload, headers={"Authorization": "Bearer fixture-bearer"})
+                        self.assertIn('"isError":true', rejected.text)
                 self.assertEqual(seen, [])
                 accepted = await client.post(
                     "/mcp", json=call, headers={"Authorization": "Bearer fixture-bearer"},

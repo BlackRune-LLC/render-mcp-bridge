@@ -106,6 +106,31 @@ impl Tray {
         })
     }
 
+    pub fn confirmation_notice(&self, action: &str) {
+        use windows::Win32::UI::Shell::{NIF_INFO, NIM_MODIFY};
+        let mut data = notification(HWND(self.window as *mut _), HICON::default());
+        data.uFlags = NIF_INFO;
+        for (slot, character) in data
+            .szInfoTitle
+            .iter_mut()
+            .zip("Render Bridge needs your OK".encode_utf16())
+        {
+            *slot = character;
+        }
+        for (slot, character) in data
+            .szInfo
+            .iter_mut()
+            .take(255)
+            .zip(format!("{action} Click to answer.").encode_utf16())
+        {
+            *slot = character;
+        }
+        // NIM_MODIFY uses the registered HWND and icon ID without changing its icon.
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
+    }
+
     pub fn try_recv(&self) -> Option<TrayEvent> {
         self.events.try_recv().ok()
     }
@@ -395,9 +420,13 @@ unsafe extern "system" fn window_proc(
         }
         if message == TRAY_MESSAGE {
             match icon_notification(lparam) {
-                Some(WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT | KEY_SELECT) => {
-                    state.emit(TrayEvent::Open)
-                }
+                Some(
+                    WM_LBUTTONUP
+                    | WM_LBUTTONDBLCLK
+                    | NIN_SELECT
+                    | KEY_SELECT
+                    | windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK,
+                ) => state.emit(TrayEvent::Open),
                 Some(WM_CONTEXTMENU) => {
                     let position = menu_position(wparam.0);
                     if let Some(event) =
