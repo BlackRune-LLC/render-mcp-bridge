@@ -158,7 +158,7 @@ fn home_dir() -> Option<PathBuf> {
     environment_path(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
 }
 
-fn resolve_path(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn resolve_path(path: &Path) -> io::Result<PathBuf> {
     if let (Ok(suffix), Some(home)) = (path.strip_prefix("~"), home_dir()) {
         return absolute(home.join(suffix));
     }
@@ -1183,7 +1183,7 @@ pub(crate) fn saved_mcp_port(data_dir: &Path) -> u16 {
     mcp_port_with_env(data_dir, None).unwrap_or(DEFAULT_MCP_PORT)
 }
 
-fn mcp_port(data_dir: &Path) -> Result<u16, String> {
+pub(crate) fn mcp_port(data_dir: &Path) -> Result<u16, String> {
     let raw_port = env::var("MCP_PORT").ok();
     mcp_port_with_env(data_dir, raw_port.as_deref())
 }
@@ -1229,6 +1229,20 @@ fn save_mcp_port(data_dir: &Path, port: u16) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn mcp_token_path(data_dir: &Path) -> Result<PathBuf, String> {
+    if let Some(path) = environment_path("MCP_TOKEN_FILE") {
+        let path = if path.is_absolute() || path.starts_with("~") {
+            path
+        } else {
+            // A relative override used to resolve inside the legacy app.
+            data_dir.join("app").join(path)
+        };
+        resolve_path(&path).map_err(|_| "The configured MCP token path could not be resolved.".into())
+    } else {
+        Ok(data_dir.join("token.txt"))
+    }
+}
+
 fn installation(
     data_dir: &Path,
     app_dir: PathBuf,
@@ -1236,17 +1250,7 @@ fn installation(
     settings: &Settings,
 ) -> Result<Installed, String> {
     let python = venv_python(&app_dir);
-    let token_path = if let Some(path) = environment_path("MCP_TOKEN_FILE") {
-        let path = if path.is_absolute() || path.starts_with("~") {
-            path
-        } else {
-            // A relative override used to resolve inside the legacy app.
-            data_dir.join("app").join(path)
-        };
-        resolve_path(&path).map_err(|_| "The configured MCP token path could not be resolved.")?
-    } else {
-        data_dir.join("token.txt")
-    };
+    let token_path = mcp_token_path(data_dir)?;
     let pause_flag = effective_pause_flag(
         data_dir,
         &app_dir,

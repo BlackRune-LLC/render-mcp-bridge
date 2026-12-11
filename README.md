@@ -6,6 +6,8 @@ Render Bridge runs locally and sends no telemetry or crash reports to BlackRune.
 
 [Outgoing network calls](#outgoing-network-calls) · [Release notes](CHANGELOG.md) · [Support](#support)
 
+Agents on the render host can also list, describe, and call MCP tools with the installed app's [local command line](docs/connections.md#use-the-local-command-line).
+
 [Download for Windows x64 (unsigned)](https://github.com/BlackRune-LLC/render-mcp-bridge/releases/latest/download/RenderBridgeSetup.exe) · [Install from source](#install-from-source) · [Ask your agent to set it up](#ask-your-agent-to-set-it-up) · [Windows control panel](#windows-control-panel) · [Connect an MCP client](#connect-an-mcp-client) · [Set up your first pipeline](docs/pipelines.md#recommended-first-pipeline)
 
 ## Why Render Bridge
@@ -310,6 +312,7 @@ The update check and every download (GitHub releases, Hugging Face, node packs) 
 
 ### Connections on your own computer
 
+- **Render Bridge command line to its MCP server.** The installed app's `cli` commands send MCP initialization, tool discovery and requested tool calls to `127.0.0.1` on the installation's MCP port. Each request includes the private bearer token. Tool calls also send the tool name and JSON arguments. The CLI ignores proxy settings and blocks redirects. Tools invoked this way have the same network behavior as when called by another MCP client. [Local command line](docs/connections.md#use-the-local-command-line)
 - **Render Bridge server to ComfyUI.** The server only talks to a ComfyUI address on this computer (`127.0.0.1`, `::1` or `localhost`). It submits jobs, reads the queue, history and models, uploads inputs and fetches outputs. Every 15 seconds it checks whether ComfyUI is idle, and after `IDLE_UNLOAD_MIN` minutes (default 10, `0` turns it off) it asks ComfyUI to unload models.
 - **Desktop app to ComfyUI and the server.** At launch the panel opens a TCP connection to the configured loopback port to see if it is occupied. It sends no request data in this probe. While open it checks the ComfyUI queue every 2 seconds and keeps a WebSocket open to ComfyUI for job progress. It reads the server's `/health` and looks for ComfyUI on its usual local ports. On exit it reads the ComfyUI queue and checks MCP health for active work. A ComfyUI build the panel launches can make its own requests, for example through installed custom nodes.
 - **Render Bridge server to its desktop app.** Authenticated MCP lifecycle, catalog, settings, diagnostics, and update-check requests reach the desktop app over a temporary IPv4 loopback port. On Windows the app can reopen that same local port when it regains control of its original server process. The app sends a random challenge, and the server returns the action, any arguments, and a proof made with a per-launch secret. Replies can include status, preferences, configured folder paths, inventory metadata, or an exported workflow. The MCP bearer token stays on the client connection. The app probes the configured ComfyUI port before starting it and reads the local queue for diagnostics and before stopping ComfyUI. Catalog calls read the local ComfyUI node registry, model inventory, and registered folder routes as needed.

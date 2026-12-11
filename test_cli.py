@@ -1,0 +1,156 @@
+"""Set RENDER_BRIDGE_TEST_EXE to a CLI-enabled app build and run unittest test_cli."""
+
+import http.client
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import AsyncMock, patch
+
+import uvicorn
+
+import comfy_mcp_server as bridge
+from verify_render_bridge import PROTOCOL_VERSION, post_mcp
+
+
+@unittest.skipUnless(os.environ.get("RENDER_BRIDGE_TEST_EXE"), "requires an app build")
+class CliTests(unittest.TestCase):
+    def setUp(self):
+        self.token = secrets.token_urlsafe(32)
+        self.data = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.token_path = self.data / "token.txt"
+        self.token_path.write_text(self.token + "\n", encoding="ascii")
+        listener = self.enterContext(socket.socket())
+        listener.bind(("127.0.0.1", 0))
+        self.port = listener.getsockname()[1]
+        (self.data / "mcp-port").write_text(str(self.port), encoding="ascii")
+        self.env = {
+            **os.environ,
+            "RENDER_BRIDGE_DATA_DIR": str(self.data),
+            "MCP_PORT": "1",
+            "HTTP_PROXY": "http://127.0.0.1:1",
+            "ALL_PROXY": "http://127.0.0.1:1",
+            "NO_PROXY": "",
+        }
+        self.env.pop("MCP_TOKEN_FILE", None)
+        self.exe = str(Path(self.env["RENDER_BRIDGE_TEST_EXE"]).resolve(strict=True))
+        self.env["RENDER_BRIDGE_TEST_EXE"] = self.exe
+        self.start_server(listener)
+
+    def start_server(self, listener):
+        app = bridge.mcp.streamable_http_app(stateless_http=True, host="127.0.0.1")
+
+        def desktop_reply(_action, body):
+            return {"fixture": json.loads(body[2:])}
+
+        self.enterContext(patch.object(bridge, "_app_request", AsyncMock(side_effect=desktop_reply)))
+        # Keep all requests within the MCP app and the mock. No app or backend
+        # process is started, even if the host already has an installation.
+        server = uvicorn.Server(uvicorn.Config(
+            bridge.BearerAuth(app, self.token), access_log=False, log_level="error",
+        ))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+
+        def stop():
+            server.should_exit = True
+            thread.join(timeout=5)
+            self.assertFalse(thread.is_alive(), "MCP fixture failed to stop")
+
+        self.addCleanup(stop)
+        deadline = time.monotonic() + 5
+        while not server.started and thread.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(server.started, "MCP fixture failed to start")
+
+    def spawn(self, argv, input=None):
+        return subprocess.run(
+            argv, input=input, capture_output=True, encoding="utf-8",
+            env=self.env, timeout=10,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+
+    def cli(self, *args, input=None):
+        return self.spawn([self.exe, "cli", *args], input=input)
+
+    def success(self, process):
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertEqual(process.stderr, "")
+        self.assertNotIn(self.token, process.stdout)
+        return json.loads(process.stdout)
+
+    def failure(self, process, diagnostic):
+        self.assertNotEqual(process.returncode, 0)
+        self.assertEqual(process.stdout, "")
+        self.assertNotIn(self.token, process.stderr)
+        self.assertIn(diagnostic, process.stderr)
+
+    def mcp_session(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        self.addCleanup(connection.close)
+        headers = {
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.token}",
+        }
+        init, _ = post_mcp(connection, headers, "initialize", request_id=1, params={
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1"},
+        })
+        headers["MCP-Protocol-Version"] = init["protocolVersion"]
+        post_mcp(connection, headers, "notifications/initialized")
+        return connection, headers
+
+    def test_list_describe_and_read_only_calls_match_mcp(self):
+        connection, headers = self.mcp_session()
+        tools, _ = post_mcp(connection, headers, "tools/list", request_id=2)
+        self.assertEqual(self.success(self.cli("list")), tools)
+        definitions = {tool["name"]: tool for tool in tools["tools"]}
+        self.assertEqual(self.success(self.cli("describe", "get_appearance")), definitions["get_appearance"])
+        for name, arguments in (
+            ("get_appearance", {}),
+            ("get_app_diagnostics", {}),
+            ("export_pipeline", {"name": "fixture workflow with \"quotes\""}),
+        ):
+            with self.subTest(name=name):
+                expected, _ = post_mcp(connection, headers, "tools/call", request_id=3,
+                                       params={"name": name, "arguments": arguments})
+                encoded = json.dumps(arguments)
+                self.assertEqual(self.success(self.cli("call", name, encoded)), expected)
+                self.assertEqual(self.success(self.cli("call", name, "--stdin", input=encoded)), expected)
+
+    def test_missing_and_wrong_token_fail_without_stdout(self):
+        self.token_path.write_text("incorrect_" * 4, encoding="ascii")
+        self.failure(self.cli("list"), "rejected the private token")
+        self.token_path.unlink()
+        self.failure(self.cli("list"), "missing or unreadable")
+        self.assertFalse(self.token_path.exists())
+
+    def test_invalid_json_and_tool_fail_without_stdout(self):
+        self.failure(self.cli("call", "get_appearance", "[]"), "JSON object")
+        self.failure(self.cli("describe", "missing_tool"), "No MCP tool")
+        self.failure(self.cli("call", "missing_tool"), "reported an error")
+
+    @unittest.skipUnless(os.name == "nt", "Windows shell capture")
+    def test_windows_shells_capture_json_and_exit_code(self):
+        powershell = [
+            "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+            "& $env:RENDER_BRIDGE_TEST_EXE cli call get_appearance | Write-Output; exit $LASTEXITCODE",
+        ]
+        # cmd's command text uses cmd quoting, not the C runtime's argv rules.
+        cmd = 'cmd.exe /d /s /c ""%RENDER_BRIDGE_TEST_EXE%" cli call get_appearance"'
+        expected = self.success(self.cli("call", "get_appearance"))
+        for label, shell in (("PowerShell", powershell), ("cmd", cmd)):
+            with self.subTest(shell=label):
+                self.assertEqual(self.success(self.spawn(shell)), expected)
+        self.token_path.unlink()
+        for label, shell in (("PowerShell", powershell), ("cmd", cmd)):
+            with self.subTest(shell=label):
+                self.failure(self.spawn(shell), "missing or unreadable")
