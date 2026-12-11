@@ -5079,20 +5079,20 @@ async def set_gpu_mode(mode: Literal["images", "local-llm", "gaming"]) -> dict[s
             raise ToolError("Could not complete the GPU mode change. Check the current GPU mode.") from None
 
 
-async def _app_lifecycle(action: bytes) -> dict[str, str]:
+async def _app_request(action: bytes, body: bytes = b"") -> dict[str, Any]:
     try:
         port, key = os.environ.get("RENDER_BRIDGE_APP_CONTROL", "").split(":")
         secret = bytes.fromhex(key)
         if len(secret) != 32 or not 1 <= int(port) <= 65535:
             raise ValueError
     except ValueError:
-        raise ToolError("ComfyUI lifecycle controls require a Bridge started by the desktop app.") from None
+        raise ToolError("This operation requires a Bridge started by the desktop app.") from None
     try:
         async with asyncio.timeout(10):
-            reader, writer = await asyncio.open_connection("127.0.0.1", int(port), limit=4096)
+            reader, writer = await asyncio.open_connection("127.0.0.1", int(port), limit=4 * 1024 * 1024)
             try:
                 nonce = await reader.readexactly(16)
-                writer.write(action + hmac.digest(secret, nonce + action, "sha256"))
+                writer.write(action + hmac.digest(secret, nonce + action + body, "sha256") + body)
                 await writer.drain()
                 # The app sends one bounded line followed by EOF.
                 reply = json.loads(await reader.readline())
@@ -5100,10 +5100,17 @@ async def _app_lifecycle(action: bytes) -> dict[str, str]:
                 writer.close()
                 await writer.wait_closed()
     except (OSError, TimeoutError, ValueError, asyncio.IncompleteReadError):
-        raise ToolError("The desktop app did not confirm the ComfyUI operation. Check its status before retrying.") from None
+        raise ToolError("The desktop app did not confirm the operation. Check its status before retrying.") from None
     if isinstance(reply, dict) and isinstance(reply.get("error"), str):
         raise ToolError(reply["error"])
-    if not isinstance(reply, dict) or reply.get("comfyui") not in ("starting", "already_running", "stopped"):
+    if not isinstance(reply, dict):
+        raise ToolError("The desktop app returned an invalid reply.")
+    return reply
+
+
+async def _app_lifecycle(action: bytes) -> dict[str, str]:
+    reply = await _app_request(action)
+    if reply.get("comfyui") not in ("starting", "already_running", "stopped"):
         raise ToolError("The desktop app returned an invalid ComfyUI status.")
     return reply
 
@@ -5141,6 +5148,71 @@ async def stop_comfyui() -> dict[str, str]:
 async def restart_comfyui() -> dict[str, str]:
     """Restart app-owned ComfyUI only when its queue can be verified idle."""
     return await _control_comfyui(b"R")
+
+
+async def _catalog_request(operation: str, **arguments: Any) -> dict[str, Any]:
+    encoded = json.dumps({"operation": operation, **arguments}, ensure_ascii=False).encode()
+    if len(encoded) > 1024:
+        raise ToolError("Catalog request exceeds the size limit.")
+    return await _app_request(b"C", len(encoded).to_bytes(2, "big") + encoded)
+
+
+@mcp.tool(structured_output=False)
+async def list_nodes(offset: int = 0) -> dict[str, Any]:
+    """List loaded ComfyUI nodes. Use next_offset to request the next page."""
+    if not 0 <= offset <= 8192:
+        raise ToolError("Node inventory offset must be between 0 and 8192.")
+    return await _catalog_request("list_nodes", offset=offset)
+
+
+@mcp.tool(structured_output=False)
+async def list_node_packs() -> dict[str, Any]:
+    """List node packs managed by the desktop app, with commit and enabled state."""
+    return await _catalog_request("list_node_packs")
+
+
+@mcp.tool(structured_output=False)
+async def list_model_packs() -> dict[str, Any]:
+    """List the desktop catalog's downloadable model packs and their file sizes."""
+    return await _catalog_request("list_model_packs")
+
+
+@mcp.tool(structured_output=False)
+async def download_model_pack(name: str) -> dict[str, Any]:
+    """Start downloading missing files for an exact catalog pack name. Poll model_pack_status."""
+    return await _catalog_request("download_model_pack", name=name)
+
+
+@mcp.tool(structured_output=False)
+async def repair_model_pack(name: str) -> dict[str, Any]:
+    """Verify installed pack files and replace mismatches while keeping backups. Poll model_pack_status."""
+    return await _catalog_request("repair_model_pack", name=name)
+
+
+@mcp.tool(structured_output=False)
+async def model_pack_status(transfer_id: int | None = None) -> dict[str, Any]:
+    """Read transfer phase, byte progress, and outcome. Omit the ID for the latest transfer."""
+    return await _catalog_request("model_pack_status", transfer_id=transfer_id)
+
+
+@mcp.tool(structured_output=False)
+async def cancel_model_pack(transfer_id: int) -> dict[str, Any]:
+    """Request cancellation of a model transfer started via MCP. Poll until it settles."""
+    if not 1 <= transfer_id < 2**64:
+        raise ToolError("Use the transfer_id returned by the model pack tools.")
+    return await _catalog_request("cancel_model_pack", transfer_id=transfer_id)
+
+
+@mcp.tool(structured_output=False)
+async def list_pipelines() -> dict[str, Any]:
+    """List the desktop app's saved workflows and built-in pipeline revisions."""
+    return await _catalog_request("list_pipelines")
+
+
+@mcp.tool(structured_output=False)
+async def export_pipeline(name: str, builtin: bool = False, revision: int | None = None) -> dict[str, Any]:
+    """Return a saved workflow as API JSON or export a built-in pipeline's MCP tool and arguments."""
+    return await _catalog_request("export_pipeline", name=name, builtin=builtin, revision=revision)
 
 
 async def amain() -> None:

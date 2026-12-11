@@ -15,6 +15,58 @@ import comfy_mcp_server as bridge
 
 
 class HostControlsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_catalog_requires_bearer_and_forwards_an_authenticated_request(self):
+        key = b"c" * 32
+        seen = []
+
+        async def panel(reader, writer):
+            try:
+                nonce = b"catalog-nonce---"
+                writer.write(nonce)
+                await writer.drain()
+                header = await reader.readexactly(33)
+                length = await reader.readexactly(2)
+                body = await reader.readexactly(int.from_bytes(length, "big"))
+                self.assertEqual(header[:1], b"C")
+                self.assertEqual(header[1:], hmac.digest(key, nonce + b"C" + length + body, "sha256"))
+                seen.append(json.loads(body))
+                writer.write(b'{"packs":[]}\n')
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        app = bridge.mcp.streamable_http_app(stateless_http=True, host="127.0.0.1")
+        auth = bridge.BearerAuth(app, "fixture-bearer")
+        call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "list_model_packs", "arguments": {}}}
+        async with await asyncio.start_server(panel, "127.0.0.1", 0) as server, \
+                app.router.lifespan_context(app), httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=auth),
+                    base_url="http://127.0.0.1:8189",
+                    headers={"Accept": "application/json, text/event-stream"},
+                ) as client:
+            port = server.sockets[0].getsockname()[1]
+            with patch.dict(bridge.os.environ, {"RENDER_BRIDGE_APP_CONTROL": f"{port}:{key.hex()}"}):
+                for name, arguments in {
+                    "list_nodes": {}, "list_node_packs": {}, "list_model_packs": {},
+                    "download_model_pack": {"name": "Z-Image Turbo"},
+                    "repair_model_pack": {"name": "Z-Image Turbo"},
+                    "model_pack_status": {}, "cancel_model_pack": {"transfer_id": 1},
+                    "list_pipelines": {}, "export_pipeline": {"name": "Fixture"},
+                }.items():
+                    denied = await client.post("/mcp", json={
+                        **call, "params": {"name": name, "arguments": arguments},
+                    })
+                    self.assertEqual(denied.status_code, 401, name)
+                self.assertEqual(seen, [])
+                accepted = await client.post(
+                    "/mcp", json=call, headers={"Authorization": "Bearer fixture-bearer"},
+                )
+                self.assertEqual(accepted.status_code, 200)
+                self.assertEqual(seen, [{"operation": "list_model_packs"}])
+                self.assertIn("packs", accepted.text)
+
     async def test_modes_share_the_pause_flag_and_unload_policy(self):
         with tempfile.TemporaryDirectory() as folder, \
                 patch.object(bridge, "PAUSE_FLAG", Path(folder) / "test.flag"), \

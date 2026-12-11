@@ -253,3 +253,21 @@ These tools use the same bearer-authenticated `/mcp` endpoint as the render tool
 | `restart_comfyui` | Apply the stop safeguards, then launch the saved build. An already stopped build can be launched directly. |
 
 Start, stop and restart require a Bridge launched by the desktop app. A terminal or attached Bridge can read and set its own GPU mode. Use the original launcher for an externally started ComfyUI. Stop and restart refuse while a queue check is unavailable or work is active. Direct clients of ComfyUI can submit independently of Render Bridge, so coordinate with anyone using ComfyUI directly before changing its lifecycle.
+
+## Desktop catalog tools
+
+These tools use the bearer-authenticated `/mcp` endpoint and require Render Bridge to be launched by the desktop app. Use the names returned by the list tools.
+
+| Tool | What it does |
+| --- | --- |
+| `list_nodes(offset=0)` | Read loaded node names, titles, origins, categories, modules, and versions from the active ComfyUI build. Pass back `next_offset` to page through the inventory. |
+| `list_node_packs()` | Read the desktop app's managed node packs, their repositories and commits, and whether each is enabled. |
+| `list_model_packs()` | List the model packs available in the Models catalog, their licenses, and their files and sizes. |
+| `download_model_pack(name)` | Start downloading missing files from the named pack. |
+| `repair_model_pack(name)` | Verify installed files in the named pack, replace mismatches with catalog copies, and keep backups. Use download to fetch absent files. |
+| `model_pack_status(transfer_id=None)` | Check the current or most recent model transfer for this installation. Reports phase, bytes processed, total bytes, and the result when it finishes. |
+| `cancel_model_pack(transfer_id)` | Request cancellation of the named transfer ID. Poll its status until it settles. Completed files and resumable partial files stay on disk. |
+| `list_pipelines()` | List saved workflow names and built-in pipeline revisions. |
+| `export_pipeline(name, builtin=False, revision=None)` | Return a saved workflow as ComfyUI API JSON. Use `builtin=True` for Wan Animate 2 to export its MCP tool and arguments. Omit the revision for the latest saved options or the defaults if none are saved. |
+
+Model transfers use the desktop downloader's pinned catalog URLs, size and SHA-256 checks, and existing local folders registered with ComfyUI. A download or repair returns a transfer ID immediately. Start one transfer at a time and use status to follow scanning, verification and downloads. The desktop app retains the latest result until another transfer starts or the app closes. Pipeline export returns data in the MCP reply without starting a render. [Model and pipeline guide](pipelines.md)

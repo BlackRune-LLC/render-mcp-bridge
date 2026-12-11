@@ -51,6 +51,7 @@ enum ModelTab {
 
 #[derive(Default)]
 pub struct ModelManager {
+    catalog: crate::catalog_control::Catalog,
     connection: Option<Connection>,
     selected: Option<PathBuf>,
     destination_changed: bool,
@@ -72,13 +73,32 @@ pub struct ModelManager {
 
 impl ModelManager {
     pub fn downloading(&self) -> bool {
-        self.transfer.is_some()
+        self.transfer.is_some() || self.catalog.downloading()
     }
 
     pub fn cancel(&self) {
+        self.catalog.cancel();
         if let Some(transfer) = &self.transfer {
             transfer.cancel.store(true, Ordering::Relaxed);
         }
+    }
+
+    pub(crate) fn handle_catalog(
+        &mut self,
+        operation: crate::catalog_control::Operation,
+        installed: crate::setup::Installed,
+        settings: crate::setup::Settings,
+        ctx: &egui::Context,
+        reply: crate::host_control::Reply,
+    ) {
+        self.catalog.handle(
+            operation,
+            installed,
+            settings,
+            self.transfer.is_some(),
+            ctx,
+            reply,
+        );
     }
 
     pub fn destination_change(&self) -> Option<Option<&Path>> {
@@ -129,6 +149,9 @@ impl ModelManager {
     }
 
     pub fn update(&mut self, ctx: &egui::Context) {
+        if self.catalog.update() {
+            self.refresh(ctx);
+        }
         if let Some(scan) = &self.scan {
             match scan.try_recv() {
                 Ok(Ok(library)) => {
