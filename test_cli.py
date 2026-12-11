@@ -171,6 +171,7 @@ class CliTests(unittest.TestCase):
             "pipeline_test_status": {"job_id": "fixture-job"},
             "first_render_challenge": {},
             "verify_first_render_receipt": {"signed_path": "/files/fixture.png"},
+            "set_memory_options": {"ram_fallback": True, "min_free_ram_gb": 12.5},
         }.items():
             with self.subTest(tool=name):
                 result = self.success(self.cli("call", name, "--stdin", input=json.dumps(arguments)))

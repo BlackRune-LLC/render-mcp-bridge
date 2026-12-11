@@ -178,11 +178,15 @@ class HostControlsTests(unittest.IsolatedAsyncioTestCase):
             "set_start_at_sign_in": {"enabled": True},
             "check_app_update": {},
             "get_storage_folders": {},
+            "set_memory_options": {"ram_fallback": True, "min_free_ram_gb": 12.5},
         }
         invalid = [
             ("set_appearance", {"theme": "../other"}),
             ("set_start_at_sign_in", {"enabled": "true"}),
             ("set_start_at_sign_in", {"enabled": 1}),
+            ("set_memory_options", {"ram_fallback": 1}),
+            ("set_memory_options", {"ram_fallback": True, "min_free_ram_gb": "8"}),
+            ("set_memory_options", {"ram_fallback": True, "min_free_ram_gb": -1}),
         ]
         app = bridge.mcp.streamable_http_app(stateless_http=True, host="127.0.0.1")
         auth = bridge.BearerAuth(app, "fixture-bearer")

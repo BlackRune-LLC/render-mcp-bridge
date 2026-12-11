@@ -62,6 +62,7 @@ tools are available through `cli call` as well.
 | --- | --- |
 | `check_prerequisites` | Checks Python and WinGet availability, detects running local ComfyUI builds, and checks the configured build's API, asset-folder pairing, launch support, and starter model availability. It returns readiness and local ports without executable or asset paths. |
 | `get_server_options`, `get_network_state` | Read saved options and refresh the current listener, eligible private IPv4 addresses and Tailscale status. The network result identifies a public URL override by presence only. |
+| `set_memory_options` | Save the RAM fallback switch and optionally the amount of system RAM to reserve. The Bridge uses the new settings on its next start. |
 | `inspect_comfy_queue` | Returns running and pending counts, up to 100 IDs in each list, and node progress when available. `external_or_untracked` identifies jobs outside this Bridge's recent and active job records. |
 | `list_installed_models` | Refreshes installed model identifiers, reported local folders and matching catalog links. Pass `next_offset` as `offset` for the next page. |
 | `verify_model_pack` | Starts a read-only size and checksum check for the exact `name` from `list_model_packs`. Poll `model_pack_status` with the returned `transfer_id` for progress, verified count, missing files and mismatches. |
@@ -72,6 +73,14 @@ tools are available through `cli call` as well.
 These calls leave ComfyUI's lifecycle unchanged. Queue and model checks need
 the configured ComfyUI API to be reachable. Setup and theme exports return data
 for the caller to save. Theme import takes JSON data from the caller.
+
+For example, to allow fallback with a 12 GiB system RAM reserve, pass the same JSON as an MCP tool argument or through the CLI.
+
+```powershell
+'{"ram_fallback":true,"min_free_ram_gb":12}' | & $bridge cli call set_memory_options --stdin
+```
+
+Omit `min_free_ram_gb` to keep the saved reserve. Read the active settings and spill estimate in `server_status`. [Memory estimate reference](configuration.md#model-memory-estimates)
 
 ### Rotate the connection token
 

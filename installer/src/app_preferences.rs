@@ -1,7 +1,7 @@
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Operation {
     GetAppDiagnostics {},
@@ -17,6 +17,10 @@ pub(crate) enum Operation {
     GetStorageFolders {},
     CheckPrerequisites {},
     GetServerOptions {},
+    SetMemoryOptions {
+        ram_fallback: bool,
+        min_free_ram_gb: Option<f64>,
+    },
     GetNetworkState {
         active_address: Option<std::net::Ipv4Addr>,
         network_listening: bool,
@@ -124,6 +128,32 @@ mod windows {
                 Operation::GetServerOptions {} => reply.send(
                     server_options::load(&installed.data_dir).map(|saved| json!({"saved": saved})),
                 ),
+                Operation::SetMemoryOptions {
+                    ram_fallback,
+                    min_free_ram_gb,
+                } => {
+                    let data = &installed.data_dir;
+                    if self.server_editor.has_unsaved_changes()
+                        || self.startup_setting.as_ref().is_some_and(|setting| {
+                            setting.open && setting.server.has_unsaved_changes()
+                        })
+                    {
+                        reply.send(Err(
+                            "Finish editing the server options in the app first.".into()
+                        ));
+                        return;
+                    }
+                    let result =
+                        server_options::set_memory_options(data, ram_fallback, min_free_ram_gb)
+                            .map(|saved| {
+                                self.server_editor.reload(data);
+                                if let Some(setting) = &mut self.startup_setting {
+                                    setting.server.reload(data);
+                                }
+                                json!({"saved": saved, "applies_after_restart": true})
+                            });
+                    reply.send(result);
+                }
                 Operation::GetNetworkState {
                     active_address,
                     network_listening,
