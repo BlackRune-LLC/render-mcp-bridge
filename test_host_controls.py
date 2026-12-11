@@ -260,6 +260,16 @@ class HostControlsTests(unittest.IsolatedAsyncioTestCase):
                 "network_listening": False, "public_urls_overridden": True,
             })
 
+    async def test_queue_prioritizes_restored_active_ids_over_recent_history(self):
+        with patch.object(bridge, "_jobs", {
+            "fixture": {"status": "recovering", "prompt_ids": ["restored-active"]},
+        }), patch.object(bridge, "_recent_prompt_ids", [f"recent-{n}" for n in range(128)]), \
+                patch.object(bridge, "_preferences_request", AsyncMock(return_value={})) as app:
+            await bridge.inspect_comfy_queue()
+            ids = app.await_args.kwargs["bridge_prompt_ids"]
+            self.assertEqual(len(ids), 128)
+            self.assertEqual(ids[:2], ["restored-active", "recent-127"])
+
     async def test_authenticated_mcp_dispatch_checks_inflight_requests(self):
         app = bridge.mcp.streamable_http_app(stateless_http=True, host="127.0.0.1")
         release = asyncio.Event()

@@ -5319,10 +5319,11 @@ async def get_network_state() -> dict[str, Any]:
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
 async def inspect_comfy_queue() -> dict[str, Any]:
     """Inspect the current ComfyUI queue, including jobs outside this Bridge's records."""
-    known = dict.fromkeys(reversed(_recent_prompt_ids))
+    known: dict[str, None] = {}
     for job in _jobs.values():
         if job["status"] in JOB_ACTIVE:
             known.update(dict.fromkeys(job["prompt_ids"]))
+    known.update(dict.fromkeys(reversed(_recent_prompt_ids)))
     return await _preferences_request("inspect_comfy_queue", bridge_prompt_ids=list(known)[:128])
 
 
