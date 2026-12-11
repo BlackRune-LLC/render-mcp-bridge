@@ -294,6 +294,7 @@ struct ApplyWindow {
     error: Option<String>,
     warnings: Vec<String>,
     finished: bool,
+    reopened: bool,
     cancel: Arc<AtomicBool>,
 }
 
@@ -311,6 +312,7 @@ impl ApplyWindow {
             error: None,
             warnings: Vec::new(),
             finished: false,
+            reopened: false,
             cancel: Arc::new(AtomicBool::new(false)),
         };
         let request = match request {
@@ -372,8 +374,20 @@ impl ApplyWindow {
                 .and_then(|installed| crate::shortcuts::open_monitor(&installed))
         };
         match result {
-            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            Err(error) => self.error = Some(error),
+            Ok(()) => {
+                self.reopened = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(error) => {
+                self.error = Some(if self.finished {
+                    format!(
+                        "{error} The downloaded setup was kept at {}.",
+                        stage.display()
+                    )
+                } else {
+                    error
+                });
+            }
         }
     }
 }
@@ -419,9 +433,15 @@ impl eframe::App for ApplyWindow {
                 }
             }
         }
-        if self.worker.is_some() && ctx.input(|input| input.viewport().close_requested()) {
-            self.cancel.store(true, Ordering::Relaxed);
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if ctx.input(|input| input.viewport().close_requested()) {
+            if self.worker.is_some() {
+                self.cancel.store(true, Ordering::Relaxed);
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else if self.finished && !self.reopened && self.error.is_none() {
+                // A committed update still hands off after the window is dismissed.
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.reopen(ctx);
+            }
         }
     }
 

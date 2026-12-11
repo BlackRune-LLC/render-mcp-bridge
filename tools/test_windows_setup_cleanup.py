@@ -91,7 +91,7 @@ def map_image(handle):
     return mapping
 
 
-def scenario(image, root, keep_mapped):
+def scenario(image, root, keep_mapped, source_is_installed=False):
     root.mkdir()
     downloads = root / "Downloads"
     downloads.mkdir()
@@ -99,7 +99,7 @@ def scenario(image, root, keep_mapped):
     installed.mkdir()
     local = root / "Local"
     local.mkdir()
-    source = downloads / "Render Bridge (download).exe"
+    source = downloads / ("RenderBridge.exe" if source_is_installed else "Render Bridge (download).exe")
     other = downloads / "Unrelated.exe"
     app = installed / "RenderBridge.exe"
     for destination in (source, other, app):
@@ -108,6 +108,9 @@ def scenario(image, root, keep_mapped):
     with app.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").digest()
     (installed / "render-bridge-app.owner").write_bytes(b"Render Bridge app v1\n" + digest)
+    if source_is_installed:
+        (downloads / "render-bridge-install.owner").write_bytes(b"Render Bridge installer v1\n")
+        (downloads / "render-bridge-app.owner").write_bytes(b"Render Bridge app v1\n" + digest)
 
     desktop_name = f"RBSetupCleanup_{uuid.uuid4().hex}"
     desktop = win32service.CreateDesktop(desktop_name, 0, 0x01ff, None)
@@ -132,6 +135,12 @@ def scenario(image, root, keep_mapped):
             app, ["--finish-setup", installed, source_pid, source, identity, "close"],
             desktop_name, env, source_input, helper_output,
         )
+        if source_is_installed:
+            wait(helper_process, "Cleanup did not reject a second installed app as its source")
+            assert win32process.GetExitCodeProcess(helper_process) != 0
+            assert not win32pipe.PeekNamedPipe(helper_read, 1)[1]
+            assert source.is_file(), "Cleanup affected a verified installation"
+            return
         ready(helper_read)
         assert source.is_file(), "Setup was deleted before the source process exited"
 
@@ -180,6 +189,8 @@ def main():
         print("Passed: hidden helper waits for the executable image section to release")
         scenario(image, root / "held image", keep_mapped=True)
         print("Passed: hidden helper exits and reports the retained path when Windows keeps the image mapped")
+        scenario(image, root / "installed source", keep_mapped=False, source_is_installed=True)
+        print("Passed: hidden helper refuses to remove the app from another verified installation")
 
 
 if __name__ == "__main__":

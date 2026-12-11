@@ -35,17 +35,6 @@ fn key_path(data: &Path) -> String {
     format!(r"{UNINSTALL_ROOT}\{KEY_PREFIX}{hash:016x}")
 }
 
-fn display_name(data: &Path) -> String {
-    let default = crate::setup::default_data_dir().ok();
-    let is_default = default.is_some_and(|default| {
-        default.to_string_lossy().to_lowercase() == data.to_string_lossy().to_lowercase()
-    });
-    match data.file_name().and_then(|name| name.to_str()) {
-        Some(folder) if !is_default => format!("Render Bridge ({folder})"),
-        _ => "Render Bridge".into(),
-    }
-}
-
 struct Key(HKEY);
 
 impl Drop for Key {
@@ -106,7 +95,7 @@ pub(crate) fn register(data: &Path, executable: &Path) -> Result<(), String> {
         windows_argument(executable_text),
         windows_argument(data_text)
     );
-    key.text("DisplayName", &display_name(data))?;
+    key.text("DisplayName", "Render Bridge")?;
     key.text("DisplayVersion", env!("CARGO_PKG_VERSION"))?;
     key.text("Publisher", PUBLISHER)?;
     key.text("DisplayIcon", &format!("{executable_text},0"))?;

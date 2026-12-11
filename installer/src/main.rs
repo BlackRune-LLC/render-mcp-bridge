@@ -2736,10 +2736,17 @@ impl Installer {
     fn prerequisites_screen(&mut self, ui: &mut Ui) {
         header(ui, "Prerequisites", APP_DESCRIPTION);
         #[cfg(windows)]
-        caption(
-            ui,
-            "Setup installs one program, RenderBridge.exe. This setup file deletes itself when setup finishes. If setup fails or you cancel, the file stays so you can try again.",
-        );
+        if self
+            .setup_source
+            .as_ref()
+            .and_then(|source| source.as_ref().ok())
+            .is_none_or(setup_cleanup::SetupSource::is_download)
+        {
+            caption(
+                ui,
+                "Setup installs one program, RenderBridge.exe. This setup file deletes itself when setup finishes. If setup fails or you cancel, the file stays so you can try again.",
+            );
+        }
         let idle = self.worker.is_none();
         let ready = self.python_ready();
         let python_status = if self.python_check_failed {

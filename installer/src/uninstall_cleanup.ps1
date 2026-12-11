@@ -99,16 +99,19 @@ public static class RenderBridgeUninstall {
     try {
         $image = [RenderBridgeUninstall]::Open($program, $false, $false, 5)
         try {
-            if ([RenderBridgeUninstall]::Id($image) -cne $env:RENDER_BRIDGE_UNINSTALL_ID) {
-                throw 'The staged uninstaller was replaced.'
-            }
-            $start = New-Object System.Diagnostics.ProcessStartInfo
-            $start.FileName = $program
-            $start.Arguments = $env:RENDER_BRIDGE_UNINSTALL_ARGS
-            $start.WorkingDirectory = [Environment]::SystemDirectory
-            $start.UseShellExecute = $false
-            $start.CreateNoWindow = $true
-            $process = [Diagnostics.Process]::Start($start)
+            $pin = [RenderBridgeUninstall]::Open($program, $false, $false, 1)
+            try {
+                if ([RenderBridgeUninstall]::Id($pin) -cne $env:RENDER_BRIDGE_UNINSTALL_ID) {
+                    throw 'The staged uninstaller was replaced.'
+                }
+                $start = New-Object System.Diagnostics.ProcessStartInfo
+                $start.FileName = $program
+                $start.Arguments = $env:RENDER_BRIDGE_UNINSTALL_ARGS
+                $start.WorkingDirectory = [Environment]::SystemDirectory
+                $start.UseShellExecute = $false
+                $start.CreateNoWindow = $true
+                $process = [Diagnostics.Process]::Start($start)
+            } finally { $pin.Dispose() }
             try { $process.WaitForExit() } finally { $process.Dispose() }
             $delete = [RenderBridgeUninstall]::Open($program, $false, $true, 1)
             try {

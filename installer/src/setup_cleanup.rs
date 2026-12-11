@@ -2,7 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
@@ -78,6 +78,7 @@ impl Identity {
 pub(crate) struct SetupSource {
     path: PathBuf,
     identity: Identity,
+    installed_copy: bool,
     _image: File,
 }
 
@@ -86,18 +87,24 @@ impl SetupSource {
         let path = std::env::current_exe().map_err(|_| HANDOFF_ERROR)?;
         let image = app_image::open_image(&path, FILE_SHARE_READ.0).map_err(|_| retained(&path))?;
         let identity = Identity::read(&image).map_err(|_| retained(&path))?;
+        let installed_copy = is_installed_copy(&path);
         Ok(Self {
             path,
             identity,
+            installed_copy,
             _image: image,
         })
+    }
+
+    pub(crate) fn is_download(&self) -> bool {
+        !self.installed_copy
     }
 
     /// The installed child acknowledges the verified request before the source
     /// exits. Opening the app after cleanup follows the setup checkbox.
     pub(crate) fn finish(&self, data: &Path, open: bool) -> Result<(), String> {
         let app = app_image::installed(data).map_err(|_| retained(&self.path))?;
-        if update_handoff::same_image(&self.path, &app) {
+        if self.installed_copy || update_handoff::same_image(&self.path, &app) {
             if open {
                 setup::quiet_command(app)
                     .current_dir(data)
@@ -153,7 +160,10 @@ pub(crate) fn finish(args: impl Iterator<Item = OsString>) -> Result<Option<Path
         _ => return Err(HANDOFF_ERROR.into()),
     };
     let current = std::env::current_exe().map_err(|_| HANDOFF_ERROR)?;
-    if !app_image::belongs_to(&data, &current) || update_handoff::same_image(&source, &current) {
+    if !app_image::belongs_to(&data, &current)
+        || update_handoff::same_image(&source, &current)
+        || is_installed_copy(&source)
+    {
         return Err(HANDOFF_ERROR.into());
     }
     let parents = uninstall::pin_local_directories(source.parent().ok_or(HANDOFF_ERROR)?)?;
@@ -185,6 +195,11 @@ pub(crate) fn finish(args: impl Iterator<Item = OsString>) -> Result<Option<Path
     }
     drop(parents);
     Ok(open.then_some(data))
+}
+
+fn is_installed_copy(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|data| app_image::belongs_to(data, path))
 }
 
 pub(crate) fn same_contents(source: &File, app: &Path) -> bool {
@@ -258,18 +273,40 @@ pub(crate) fn read_notice(data: &Path) -> Option<String> {
     notice.strip_prefix(NOTICE_HEADER).map(str::to_owned)
 }
 
-fn record_notice(data: &Path, message: &str) -> io::Result<()> {
+pub(crate) fn record_notice(data: &Path, message: &str) -> io::Result<()> {
     let path = data.join(NOTICE_FILE);
-    let content = format!("{NOTICE_HEADER}{message}");
-    let mut staged = tempfile::NamedTempFile::new_in(data)?;
-    staged.write_all(content.as_bytes())?;
-    staged.as_file().sync_all()?;
-    if read_notice(data).is_some() {
-        staged.persist(&path).map_err(|error| error.error)?;
-    } else {
-        staged
-            .persist_noclobber(&path)
-            .map_err(|error| error.error)?;
+    let opened = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(&path);
+    match opened {
+        Ok(mut file) => {
+            Identity::read(&file)?;
+            let mut header = [0; NOTICE_HEADER.len()];
+            file.read_exact(&mut header)?;
+            if header != NOTICE_HEADER.as_bytes()
+                || file.metadata()?.len() + message.len() as u64 + 1 > NOTICE_LIMIT
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid cleanup notice",
+                ));
+            }
+            file.seek(SeekFrom::End(0))?;
+            write!(file, "\n{message}")?;
+            file.sync_all()?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut staged = tempfile::NamedTempFile::new_in(data)?;
+            write!(staged, "{NOTICE_HEADER}{message}")?;
+            staged.as_file().sync_all()?;
+            staged
+                .persist_noclobber(path)
+                .map_err(|error| error.error)?;
+        }
+        Err(error) => return Err(error),
     }
     Ok(())
 }

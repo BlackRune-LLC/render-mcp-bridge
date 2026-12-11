@@ -215,7 +215,7 @@ fn available_port(installed: &Installed) -> Result<u16, String> {
         .ok_or("The Bridge port is missing.")?;
     TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|error| {
         if error.kind() == ErrorKind::AddrInUse {
-            format!("Another program is using Render Bridge's port {port}. Close that program or choose a different MCP port in setup.")
+            format!("Another program is using Render Bridge's port {port}. Close that program or reopen setup with a different MCP_PORT.")
         } else {
             format!("Could not listen on port {port}. Check your permissions or reopen setup with a different MCP_PORT.")
         }
