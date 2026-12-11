@@ -689,12 +689,56 @@ fn model_available(data: &Value, node: &str, field: &str, filename: &str) -> Opt
 }
 
 pub(crate) fn loopback_agent(timeout: Duration) -> ureq::Agent {
-    ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
         .timeout_global(Some(timeout))
-        .build()
-        .into()
+        .build();
+    ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::new(),
+        LoopbackResolver,
+    )
+}
+
+/// Resolves loopback hosts on the calling thread and refuses every other host.
+///
+/// ureq's default resolver starts a new thread for each request that has a
+/// timeout, so every queue check and status probe started one. In this OpenGL
+/// app each new thread can leave graphics driver memory behind, which made the
+/// monitor grow for as long as it ran. A loopback name resolves without the
+/// network, so it needs no timeout and no thread.
+#[derive(Debug)]
+struct LoopbackResolver;
+
+impl ureq::unversioned::resolver::Resolver for LoopbackResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        if !uri.host().is_some_and(is_loopback_host) {
+            return Err(ureq::Error::HostNotFound);
+        }
+        // The default resolver resolves on this thread when no timeout applies.
+        let timeout = ureq::unversioned::transport::NextTimeout {
+            after: ureq::unversioned::transport::time::Duration::NotHappening,
+            ..timeout
+        };
+        ureq::unversioned::resolver::DefaultResolver::default().resolve(uri, config, timeout)
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let address = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    address.eq_ignore_ascii_case("localhost")
+        || address
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
 pub struct Probe {
@@ -1700,6 +1744,20 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::thread;
+
+    #[test]
+    fn loopback_agent_resolves_only_loopback_hosts() {
+        for host in ["localhost", "LocalHost", "127.0.0.1", "127.8.9.10", "[::1]"] {
+            assert!(is_loopback_host(host), "{host}");
+        }
+        for host in ["example.com", "localhost.example", "10.0.0.1", "[::2]", ""] {
+            assert!(!is_loopback_host(host), "{host}");
+        }
+        let refused = loopback_agent(Duration::from_secs(2))
+            .get("http://example.com/")
+            .call();
+        assert!(matches!(refused, Err(ureq::Error::HostNotFound)));
+    }
 
     #[test]
     fn moved_paths_replace_only_whole_folder_prefixes() {

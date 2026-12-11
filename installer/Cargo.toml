@@ -1,6 +1,6 @@
 [package]
 name = "render-bridge-setup"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 license = "MIT"
 description = "Desktop setup wizard for the Render Bridge image MCP server"
@@ -15,7 +15,8 @@ ring = "0.17.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-ureq = { version = "3.2.0", features = ["json"] }
+# setup::LoopbackResolver uses ureq::unversioned, which may change in a minor release.
+ureq = { version = "~3.5.2", features = ["json"] }
 url = "2"
 
 [target.'cfg(unix)'.dependencies]

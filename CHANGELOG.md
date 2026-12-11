@@ -1,5 +1,10 @@
 # Render Bridge changelog
 
+## 0.4.2
+
+- On Windows, the Render Bridge app reuses threads for queue and server checks. This fixes a leak on NVIDIA OpenGL that could add about 300 MB per hour while the app was open.
+- The desktop panel uses a smaller font atlas to reduce idle memory. The MCP server loads Pillow when an image operation first needs it, so queue and health checks can run without loading it.
+
 ## 0.4.1
 
 - On Windows, the update window's **Install signed build** is now **Install unsigned build** and installs the release build. Release builds are unsigned, so the old button always failed. It still checks that the download's size and SHA-256 match the GitHub release and that no jobs are running, and a signature that is present but does not verify still stops the install. Updating from 0.4.0 still takes the manual download once.
