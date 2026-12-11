@@ -7,6 +7,7 @@ use eframe::egui;
 use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, TcpListener};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -38,9 +39,13 @@ impl Client {
 pub struct RunningBridge {
     pub(crate) process: OwnedProcess,
     pub(crate) mcp_url: String,
-    marker: tempfile::NamedTempFile,
+    _marker: Option<tempfile::NamedTempFile>,
+    id: String,
+    app_dir: PathBuf,
     settings: setup::Settings,
     pub(crate) control: Option<host_control::Channel>,
+    #[cfg(windows)]
+    saved_control: Option<host_control::ChannelCredentials>,
 }
 
 impl RunningBridge {
@@ -71,19 +76,34 @@ impl RunningBridge {
         Ok(Self {
             process,
             mcp_url: installed.mcp_url.clone(),
-            marker,
+            id: id.to_string_lossy().into_owned(),
+            _marker: Some(marker),
+            app_dir: installed.app_dir.clone(),
             settings: settings.clone(),
             control,
+            #[cfg(windows)]
+            saved_control: None,
         })
     }
 
     pub fn id(&self) -> String {
-        self.marker
-            .path()
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned()
+        self.id.clone()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn recovery(&self) -> Option<RecoverableBridge> {
+        Some(RecoverableBridge {
+            identity: self.process.identity()?,
+            mcp_url: self.mcp_url.clone(),
+            app_dir: self.app_dir.clone(),
+            settings: self.settings.clone(),
+            id: self.id.clone(),
+            control: self
+                .control
+                .as_ref()
+                .map(host_control::Channel::credentials)
+                .or_else(|| self.saved_control.clone()),
+        })
     }
 
     pub fn is_running(&mut self) -> bool {
@@ -103,9 +123,41 @@ impl RunningBridge {
         installed: &Installed,
         settings: &setup::Settings,
     ) -> bool {
-        self.marker.path().parent() == Some(installed.app_dir.as_path())
+        self.app_dir == installed.app_dir
             && self.mcp_url == installed.mcp_url
             && self.matches_settings(settings)
+    }
+}
+
+#[cfg(windows)]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct RecoverableBridge {
+    identity: crate::server_lifecycle::JobKeeper,
+    mcp_url: String,
+    app_dir: PathBuf,
+    settings: setup::Settings,
+    id: String,
+    control: Option<host_control::ChannelCredentials>,
+}
+
+#[cfg(windows)]
+impl RecoverableBridge {
+    pub(crate) fn reopen(self, ctx: &egui::Context) -> Option<RunningBridge> {
+        let process = OwnedProcess::recover(self.identity)?;
+        let control = self
+            .control
+            .clone()
+            .and_then(|credentials| host_control::Channel::restore(ctx.clone(), credentials).ok());
+        Some(RunningBridge {
+            process,
+            mcp_url: self.mcp_url,
+            _marker: None,
+            id: self.id,
+            app_dir: self.app_dir,
+            settings: self.settings,
+            control,
+            saved_control: self.control,
+        })
     }
 }
 
@@ -156,7 +208,12 @@ impl Drop for RunningBridge {
         if !self.process.owns_shutdown() {
             return;
         }
-        drop(self.process.child.stdin.take());
+        if let Some(child) = &mut self.process.child {
+            drop(child.stdin.take());
+        } else {
+            let _ = self.process.stop();
+            return;
+        }
         let deadline = Instant::now() + Duration::from_secs(3);
         while self.is_running() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(40));
