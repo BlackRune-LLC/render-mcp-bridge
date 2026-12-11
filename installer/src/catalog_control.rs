@@ -949,8 +949,13 @@ mod tests {
                         Err(error) => panic!("{error}"),
                     }
                 };
+                // Windows can inherit non-blocking mode from the listener.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(2)))
                     .unwrap();
                 let mut request = String::new();
                 let mut reader = BufReader::new(&stream);
