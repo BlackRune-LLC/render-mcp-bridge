@@ -31,7 +31,7 @@ For a server started with a custom port or token file, set `MCP_PORT`
 to match that server. `MCP_TOKEN_FILE` holds the file path.
 
 In PowerShell 7, set `$bridge` to the path of the installed
-`RenderBridgeMonitor.exe`, then use a pipeline to wait for the windowed
+`RenderBridge.exe`, then use a pipeline to wait for the windowed
 executable and capture its output.
 
 ```powershell

@@ -251,6 +251,8 @@ fn start_installer(data: &Path, release: &Release, staging: StagedInstaller) -> 
 }
 
 pub(crate) struct Completion {
+    pub(crate) start_entry: bool,
+    pub(crate) monitor_removed: bool,
     pub(crate) download_removed: bool,
     pub(crate) cleanup_warning: Option<String>,
 }
@@ -263,6 +265,12 @@ impl Completion {
                 utility_ui::heading(ui, UtilityIcon::Download, "Updated", None);
                 utility_ui::scroll_body(ui, "update-completion-body", |ui| {
                     caption(ui, "✓ Settings, token and pipelines kept");
+                    if self.start_entry {
+                        caption(ui, "✓ One Start menu entry");
+                    }
+                    if self.monitor_removed {
+                        caption(ui, "✓ Old monitor program removed");
+                    }
                     if self.download_removed {
                         caption(ui, "✓ Downloaded setup file removed");
                     }
@@ -345,7 +353,12 @@ impl ApplyWindow {
                             let _ = send.send(ApplyEvent::Progress(message.into()));
                             ctx.request_repaint();
                         },
-                        update_handoff::replace_monitor,
+                        |installed| {
+                            for warning in update_handoff::replace_monitor(installed)? {
+                                report(&warning);
+                            }
+                            Ok(())
+                        },
                     )
                     .map(|installed| installed.data_dir)
                 });

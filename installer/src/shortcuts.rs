@@ -155,6 +155,86 @@ pub(crate) fn existing_monitor_executable(data: &Path) -> Result<PathBuf, String
 }
 
 #[cfg(windows)]
+pub(crate) fn legacy_monitor_marker(data: &Path) -> PathBuf {
+    data.join(MONITOR_DIR).join(MONITOR_OWNER)
+}
+
+#[cfg(windows)]
+pub(crate) fn retire_legacy_monitor(data: &Path) -> Result<(), String> {
+    use std::fs::{self, OpenOptions};
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Foundation::{ERROR_DIR_NOT_EMPTY, GENERIC_READ};
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    };
+
+    let executable = monitor_executable(data);
+    let owner = legacy_monitor_marker(data);
+    let folder = data.join(MONITOR_DIR);
+    let retained = || {
+        format!(
+            "The old Render Bridge monitor was kept at {}. Close it and run setup again.",
+            executable.display()
+        )
+    };
+    let missing = |path: &Path| {
+        matches!(
+            fs::symlink_metadata(path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        )
+    };
+    if missing(&owner) && missing(&executable) {
+        return Ok(());
+    }
+
+    let _data = crate::uninstall::pin_install_directories(data)?;
+    verify_monitor_directory(&folder)?;
+    let open = |path: &Path, flags: u32| {
+        OpenOptions::new()
+            .access_mode(GENERIC_READ.0 | DELETE.0)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | flags)
+            .open(path)
+    };
+    let directory = open(&folder, FILE_FLAG_BACKUP_SEMANTICS.0).map_err(|_| retained())?;
+    if !directory
+        .metadata()
+        .is_ok_and(|entry| entry.is_dir() && !is_reparse(&entry))
+    {
+        return Err(retained());
+    }
+    let marker = open(&owner, 0).map_err(|_| retained())?;
+    crate::setup_cleanup::Identity::read(&marker).map_err(|_| retained())?;
+    let mut stamp = Vec::new();
+    (&marker)
+        .take((MONITOR_OWNER_CONTENTS.len() + 1) as u64)
+        .read_to_end(&mut stamp)
+        .map_err(|_| retained())?;
+    if stamp != MONITOR_OWNER_CONTENTS {
+        return Err(retained());
+    }
+    match open(&executable, 0) {
+        Ok(file) => {
+            crate::setup_cleanup::Identity::read(&file).map_err(|_| retained())?;
+            crate::setup_cleanup::delete_staged_image(&file).map_err(|_| retained())?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(retained()),
+    }
+    startup_delete(&marker).map_err(|_| retained())?;
+    drop(marker);
+    match startup_delete(&directory) {
+        Ok(()) => Ok(()),
+        Err(error) if error.code() == ERROR_DIR_NOT_EMPTY.to_hresult() => Ok(()),
+        Err(_) => Err(retained()),
+    }
+}
+
+#[cfg(windows)]
+use crate::startup::delete_by_handle as startup_delete;
+
+#[cfg(windows)]
 pub(crate) fn remove_monitor_links(data: &Path, executable: &Path) -> Result<(), String> {
     use std::ffi::OsString;
     use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_Startup};
@@ -202,26 +282,20 @@ pub(crate) fn repoint_moved_links(old: &Path, new: &Path) -> Vec<String> {
         ];
     };
     let mut problems = Vec::new();
-    for (folder, name, tray, description) in [
-        (
-            FOLDERID_Programs,
-            MONITOR_LINK_NAME,
-            false,
-            "Open Render Bridge",
-        ),
-        (
-            FOLDERID_Desktop,
-            DESKTOP_LINK_NAME,
-            false,
-            "Check ComfyUI jobs and control Render Bridge Gaming Mode",
-        ),
+    for (folder, name, tray, dedicated) in [
+        (FOLDERID_Programs, MONITOR_LINK_NAME, false, false),
+        (FOLDERID_Desktop, DESKTOP_LINK_NAME, false, false),
+        (FOLDERID_Startup, MONITOR_LINK_NAME, true, false),
         (
             FOLDERID_Startup,
-            MONITOR_LINK_NAME,
+            crate::windows_migration::LEGACY_STARTUP,
             true,
-            "Start Render Bridge hidden in the notification area",
+            true,
         ),
     ] {
+        if dedicated && !crate::setup::attach_only(new) {
+            continue;
+        }
         let Ok(folder) = windows_known_folder(&folder, "") else {
             continue;
         };
@@ -233,7 +307,13 @@ pub(crate) fn repoint_moved_links(old: &Path, new: &Path) -> Vec<String> {
             }
             arguments
         }
-        let arguments = |data| link_arguments(data, tray);
+        let arguments = |data| {
+            if dedicated {
+                vec!["--start-attached-if-enabled", data]
+            } else {
+                link_arguments(data, tray)
+            }
+        };
         let old_arguments: Vec<OsString> = arguments(old_text)
             .into_iter()
             .map(OsString::from)
@@ -268,16 +348,45 @@ pub(crate) fn repoint_moved_links(old: &Path, new: &Path) -> Vec<String> {
         };
         let staged = staging.path().join(name);
         let retired = staging.path().join("previous.lnk");
-        if write_windows_link(&staged, &new_executable, directory, &command, description).is_err()
-            || std::fs::rename(&link, &retired).is_err()
+        let Ok(_parents) = crate::uninstall::pin_install_directories(&folder) else {
+            problems.push(failed());
+            continue;
+        };
+        let Ok(Some(old_link)) =
+            crate::startup::open_owned_link_for_move(&link, &old_executable, &old_arguments)
+        else {
+            problems.push(failed());
+            continue;
+        };
+        if write_windows_link(
+            &staged,
+            &new_executable,
+            directory,
+            &command,
+            crate::APP_DESCRIPTION,
+        )
+        .is_err()
+            || crate::app_image::rename_without_replacing(&old_link, &retired).is_err()
         {
             problems.push(failed());
             continue;
         }
         if std::fs::rename(&staged, &link).is_err() {
-            // Put the old link back; the staging folder removes the rest.
-            let _ = std::fs::rename(&retired, &link);
+            if crate::app_image::rename_without_replacing(&old_link, &link).is_err() {
+                // Keep the exact old verified link if a different file now owns the destination.
+                let _ = staging.keep();
+                problems.push(format!(
+                    "The previous shortcut was kept at {}.",
+                    retired.display()
+                ));
+            }
             problems.push(failed());
+        } else if crate::startup::delete_by_handle(&old_link).is_err() {
+            let _ = staging.keep();
+            problems.push(format!(
+                "The previous shortcut was kept at {}.",
+                retired.display()
+            ));
         }
     }
     problems.extend(foreign_startup_links(old, new));
@@ -340,6 +449,11 @@ pub(crate) fn existing_installations() -> Vec<PathBuf> {
         if let Ok(folder) = windows_known_folder(&folder, "") {
             candidates.extend(crate::startup::linked_installation(&folder.join(name)));
         }
+    }
+    if let Ok(folder) = windows_known_folder(&FOLDERID_Startup, "") {
+        candidates.extend(crate::startup::linked_installation(
+            &folder.join(crate::windows_migration::LEGACY_STARTUP),
+        ));
     }
     candidates.extend(crate::setup::data_dir().ok());
     candidates.extend(crate::setup::default_data_dir().ok());
@@ -784,7 +898,10 @@ mod tests {
         crate::uninstall::mark_install(&state).unwrap();
         std::fs::write(state.join("RenderBridge.exe"), b"unrelated").unwrap();
         assert!(crate::app_image::install(&state, &source).is_err());
-        assert_eq!(std::fs::read(state.join("RenderBridge.exe")).unwrap(), b"unrelated");
+        assert_eq!(
+            std::fs::read(state.join("RenderBridge.exe")).unwrap(),
+            b"unrelated"
+        );
         std::fs::remove_file(state.join("RenderBridge.exe")).unwrap();
         std::fs::write(&source, b"first version").unwrap();
         let executable = crate::app_image::install(&state, &source).unwrap();

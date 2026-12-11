@@ -281,9 +281,15 @@ pub(crate) fn relocate_legacy_install(data: &Path, mut report: impl FnMut(&str))
     // before 0.3.0 stays unlisted until the update installs the new app.
     let monitor = crate::shortcuts::monitor_executable(&current);
     if crate::app_registration::is_registered(&legacy) && monitor.is_file() {
-        let _ = crate::app_registration::register(&current, &monitor);
+        match crate::app_registration::register(&current, &monitor) {
+            Ok(()) => {
+                if let Err(error) = crate::app_registration::unregister(&legacy) {
+                    report(&error);
+                }
+            }
+            Err(error) => report(&error),
+        }
     }
-    let _ = crate::app_registration::unregister(&legacy);
     current
 }
 
@@ -1237,7 +1243,8 @@ pub(crate) fn mcp_token_path(data_dir: &Path) -> Result<PathBuf, String> {
             // A relative override used to resolve inside the legacy app.
             data_dir.join("app").join(path)
         };
-        resolve_path(&path).map_err(|_| "The configured MCP token path could not be resolved.".into())
+        resolve_path(&path)
+            .map_err(|_| "The configured MCP token path could not be resolved.".into())
     } else {
         Ok(data_dir.join("token.txt"))
     }
@@ -1639,9 +1646,14 @@ pub fn install(
         }
         save_mcp_port(&data_dir, port)?;
         #[cfg(windows)]
-        activate_windows_runtime(&data_dir, staging, &settings, || {
-            crate::update_handoff::replace_monitor(&installed)
-        })?;
+        {
+            let mut migration_warnings = Vec::new();
+            activate_windows_runtime(&data_dir, staging, &settings, || {
+                migration_warnings = crate::update_handoff::replace_monitor(&installed)?;
+                Ok(())
+            })?;
+            installed.warnings.extend(migration_warnings);
+        }
         #[cfg(not(windows))]
         activate_runtime(&data_dir, staging, &settings)
             .map_err(|_| "Could not activate the verified runtime. Retry setup.")?;

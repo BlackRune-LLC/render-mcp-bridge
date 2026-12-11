@@ -71,6 +71,8 @@ mod update_ui;
 mod updates;
 #[cfg(windows)]
 mod utility_ui;
+#[cfg(windows)]
+mod windows_migration;
 mod workflow_editor;
 mod workflow_ui;
 

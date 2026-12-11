@@ -1,10 +1,10 @@
-# One Windows image implementation plan
+# Windows app migration implementation plan
 
 **Goal:** Ship a single Windows image under the existing updater asset name and install those same bytes as RenderBridge.exe.
 
-**First change:** Use one Render Bridge resource and select setup or app from the executable path and verified installation ownership. Keep the legacy update command and its recognized previous executable. Keep repair and uninstall available in the installed image.
+PR #40 merged the first change, including the Windows cleanup regression.
 
-1. In `installer/src/shortcuts.rs`, add a Windows fixture for the direct installed path, matching bytes and an unrelated destination. In `installer/src/main.rs`, cover argument-free setup and app launch using the same identity checks.
-2. Change `installer/build.rs`, Windows product resources and `installer/build-windows.ps1` to build one image. Preserve the stable release asset name. Run a scratch debug build and check its Windows version resource.
-3. Cover successful cleanup, identity mismatch and unverifiable paths in a headless Windows fixture. Reuse verified file handles for setup, update and uninstall cleanup. Keep download files on cancellation or failure and display a retained path if cleanup cannot finish.
-4. Run the Windows suite with host diagnostics excluded and Python unittest discovery in isolation. Request an independent review against this change and the approved layout. Stop after review and report the PR before starting transactional migration, entry repointing and the completed update screen.
+1. Extend the three existing Windows upgrade fixtures to expect links to RenderBridge.exe and retained data and sign-in choices after migration.
+2. Detect only verified previous installations and historical attached sign-in links. For a migration, write the shortcut intent before applying changes. Stage links beside their destinations and move only the opened, verified former links. Recover interruption from the verified backups and the persisted intent.
+3. Update the Installed apps entry after shell changes. Retire the verified old executable and marker after committing the shell entries. Keep and report the exact path when Windows still holds the old image. Show the two migration checks in the completed update window only when proved.
+4. Run the Windows Rust suite and Python unittest discovery with isolated paths. Run a separate headless profile check where isolation is available and request independent review before merging into release/next.

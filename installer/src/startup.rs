@@ -45,6 +45,15 @@ pub(crate) fn matches_existing_link(
         .map_err(|_| "An existing Render Bridge app-menu shortcut could not be verified. Your shortcut was kept.".into())
 }
 
+pub(crate) fn open_owned_link_for_move(
+    path: &Path,
+    executable: &Path,
+    arguments: &[OsString],
+) -> Result<Option<File>, String> {
+    owned_entry(path, executable, arguments, true)
+        .map_err(|_| format!("Could not verify the shortcut at {}.", path.display()))
+}
+
 pub(crate) fn remove_matching_link(
     path: &Path,
     executable: &Path,
@@ -136,7 +145,7 @@ fn owned_entry(
     let mut file = match OpenOptions::new()
         .read(true)
         .access_mode(access)
-        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+        .share_mode(FILE_SHARE_READ.0 | if for_removal { 0 } else { FILE_SHARE_DELETE.0 })
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)
     {
@@ -170,11 +179,7 @@ fn matches_link(
     };
     // Check the path itself, so an unrelated link to another copy or alias is
     // never claimed. Windows Shell Link can normalize the casing of its path.
-    let target = target.to_str();
-    let executable = executable.to_str();
-    let same_target = matches!((target, executable), (Some(target), Some(executable))
-        if target.replace('/', "\\").eq_ignore_ascii_case(&executable.replace('/', "\\")));
-    Ok(same_target && arguments.as_deref() == Some(expected_args))
+    Ok(same_program(&target, executable) && arguments.as_deref() == Some(expected_args))
 }
 
 /// A shortcut's stored target and its parsed arguments.
@@ -205,6 +210,18 @@ fn read_link(data: &[u8]) -> Result<Option<LinkContents>, String> {
         PathBuf::from(decode_field(&target)),
         parse_arguments(&decode_field(&arguments)),
     )))
+}
+
+pub(crate) fn targets_program(path: &Path, executable: &Path) -> bool {
+    let Some((target, _)) = link_contents(path) else {
+        return false;
+    };
+    same_program(&target, executable)
+}
+
+fn same_program(target: &Path, executable: &Path) -> bool {
+    matches!((target.to_str(), executable.to_str()), (Some(target), Some(executable))
+        if target.replace('/', "\\").eq_ignore_ascii_case(&executable.replace('/', "\\")))
 }
 
 /// Whether the shortcut at `path` starts a program in `folder` or passes a
@@ -270,6 +287,16 @@ pub(crate) fn linked_installation(path: &Path) -> Option<PathBuf> {
         return None;
     }
     let arguments = arguments?;
+    if let [flag, root] = arguments.as_slice()
+        && flag == "--start-attached-if-enabled"
+    {
+        let folder = PathBuf::from(root);
+        let monitor = crate::shortcuts::existing_monitor_executable(&folder).ok()?;
+        return matches_existing_link(path, &monitor, &arguments)
+            .ok()
+            .filter(|matches| *matches)
+            .map(|_| folder);
+    }
     let position = arguments
         .iter()
         .position(|argument| argument == "--data-dir")?;
