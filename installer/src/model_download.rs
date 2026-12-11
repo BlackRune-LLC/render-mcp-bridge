@@ -949,6 +949,16 @@ fn save_backup(
 
 fn restore_backup(target: &Path, backup: &Path, error: &str) -> String {
     let restored = existing_model(backup).unwrap_or(false) && fs::hard_link(backup, target).is_ok();
+    // The transfer controller can resume a stopped repair only after its
+    // original is back in place. Keep an actionable error if rollback failed.
+    if restored && error == ABORTED {
+        if fs::remove_file(backup).is_ok()
+            && let Some(directory) = backup.parent()
+        {
+            let _ = fs::remove_dir(directory);
+        }
+        return ABORTED.into();
+    }
     let action = if restored {
         "The original was restored."
     } else {
@@ -1124,6 +1134,24 @@ mod tests {
             0
         );
         assert_eq!(fs::read(&target.path).unwrap(), b"local user model");
+    }
+
+    #[test]
+    fn cancelled_repair_restores_the_original_and_preserves_the_partial_for_resume() {
+        let folder = tempfile::tempdir().unwrap();
+        let target = Target::new(FIXTURE.clone(), folder.path().join(FIXTURE.filename));
+        fs::write(&target.path, b"old model").unwrap();
+        let pending = Pending::new(&target).unwrap();
+        fs::write(&pending.partial, b"abc").unwrap();
+        let cancelled = AtomicBool::new(true);
+        let expected = [0; 32];
+        assert_eq!(
+            save_backup(&pending, expected, &cancelled).unwrap_err(),
+            ABORTED
+        );
+        assert_eq!(fs::read(&target.path).unwrap(), b"old model");
+        assert_eq!(fs::read(&pending.partial).unwrap(), b"abc");
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 2);
     }
 
     #[test]
