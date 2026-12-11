@@ -343,8 +343,7 @@ impl ApplyWindow {
 }
 
 impl eframe::App for ApplyWindow {
-    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        let ctx = ui.ctx();
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         while let Some(worker) = &self.worker {
             match worker.try_recv() {
                 Ok(ApplyEvent::Progress(progress)) => self.progress = progress,
@@ -382,6 +381,10 @@ impl eframe::App for ApplyWindow {
             self.cancel.store(true, Ordering::Relaxed);
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx();
         egui::TopBottomPanel::top("update-banner")
             .show_separator_line(false)
             .frame(

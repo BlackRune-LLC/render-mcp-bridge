@@ -4821,6 +4821,8 @@ impl eframe::App for Installer {
     // eframe runs logic for repaint requests even when the tray has hidden the panel.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive_updates();
+        #[cfg(windows)]
+        self.uninstall.poll();
         if let Some(request) = self
             .running
             .as_ref()
