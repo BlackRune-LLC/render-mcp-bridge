@@ -1738,6 +1738,9 @@ pub fn upgrade_existing(
     Ok(installed)
 }
 
+#[cfg(all(test, windows))]
+mod upgrade_fixtures;
+
 #[cfg(test)]
 mod tests {
     use super::*;

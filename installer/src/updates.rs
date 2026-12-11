@@ -630,6 +630,21 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_from_041_still_requires_the_setup_asset_name() {
+        let mut release = metadata("v0.4.2");
+        release.assets[0].name = "RenderBridge.exe".into();
+        release.assets[0].browser_download_url =
+            format!("{RELEASES_URL}/download/v0.4.2/RenderBridge.exe");
+        assert_eq!(newer_release(release, "0.4.1"), Err(ASSET_ERROR.into()));
+
+        let release = newer_release(metadata("v0.4.2"), "0.4.1").unwrap().unwrap();
+        assert_eq!(
+            release.installer.url,
+            format!("{RELEASES_URL}/download/v0.4.2/RenderBridgeSetup.exe")
+        );
+    }
+
+    #[test]
     fn requires_a_published_stable_release() {
         let mut release = metadata("v1.2.3");
         release.draft = true;
