@@ -20,6 +20,7 @@ mod listeners;
 
 const MAX_WAIT: Duration = Duration::from_secs(3600);
 const INTERVAL: Duration = Duration::from_secs(2);
+const NOTICE_DURATION: Duration = Duration::from_secs(3);
 fn watch_session(window: isize, ending_session: Arc<AtomicBool>) -> bool {
     let data = Arc::into_raw(ending_session);
     let watching = unsafe {
@@ -352,6 +353,10 @@ enum State {
         deadline: Instant,
         check: Option<Check>,
     },
+    LeavingNotice {
+        message: String,
+        until: Instant,
+    },
     Closing,
 }
 
@@ -378,6 +383,10 @@ impl Quit {
 
     pub(crate) fn closing(&self) -> bool {
         matches!(self.state, State::Closing)
+    }
+
+    pub(crate) fn leaving_notice(&self) -> bool {
+        matches!(self.state, State::LeavingNotice { .. })
     }
 
     fn check(
@@ -449,11 +458,24 @@ impl Quit {
     }
 
     fn close(app: &mut Installer, ctx: &egui::Context, outside: &Outside) {
-        app.quit.state = State::Closing;
         app.stop_owned_servers();
-        if let Some(message) = outside_notice(outside) {
-            crate::quit_notice::show(&message);
+        if let Some(message) = outside_notice(outside)
+            && !crate::quit_notice::show(&message)
+        {
+            crate::diagnostics::server_lifecycle("quit_toast_unavailable");
+            app.quit.state = State::LeavingNotice {
+                message,
+                until: Instant::now() + NOTICE_DURATION,
+            };
+            Self::reveal(app, ctx);
+            ctx.request_repaint_after(NOTICE_DURATION);
+            return;
         }
+        Self::exit_window(app, ctx);
+    }
+
+    fn exit_window(app: &mut Installer, ctx: &egui::Context) {
+        app.quit.state = State::Closing;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
@@ -490,6 +512,15 @@ impl Quit {
     }
 
     pub(crate) fn tick(app: &mut Installer, ctx: &egui::Context) {
+        if let State::LeavingNotice { until, .. } = app.quit.state {
+            let remaining = until.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || ctx.input(|input| input.viewport().close_requested()) {
+                Self::exit_window(app, ctx);
+            } else {
+                ctx.request_repaint_after(remaining);
+            }
+            return;
+        }
         // Startup and maintenance workers may be transferring ownership to
         // the UI. Let receive_updates collect their result before deciding.
         if app.worker.is_some() || app.update.blocks_controls() || app.uninstall.is_running() {
@@ -656,6 +687,13 @@ impl Quit {
                     ui.spinner();
                 });
                 ctx.request_repaint_after(INTERVAL);
+                return true;
+            }
+            State::LeavingNotice { message, .. } => {
+                crate::panel_modal(ctx, "quit-outside-notice").show(ctx, |ui| {
+                    ui.set_max_width(440.0);
+                    ui.label(message);
+                });
                 return true;
             }
             State::Finishing { .. } if app.tray_panel.is_none() => {

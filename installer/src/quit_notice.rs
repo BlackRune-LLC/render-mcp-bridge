@@ -5,25 +5,12 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
     RegCreateKeyExW, RegSetValueExW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
 use windows::core::{HSTRING, w};
 
 const APP_ID: &str = "BlackRune.RenderBridge";
 
-pub(crate) fn show(message: &str) {
-    if !register() || toast(message).is_err() {
-        crate::diagnostics::server_lifecycle("quit_notice_unavailable");
-        // Windows can disable desktop notifications. The files and owned
-        // processes are already closed, so only the information box remains.
-        unsafe {
-            MessageBoxW(
-                None,
-                &HSTRING::from(message),
-                w!("Render Bridge"),
-                MB_OK | MB_ICONINFORMATION,
-            );
-        }
-    }
+pub(crate) fn show(message: &str) -> bool {
+    register() && toast(message).is_ok()
 }
 
 fn toast(message: &str) -> windows::core::Result<()> {

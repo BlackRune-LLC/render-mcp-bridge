@@ -290,3 +290,21 @@ fn windows_session_messages_allow_shutdown_and_close_without_a_prompt() {
     );
     assert_eq!(Arc::strong_count(&ending_session), 1);
 }
+
+#[test]
+fn fallback_notice_exits_without_an_answer() {
+    let ctx = egui::Context::default();
+    let mut app = standalone_app(&ctx, 8188);
+    app.quit.state = State::LeavingNotice {
+        message: "External server notice".into(),
+        until: Instant::now(),
+    };
+    let output = ctx.run_ui(egui::RawInput::default(), |ui| app.desktop_logic(ui.ctx()));
+    assert!(app.quit.closing());
+    assert!(
+        output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .any(|command| matches!(command, egui::ViewportCommand::Close))
+    );
+}

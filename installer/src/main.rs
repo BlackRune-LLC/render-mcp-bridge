@@ -4849,6 +4849,11 @@ impl Installer {
         if self.quit.ending_session() || self.quit.closing() {
             return;
         }
+        #[cfg(windows)]
+        if self.quit.leaving_notice() {
+            quit::Quit::tick(self, ctx);
+            return;
+        }
         self.receive_updates();
         #[cfg(windows)]
         self.uninstall.poll();
