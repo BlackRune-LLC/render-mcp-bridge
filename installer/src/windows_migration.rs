@@ -1,53 +1,251 @@
-//! Transactional changes to the Windows shell entries for a previous install.
+//! Journaled migration of a previous Windows installation's shell entries to
+//! the installed `RenderBridge.exe`.
+//!
+//! One record in the data folder holds the state: none, prepared, committed or
+//! retired. Each transition is one atomic operation on that record. Before the
+//! commit, every change is a rename that a rollback driven by the record and
+//! the files on disk can undo. After the commit, nothing returns an error or
+//! undoes a link: each later step only warns, and the record tells the next
+//! setup or update where to resume. Every delete checks identity on the handle
+//! it deletes through.
 
 use std::ffi::OsString;
-use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
-
-use crate::{
-    app_image, app_registration, setup::Installed, setup_cleanup::Identity, shortcuts, startup,
+use windows::Win32::Foundation::{ERROR_DIR_NOT_EMPTY, GENERIC_READ, HANDLE};
+use windows::Win32::Storage::FileSystem::{
+    DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    GETFINALPATHNAMEBYHANDLE_FLAGS, GetFinalPathNameByHandleW,
 };
+
+use crate::startup::{self, Entry};
+use crate::{app_image, app_registration, setup::Installed, setup_cleanup::Identity, shortcuts};
 
 const NAME: &str = "Render Bridge.lnk";
 const GAMING: &str = "Render Bridge Gaming Mode.lnk";
 pub(crate) const LEGACY_STARTUP: &str = "ComfyUI MCP server.lnk";
 const JOURNAL: &str = "render-bridge-legacy-migration.json";
-const COMMITTED: &str = "render-bridge-legacy-entries.committed";
-const RETIRED: &str = "render-bridge-legacy-monitor.retired";
-const STAMP: &[u8] = b"Render Bridge legacy migration v1
-";
-const MAX_JOURNAL: u64 = 2048;
+const JOURNAL_VERSION: u32 = 2;
+const MAX_JOURNAL: u64 = 4096;
+const BACKUP: &str = ".render-bridge-previous";
+const STAGED: &str = ".render-bridge-next";
+/// Folder levels below Start menu Programs searched for a remaining link.
+const PROGRAMS_DEPTH: usize = 4;
 
 pub(crate) struct ShellFolders {
     pub(crate) programs: PathBuf,
     pub(crate) desktop: PathBuf,
     pub(crate) startup: PathBuf,
+    /// The taskbar pins, when this profile has them.
+    pub(crate) pinned: Option<PathBuf>,
 }
 
 impl ShellFolders {
     fn current_user() -> Result<Self, String> {
-        use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_Startup};
+        use windows::Win32::UI::Shell::{
+            FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_Startup, FOLDERID_UserPinned,
+        };
 
         let error = "Could not locate the Windows shortcut folders.";
+        let pinned = shortcuts::windows_known_folder(&FOLDERID_UserPinned, error)
+            .ok()
+            .map(|folder| folder.join("TaskBar"))
+            .filter(|taskbar| {
+                // A profile without taskbar pins has nothing to check. Any
+                // other failure is left for the scan, which then defers.
+                !matches!(fs::symlink_metadata(taskbar),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound)
+            });
         Ok(Self {
             programs: shortcuts::windows_known_folder(&FOLDERID_Programs, error)?,
             desktop: shortcuts::windows_known_folder(&FOLDERID_Desktop, error)?,
             startup: shortcuts::windows_known_folder(&FOLDERID_Startup, error)?,
+            pinned,
         })
     }
 }
 
-#[derive(Deserialize, Serialize)]
+/// The previous executable as validated: its file ID, size and SHA-256,
+/// measured on one handle that denied writes and renames for the whole check.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Intent {
-    legacy_identity: String,
-    desktop: bool,
-    startup: bool,
-    dedicated: bool,
+pub(crate) struct LegacyImage {
+    file_id: String,
+    size: u64,
+    sha256: String,
+}
+
+impl LegacyImage {
+    pub(crate) fn measure(file: &File) -> io::Result<Self> {
+        let identity = Identity::read(file)?;
+        let size = file.metadata()?.len();
+        Ok(Self {
+            file_id: identity.encode(),
+            size,
+            sha256: digest_text(file)?,
+        })
+    }
+
+    /// Whether `file`, opened in `directory` as `name`, is still this image.
+    fn is(&self, file: &File, directory: &File, name: &str) -> io::Result<bool> {
+        if Identity::read(file)?.encode() != self.file_id
+            || file.metadata()?.len() != self.size
+            || digest_text(file)? != self.sha256
+        {
+            return Ok(false);
+        }
+        let expected = final_path(directory)?.join(name);
+        Ok(final_path(file)?.to_string_lossy().to_lowercase()
+            == expected.to_string_lossy().to_lowercase())
+    }
+}
+
+fn digest_text(file: &File) -> io::Result<String> {
+    let mut reader = file;
+    reader.seek(SeekFrom::Start(0))?;
+    Ok(app_image::fingerprint(file)?
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+/// The normalized path Windows reports for an open handle.
+fn final_path(file: &File) -> io::Result<PathBuf> {
+    let handle = HANDLE(file.as_raw_handle());
+    let mut buffer = vec![0_u16; 512];
+    loop {
+        // The call writes at most the buffer's length, which it is given.
+        let length = unsafe {
+            GetFinalPathNameByHandleW(handle, &mut buffer, GETFINALPATHNAMEBYHANDLE_FLAGS(0))
+        } as usize;
+        if length == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if length < buffer.len() {
+            buffer.truncate(length);
+            return Ok(PathBuf::from(OsString::from_wide(&buffer)));
+        }
+        buffer.resize(length, 0);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Before {
+    Absent,
+    Old,
+    New,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Prepared,
+    Committed,
+    Retired,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Journal {
+    version: u32,
+    phase: Phase,
+    legacy: LegacyImage,
+    start: Before,
+    desktop: Before,
+    sign_in: Before,
+    /// The historical attached sign-in link: `old` only when it converts to
+    /// the standard sign-in entry.
+    attached_sign_in: Before,
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn fault(_: &str) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(test)]
+use faults::point as fault;
+
+/// Test-only fault points at every fallible effect of the migration.
+#[cfg(test)]
+pub(crate) mod faults {
+    use std::cell::RefCell;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Mode {
+        /// The effect fails with an error.
+        Fail,
+        /// The run stops by unwinding, as if the process ended there.
+        Stop,
+    }
+
+    struct Stopped;
+
+    struct Plan {
+        targets: Vec<usize>,
+        mode: Mode,
+        seen: usize,
+        hits: Vec<String>,
+    }
+
+    thread_local! {
+        static PLAN: RefCell<Option<Plan>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn point(name: &str) -> Result<(), String> {
+        let mode = PLAN.with_borrow_mut(|plan| {
+            let plan = plan.as_mut()?;
+            let index = plan.seen;
+            plan.seen += 1;
+            plan.targets.contains(&index).then(|| {
+                plan.hits.push(name.to_owned());
+                plan.mode
+            })
+        });
+        match mode {
+            None => Ok(()),
+            Some(Mode::Fail) => Err(format!("Injected fault: {name}.")),
+            Some(Mode::Stop) => std::panic::resume_unwind(Box::new(Stopped)),
+        }
+    }
+
+    pub(crate) struct Outcome<T> {
+        /// `None` when the run stopped.
+        pub(crate) result: Option<T>,
+        /// How many fault points the run passed.
+        pub(crate) seen: usize,
+        pub(crate) hits: Vec<String>,
+    }
+
+    /// Run `body` with a fault at each of the given point indexes.
+    pub(crate) fn run<T>(targets: &[usize], mode: Mode, body: impl FnOnce() -> T) -> Outcome<T> {
+        PLAN.set(Some(Plan {
+            targets: targets.to_vec(),
+            mode,
+            seen: 0,
+            hits: Vec::new(),
+        }));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+        let plan = PLAN.take().expect("fault plan");
+        let result = match result {
+            Ok(value) => Some(value),
+            Err(payload) if payload.is::<Stopped>() => None,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        Outcome {
+            result,
+            seen: plan.seen,
+            hits: plan.hits,
+        }
+    }
 }
 
 fn open_args(data: &Path, tray: bool) -> Vec<OsString> {
@@ -82,92 +280,232 @@ fn exists(path: &Path) -> Result<bool, String> {
 }
 
 fn read_record(path: &Path) -> Result<Option<Vec<u8>>, String> {
-    let error = || {
-        format!(
-            "Could not verify the migration record at {}.",
-            path.display()
-        )
-    };
     let file = match app_image::open_image(path, FILE_SHARE_READ.0) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(error()),
+        Err(_) => return Err(unreadable_record(path)),
     };
     let mut bytes = Vec::new();
     file.take(MAX_JOURNAL + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| error())?;
+        .map_err(|_| unreadable_record(path))?;
     if bytes.len() as u64 > MAX_JOURNAL {
-        return Err(error());
+        return Err(unreadable_record(path));
     }
     Ok(Some(bytes))
 }
 
-fn publish_record(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let error = || format!("Could not record the migration at {}.", path.display());
+fn unreadable_record(path: &Path) -> String {
+    format!(
+        "Could not verify the migration record at {}.",
+        path.display()
+    )
+}
+
+/// Write `bytes` beside `path` and move them into place in one rename.
+fn publish(
+    path: &Path,
+    bytes: &[u8],
+    replace: bool,
+    error: impl Fn() -> String,
+) -> Result<(), String> {
     let mut staged =
-        tempfile::NamedTempFile::new_in(path.parent().ok_or_else(error)?).map_err(|_| error())?;
+        tempfile::NamedTempFile::new_in(path.parent().ok_or_else(&error)?).map_err(|_| error())?;
     staged.write_all(bytes).map_err(|_| error())?;
     staged.as_file().sync_all().map_err(|_| error())?;
-    staged.persist_noclobber(path).map_err(|_| error())?;
+    if replace {
+        staged.persist(path).map_err(|_| error())?;
+    } else {
+        staged.persist_noclobber(path).map_err(|_| error())?;
+    }
     Ok(())
 }
 
-fn stamped(path: &Path) -> Result<bool, String> {
-    match read_record(path)? {
-        Some(bytes) if bytes == STAMP => Ok(true),
-        Some(_) => Err(format!(
-            "Could not verify the migration record at {}.",
-            path.display()
-        )),
-        None => Ok(false),
+/// The migration record and the exact bytes this run read or wrote.
+struct Record {
+    path: PathBuf,
+    bytes: Vec<u8>,
+    journal: Journal,
+}
+
+impl Record {
+    fn load(data: &Path) -> Result<Option<Self>, String> {
+        fault("read the migration record")?;
+        let path = data.join(JOURNAL);
+        let Some(bytes) = read_record(&path)? else {
+            return Ok(None);
+        };
+        let journal = serde_json::from_slice::<Journal>(&bytes)
+            .ok()
+            .filter(|journal| journal.version == JOURNAL_VERSION)
+            .ok_or_else(|| unreadable_record(&path))?;
+        Ok(Some(Self {
+            path,
+            bytes,
+            journal,
+        }))
+    }
+
+    fn create(data: &Path, journal: Journal) -> Result<Self, String> {
+        let path = data.join(JOURNAL);
+        let bytes = serde_json::to_vec(&journal).map_err(|_| unreadable_record(&path))?;
+        fault("create the migration record")?;
+        publish(&path, &bytes, false, || {
+            format!("Could not record the migration at {}.", path.display())
+        })?;
+        Ok(Self {
+            path,
+            bytes,
+            journal,
+        })
+    }
+
+    fn advance(&mut self, phase: Phase) -> Result<(), String> {
+        let mut journal = self.journal.clone();
+        journal.phase = phase;
+        let bytes = serde_json::to_vec(&journal).map_err(|_| unreadable_record(&self.path))?;
+        fault("advance the migration record")?;
+        // Replace only the record this run read or wrote.
+        if read_record(&self.path)?.as_deref() != Some(self.bytes.as_slice()) {
+            return Err(unreadable_record(&self.path));
+        }
+        publish(&self.path, &bytes, true, || {
+            format!("Could not record the migration at {}.", self.path.display())
+        })?;
+        self.bytes = bytes;
+        self.journal = journal;
+        Ok(())
+    }
+
+    fn delete(self) -> Result<(), String> {
+        let kept = || format!("The migration record was kept at {}.", self.path.display());
+        fault("delete the migration record")?;
+        let _parents =
+            crate::uninstall::pin_install_directories(self.path.parent().ok_or_else(kept)?)?;
+        let mut file = OpenOptions::new()
+            .access_mode(GENERIC_READ.0 | DELETE.0)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(&self.path)
+            .map_err(|_| kept())?;
+        Identity::read(&file).map_err(|_| kept())?;
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take(MAX_JOURNAL + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| kept())?;
+        if bytes != self.bytes {
+            return Err(kept());
+        }
+        startup::delete_by_handle(&file).map_err(|_| kept())
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum At {
+    Absent,
+    Old,
+    New,
+    Other,
+}
+
+/// A link, its backup (only ever the verified old link) and its staged
+/// replacement (only ever the verified new link).
+struct Disk {
+    path: At,
+    backup: bool,
+    staged: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Start,
+    Desktop,
+    SignIn,
+    AttachedSignIn,
+}
+
 struct Link {
+    kind: Kind,
+    label: &'static str,
     path: PathBuf,
     args: Vec<OsString>,
-    required: bool,
+}
+
+fn conflict(path: &Path) -> String {
+    format!("A different shortcut was kept at {}.", path.display())
 }
 
 impl Link {
-    fn backup(&self) -> PathBuf {
+    fn sibling(&self, suffix: &str) -> PathBuf {
         let mut name = self
             .path
             .file_name()
             .expect("fixed shortcut name")
             .to_os_string();
-        name.push(".render-bridge-previous");
+        name.push(suffix);
         self.path.with_file_name(name)
     }
 
-    fn verify_destination(&self, old: &Path, new: &Path) -> Result<(), String> {
-        if exists(&self.path)?
-            && !matches_entry(&self.path, old, &self.args)
-            && !matches_entry(&self.path, new, &self.args)
-        {
-            return Err(format!(
-                "A different shortcut was kept at {}.",
-                self.path.display()
-            ));
-        }
-        let backup = self.backup();
-        if exists(&backup)? && !matches_entry(&backup, old, &self.args) {
-            return Err(format!(
-                "An unverified shortcut backup was kept at {}.",
-                backup.display()
-            ));
-        }
-        Ok(())
+    fn backup(&self) -> PathBuf {
+        self.sibling(BACKUP)
     }
 
-    fn repoint(&self, data: &Path, old: &Path, new: &Path) -> Result<bool, String> {
-        if !self.required || matches_entry(&self.path, new, &self.args) {
-            return Ok(false);
-        }
-        let error = || format!("Could not update the shortcut at {}.", self.path.display());
-        let _parents =
-            crate::uninstall::pin_install_directories(self.path.parent().ok_or_else(error)?)?;
+    fn staged(&self) -> PathBuf {
+        self.sibling(STAGED)
+    }
+
+    fn at(&self, path: &Path, old: &Path, new: Option<&Path>) -> Result<At, String> {
+        Ok(match startup::read_entry(path)? {
+            Entry::Missing => At::Absent,
+            entry if entry.is(old, &self.args) => At::Old,
+            entry if new.is_some_and(|new| entry.is(new, &self.args)) => At::New,
+            _ => At::Other,
+        })
+    }
+
+    fn disk(&self, old: &Path, new: Option<&Path>) -> Result<Disk, String> {
+        fault(&format!("read the {} shortcut", self.label))?;
+        let path = self.at(&self.path, old, new)?;
+        let backup = match self.at(&self.backup(), old, None)? {
+            At::Absent => false,
+            At::Old => true,
+            _ => return Err(conflict(&self.backup())),
+        };
+        let staged = match new {
+            None => false,
+            Some(new) => match self.at(&self.staged(), old, Some(new))? {
+                At::Absent => false,
+                At::New => true,
+                _ => return Err(conflict(&self.staged())),
+            },
+        };
+        Ok(Disk {
+            path,
+            backup,
+            staged,
+        })
+    }
+
+    /// Move the verified link at `from` to the free name `to`.
+    fn rename(&self, step: &str, from: &Path, target: &Path, to: &Path) -> Result<(), String> {
+        let error = || format!("Could not move the shortcut at {}.", from.display());
+        fault(&format!("{step} the {} shortcut", self.label))?;
+        let _parents = crate::uninstall::pin_install_directories(from.parent().ok_or_else(error)?)?;
+        let file =
+            startup::open_owned_link_for_move(from, target, &self.args)?.ok_or_else(error)?;
+        app_image::rename_without_replacing(&file, to).map_err(|_| error())
+    }
+
+    fn remove(&self, step: &str, path: &Path, target: &Path) -> Result<(), String> {
+        fault(&format!("{step} the {} shortcut", self.label))?;
+        remove_exact_link(path, target, &self.args)
+    }
+
+    /// Write the new link beside its destination, and read it back.
+    fn stage(&self, data: &Path, new: &Path) -> Result<(), String> {
+        let staged = self.staged();
+        let error = || format!("Could not prepare the shortcut at {}.", self.path.display());
         let command = self
             .args
             .iter()
@@ -179,79 +517,61 @@ impl Link {
             })
             .collect::<Result<Vec<_>, _>>()?
             .join(" ");
-        let original = startup::open_owned_link_for_move(&self.path, old, &self.args)?;
-        let backup = self.backup();
-        if let Some(original) = &original {
-            app_image::rename_without_replacing(original, &backup).map_err(|_| error())?;
-        }
-        if let Err(message) =
-            shortcuts::write_windows_link(&self.path, new, data, &command, crate::APP_DESCRIPTION)
-        {
-            if let Some(original) = &original
-                && app_image::rename_without_replacing(original, &self.path).is_err()
-            {
-                return Err(format!(
-                    "{message} The old shortcut was kept at {}.",
-                    backup.display()
-                ));
-            }
-            return Err(message);
-        }
-        Ok(true)
-    }
-
-    fn rollback(&self, old: &Path, new: &Path) -> Result<(), String> {
-        let error = || format!("Could not restore the shortcut at {}.", self.path.display());
-        let _parents =
-            crate::uninstall::pin_install_directories(self.path.parent().ok_or_else(error)?)?;
-        let backup = self.backup();
-        let former = startup::open_owned_link_for_move(&backup, old, &self.args)?;
-        remove_exact_link(&self.path, new, &self.args)?;
-        if let Some(former) = former {
-            app_image::rename_without_replacing(&former, &self.path).map_err(|_| {
-                format!(
-                    "{} The previous shortcut was kept at {}.",
-                    error(),
-                    backup.display()
-                )
-            })?;
+        fault(&format!("build the {} shortcut", self.label))?;
+        let bytes =
+            shortcuts::windows_link_bytes(data, new, data, &command, crate::APP_DESCRIPTION)?;
+        fault(&format!("stage the {} shortcut", self.label))?;
+        publish(&staged, &bytes, false, error)?;
+        if !startup::read_entry(&staged)?.is(new, &self.args) {
+            return Err(conflict(&staged));
         }
         Ok(())
     }
 
-    fn park(&self, target: &Path) -> Result<bool, String> {
-        let error = || {
-            format!(
-                "Could not move the verified shortcut at {}.",
-                self.path.display()
-            )
-        };
-        let _parents =
-            crate::uninstall::pin_install_directories(self.path.parent().ok_or_else(error)?)?;
-        let Some(file) = startup::open_owned_link_for_move(&self.path, target, &self.args)? else {
-            return Ok(false);
-        };
-        app_image::rename_without_replacing(&file, &self.backup()).map_err(|_| error())?;
-        Ok(true)
+    /// Return this link to its state before the migration.
+    fn restore(&self, old: &Path, new: &Path, before: Before) -> Result<(), String> {
+        let disk = self.disk(old, Some(new))?;
+        if disk.backup {
+            match disk.path {
+                At::New => {
+                    self.remove("remove", &self.path, new)?;
+                    self.rename("restore", &self.backup(), old, &self.path)?;
+                }
+                At::Absent => self.rename("restore", &self.backup(), old, &self.path)?,
+                At::Old => self.remove("drop the extra backup of", &self.backup(), old)?,
+                At::Other => {
+                    return Err(format!(
+                        "{} The previous shortcut was kept at {}.",
+                        conflict(&self.path),
+                        self.backup().display()
+                    ));
+                }
+            }
+        } else if disk.path == At::New && before == Before::Absent {
+            self.remove("remove", &self.path, new)?;
+        }
+        if disk.staged {
+            self.remove("drop the staged", &self.staged(), new)?;
+        }
+        Ok(())
     }
 
-    fn restore_parked(&self, target: &Path) -> Result<(), String> {
-        let error = || {
-            format!(
-                "The previous shortcut was kept at {}.",
-                self.backup().display()
-            )
-        };
-        let _parents =
-            crate::uninstall::pin_install_directories(self.path.parent().ok_or_else(error)?)?;
-        let file = startup::open_owned_link_for_move(&self.backup(), target, &self.args)?
-            .ok_or_else(error)?;
-        app_image::rename_without_replacing(&file, &self.path).map_err(|_| error())
-    }
-
-    fn clean_backup(&self, old: &Path) -> Result<(), String> {
-        let backup = self.backup();
-        remove_exact_link(&backup, old, &self.args)
+    /// Delete the verified backup and staged files after the commit.
+    fn clean(&self, old: &Path, new: Option<&Path>) -> Result<(), String> {
+        fault(&format!("check the {} shortcut leftovers", self.label))?;
+        match self.at(&self.backup(), old, None)? {
+            At::Absent => {}
+            At::Old => self.remove("delete the backup of", &self.backup(), old)?,
+            _ => return Err(conflict(&self.backup())),
+        }
+        if let Some(new) = new {
+            match self.at(&self.staged(), old, Some(new))? {
+                At::Absent => {}
+                At::New => self.remove("delete the staged", &self.staged(), new)?,
+                _ => return Err(conflict(&self.staged())),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -267,185 +587,467 @@ fn remove_exact_link(path: &Path, target: &Path, args: &[OsString]) -> Result<()
     Ok(())
 }
 
+struct Links {
+    start: Link,
+    desktop: Link,
+    sign_in: Link,
+    attached: Link,
+    legacy: PathBuf,
+    app: PathBuf,
+}
+
+impl Links {
+    fn new(data: &Path, app: &Path, folders: &ShellFolders) -> Self {
+        Self {
+            start: Link {
+                kind: Kind::Start,
+                label: "Start",
+                path: folders.programs.join(NAME),
+                args: open_args(data, false),
+            },
+            desktop: Link {
+                kind: Kind::Desktop,
+                label: "Gaming Mode desktop",
+                path: folders.desktop.join(GAMING),
+                args: open_args(data, false),
+            },
+            sign_in: Link {
+                kind: Kind::SignIn,
+                label: "sign-in",
+                path: folders.startup.join(NAME),
+                args: open_args(data, true),
+            },
+            attached: Link {
+                kind: Kind::AttachedSignIn,
+                label: "attached sign-in",
+                path: folders.startup.join(LEGACY_STARTUP),
+                args: legacy_startup_args(data),
+            },
+            legacy: shortcuts::monitor_executable(data),
+            app: app.to_path_buf(),
+        }
+    }
+
+    /// The links that move to the new app, each with its state before.
+    fn standard(&self, journal: &Journal) -> [(&Link, Before); 3] {
+        [
+            (&self.start, journal.start),
+            (&self.desktop, journal.desktop),
+            (&self.sign_in, journal.sign_in),
+        ]
+    }
+}
+
 pub(crate) fn apply(installed: &Installed, executable: &Path) -> Result<Vec<String>, String> {
     let data = &installed.data_dir;
-    let earlier = data.join(JOURNAL);
-    if !exists(&earlier)? && !exists(&shortcuts::monitor_executable(data))? {
-        app_registration::register(data, executable)?;
-        return Ok(Vec::new());
-    }
-    let folders = ShellFolders::current_user()?;
     apply_to(
         data,
         executable,
-        &folders,
         crate::attached_mcp::configured(installed),
-        shortcuts::legacy_monitor_identity,
+        ShellFolders::current_user,
+        shortcuts::legacy_monitor_image,
         || app_registration::register(data, executable),
     )
 }
 
+/// Run the migration for the installation in `data`. An error means nothing
+/// was committed in this run and its own changes were rolled back as far as
+/// the message says. Once this run commits, it returns only warnings.
 pub(crate) fn apply_to(
     data: &Path,
     executable: &Path,
-    folders: &ShellFolders,
     attached: bool,
-    identify_legacy: impl FnOnce(&Path) -> Result<Identity, String>,
+    folders: impl Fn() -> Result<ShellFolders, String>,
+    measure_legacy: impl FnOnce(&Path) -> Result<LegacyImage, String>,
     register: impl FnOnce() -> Result<(), String>,
 ) -> Result<Vec<String>, String> {
-    let start = folders.programs.join(NAME);
-    let desktop = folders.desktop.join(GAMING);
-    let startup = folders.startup.join(NAME);
-    let dedicated = folders.startup.join(LEGACY_STARTUP);
-    let legacy = shortcuts::monitor_executable(data);
-    let ordinary_args = open_args(data, false);
-    let sign_in_args = open_args(data, true);
-    let dedicated_args = legacy_startup_args(data);
-    let journal = data.join(JOURNAL);
-    let committed = data.join(COMMITTED);
-    let retired = data.join(RETIRED);
-    let already_committed = stamped(&committed)?;
-    let saved = read_record(&journal)?;
-    let new_record = saved.is_none();
-    let intent = match saved {
-        Some(bytes) => serde_json::from_slice::<Intent>(&bytes)
-            .map_err(|_| "Could not read the pending Render Bridge migration.")?,
-        None if already_committed => return Err("Could not find the migration intent.".into()),
-        None => {
-            shortcuts::existing_monitor_executable(data)?;
-            let legacy_identity = identify_legacy(&legacy)?.encode();
-            let dedicated = attached && matches_entry(&dedicated, &legacy, &dedicated_args);
-            Intent {
-                legacy_identity,
-                desktop: matches_entry(&desktop, &legacy, &ordinary_args)
-                    || matches_entry(&desktop, executable, &ordinary_args),
-                startup: dedicated
-                    || matches_entry(&startup, &legacy, &sign_in_args)
-                    || matches_entry(&startup, executable, &sign_in_args),
-                dedicated,
-            }
-        }
-    };
-    let legacy_identity = Identity::parse(OsString::from(&intent.legacy_identity).as_os_str())
-        .ok_or("Could not read the saved old executable identity.")?;
-    let links = [
-        Link {
-            path: start,
-            args: ordinary_args,
-            required: true,
-        },
-        Link {
-            path: desktop,
-            args: open_args(data, false),
-            required: intent.desktop,
-        },
-        Link {
-            path: startup,
-            args: sign_in_args,
-            required: intent.startup,
-        },
-    ];
-    let dedicated = Link {
-        path: dedicated,
-        args: dedicated_args,
-        required: intent.dedicated,
-    };
-    if !already_committed {
-        for link in links
-            .iter()
-            .chain(std::iter::once(&dedicated))
-            .filter(|link| link.required)
-        {
-            link.verify_destination(&legacy, executable)?;
-        }
-        if new_record {
-            let bytes = serde_json::to_vec(&intent)
-                .map_err(|_| "Could not save the Render Bridge migration.")?;
-            publish_record(&journal, &bytes)?;
-        }
-        // Park the former dedicated link before creating its replacement.
-        // This avoids ever adding a second active sign-in entry.
-        let parked = dedicated.required && dedicated.park(&legacy)?;
-        let mut changed = Vec::new();
-        let commit = (|| {
-            for link in &links {
-                if link.repoint(data, &legacy, executable)? {
-                    changed.push(link);
-                }
-            }
-            register()
-        })();
-        if let Err(mut error) = commit {
-            for link in changed.into_iter().rev() {
-                if let Err(rollback) = link.rollback(&legacy, executable) {
-                    error.push(' ');
-                    error.push_str(&rollback);
-                }
-            }
-            if parked && let Err(rollback) = dedicated.restore_parked(&legacy) {
-                error.push(' ');
-                error.push_str(&rollback);
-            }
-            return Err(error);
-        }
-        // Shell and registry already use the new app. Preserve that commit
-        // if recording it or retiring backups is interrupted.
-        if let Err(warning) = publish_record(&committed, STAMP) {
-            return Ok(vec![warning]);
-        }
-    } else {
-        register()?;
-    }
-
-    let mut backup_warnings = Vec::new();
-    for link in links
-        .iter()
-        .chain(std::iter::once(&dedicated))
-        .filter(|link| link.required)
+    let mut record = Record::load(data)?;
+    if record
+        .as_ref()
+        .is_some_and(|record| record.journal.phase == Phase::Retired)
+        && legacy_present(data)?
     {
-        if let Err(warning) = link.clean_backup(&legacy) {
-            backup_warnings.push(warning);
-        }
+        // An older setup ran over this folder after it migrated. Start again.
+        record.take().expect("retired record").delete()?;
     }
-    if !backup_warnings.is_empty() {
-        return Ok(backup_warnings);
-    }
-    if !stamped(&retired)? {
-        if let Some(conflict) = other_legacy_link(folders, &legacy)? {
-            return Ok(vec![format!(
-                "The old Render Bridge monitor was kept at {} because {} still points to it.",
-                legacy.display(),
-                conflict.display()
-            )]);
+    let record = match record {
+        Some(record) if record.journal.phase != Phase::Prepared => record,
+        None if !legacy_present(data)? => {
+            // Installed apps only adds a way to uninstall. Keep the install.
+            return Ok(fault("register Installed apps")
+                .and_then(|()| register())
+                .err()
+                .into_iter()
+                .collect());
         }
-        if let Err(warning) = shortcuts::retire_legacy_monitor(data, &legacy_identity) {
-            return Ok(vec![warning]);
+        prepared => {
+            fault("locate the shortcut folders")?;
+            let links = Links::new(data, executable, &folders()?);
+            let mut record = match prepared {
+                Some(record) => record,
+                None => prepare(data, &links, attached, measure_legacy)?,
+            };
+            if let Err(error) = roll_forward(data, &links, &mut record) {
+                return Err(roll_back(&links, record, error));
+            }
+            record
         }
-        if let Err(warning) = publish_record(&retired, STAMP) {
-            return Ok(vec![warning]);
-        }
-    }
-    Ok(Vec::new())
+    };
+    Ok(after_commit(data, executable, record, &folders, register))
 }
 
-fn other_legacy_link(folders: &ShellFolders, legacy: &Path) -> Result<Option<PathBuf>, String> {
-    for folder in [&folders.programs, &folders.desktop, &folders.startup] {
-        let entries = fs::read_dir(folder)
-            .map_err(|_| format!("Could not verify shortcuts at {}.", folder.display()))?;
-        for entry in entries {
-            let path = entry
-                .map_err(|_| "Could not verify a Windows shortcut.")?
-                .path();
-            if path
-                .extension()
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
-                && startup::targets_program(&path, legacy)
-            {
-                return Ok(Some(path));
+fn legacy_present(data: &Path) -> Result<bool, String> {
+    fault("look for the old monitor")?;
+    exists(&shortcuts::monitor_executable(data))
+}
+
+/// Validate the old executable, read every link's state and write the record.
+/// Nothing changes before the record exists.
+fn prepare(
+    data: &Path,
+    links: &Links,
+    attached: bool,
+    measure_legacy: impl FnOnce(&Path) -> Result<LegacyImage, String>,
+) -> Result<Record, String> {
+    shortcuts::existing_monitor_executable(data)?;
+    fault("validate the old monitor")?;
+    let legacy = measure_legacy(&links.legacy)?;
+    let attached_sign_in = if attached {
+        let disk = links.attached.disk(&links.legacy, None)?;
+        if disk.path == At::Old || disk.backup {
+            Before::Old
+        } else {
+            Before::Absent
+        }
+    } else {
+        Before::Absent
+    };
+    let before = |link: &Link, required: bool| -> Result<Before, String> {
+        let disk = link.disk(&links.legacy, Some(&links.app))?;
+        Ok(match disk.path {
+            At::Old => Before::Old,
+            At::New => Before::New,
+            At::Absent if disk.backup => Before::Old,
+            At::Absent => Before::Absent,
+            At::Other if required => return Err(conflict(&link.path)),
+            // A different file under another entry's name is not ours.
+            At::Other => Before::Absent,
+        })
+    };
+    let journal = Journal {
+        version: JOURNAL_VERSION,
+        phase: Phase::Prepared,
+        legacy,
+        start: before(&links.start, true)?,
+        desktop: before(&links.desktop, false)?,
+        sign_in: before(&links.sign_in, attached_sign_in == Before::Old)?,
+        attached_sign_in,
+    };
+    Record::create(data, journal)
+}
+
+/// Stage every replacement, then switch with renames only, then commit.
+fn roll_forward(data: &Path, links: &Links, record: &mut Record) -> Result<(), String> {
+    let (old, new) = (links.legacy.as_path(), links.app.as_path());
+    let attached = if record.journal.attached_sign_in == Before::Old {
+        Some(links.attached.disk(old, None)?)
+    } else {
+        None
+    };
+    // The attached sign-in link converts while it is still there or parked.
+    let converting = attached
+        .as_ref()
+        .is_some_and(|disk| disk.path == At::Old || disk.backup);
+    let mut plan = Vec::new();
+    for (link, _) in links.standard(&record.journal) {
+        let disk = link.disk(old, Some(new))?;
+        // A link the user removed since the record was written stays removed.
+        let present = matches!(disk.path, At::Old | At::New) || disk.backup;
+        let wanted =
+            link.kind == Kind::Start || present || (link.kind == Kind::SignIn && converting);
+        if !wanted || disk.path == At::New {
+            continue;
+        }
+        if disk.path == At::Other {
+            return Err(conflict(&link.path));
+        }
+        plan.push((link, disk));
+    }
+    for (link, disk) in &plan {
+        if !disk.staged {
+            link.stage(data, new)?;
+        }
+    }
+    // The attached sign-in link moves aside first, so it never runs beside
+    // the standard entry that replaces it.
+    if let Some(disk) = &attached
+        && disk.path == At::Old
+    {
+        let link = &links.attached;
+        if disk.backup {
+            link.remove("drop the extra backup of", &link.backup(), old)?;
+        }
+        link.rename("park", &link.path, old, &link.backup())?;
+    }
+    for (link, disk) in &plan {
+        if disk.path == At::Old {
+            if disk.backup {
+                link.remove("drop the extra backup of", &link.backup(), old)?;
             }
+            link.rename("set aside", &link.path, old, &link.backup())?;
+        }
+        link.rename("place", &link.staged(), new, &link.path)?;
+    }
+    record.advance(Phase::Committed)
+}
+
+fn append(error: &mut String, problem: &str) {
+    error.push(' ');
+    error.push_str(problem);
+}
+
+/// Return every link to its state in the record. A complete rollback deletes
+/// the record; an incomplete one keeps it and names what it kept.
+fn roll_back(links: &Links, record: Record, mut error: String) -> String {
+    let (old, new) = (links.legacy.as_path(), links.app.as_path());
+    let mut complete = true;
+    let mut sign_in_restored = true;
+    // The standard sign-in entry goes back before the attached one returns.
+    for (link, before) in links.standard(&record.journal).into_iter().rev() {
+        if let Err(problem) = link.restore(old, new, before) {
+            complete = false;
+            sign_in_restored &= link.kind != Kind::SignIn;
+            append(&mut error, &problem);
+        }
+    }
+    if record.journal.attached_sign_in == Before::Old {
+        let link = &links.attached;
+        let restored = if sign_in_restored {
+            link.disk(old, None)
+                .and_then(|disk| match (disk.backup, disk.path) {
+                    (false, _) => Ok(()),
+                    (true, At::Absent) => link.rename("restore", &link.backup(), old, &link.path),
+                    (true, At::Old) => link.remove("drop the extra backup of", &link.backup(), old),
+                    (true, _) => Err(format!(
+                        "The previous shortcut was kept at {}.",
+                        link.backup().display()
+                    )),
+                })
+        } else {
+            Err(format!(
+                "The previous shortcut was kept at {}.",
+                link.backup().display()
+            ))
+        };
+        if let Err(problem) = restored {
+            complete = false;
+            append(&mut error, &problem);
+        }
+    }
+    if complete && let Err(problem) = record.delete() {
+        append(&mut error, &problem);
+    }
+    error
+}
+
+/// Everything after the commit only warns. The record keeps the retry.
+fn after_commit(
+    data: &Path,
+    executable: &Path,
+    mut record: Record,
+    folders: &impl Fn() -> Result<ShellFolders, String>,
+    register: impl FnOnce() -> Result<(), String>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let registered = match fault("register Installed apps").and_then(|()| register()) {
+        Ok(()) => true,
+        Err(warning) => {
+            warnings.push(warning);
+            false
+        }
+    };
+    if record.journal.phase == Phase::Retired {
+        return warnings;
+    }
+    let legacy = shortcuts::monitor_executable(data);
+    let kept = format!(
+        "The old Render Bridge monitor was kept at {}. Run setup again to remove it.",
+        legacy.display()
+    );
+    let shell = match fault("locate the shortcut folders").and_then(|()| folders()) {
+        Ok(shell) => shell,
+        Err(warning) => {
+            warnings.extend([warning, kept]);
+            return warnings;
+        }
+    };
+    let links = Links::new(data, executable, &shell);
+    // Retire only when Installed apps and every leftover file no longer name it.
+    let mut clean = registered;
+    let mut leftovers = vec![
+        (&links.start, Some(executable)),
+        (&links.desktop, Some(executable)),
+        (&links.sign_in, Some(executable)),
+    ];
+    if record.journal.attached_sign_in == Before::Old {
+        leftovers.push((&links.attached, None));
+    }
+    for (link, new) in leftovers {
+        if let Err(warning) = link.clean(&legacy, new) {
+            warnings.push(warning);
+            clean = false;
+        }
+    }
+    if !clean {
+        warnings.push(kept);
+        return warnings;
+    }
+    match remaining_link(&shell, &legacy) {
+        Ok(None) => {}
+        Ok(Some(link)) => {
+            warnings.push(format!(
+                "The old Render Bridge monitor was kept at {} because {} still points to it.",
+                legacy.display(),
+                link.display()
+            ));
+            return warnings;
+        }
+        Err(warning) => {
+            warnings.extend([warning, kept]);
+            return warnings;
+        }
+    }
+    if let Err(warning) = retire(data, &record.journal.legacy) {
+        warnings.push(warning);
+        return warnings;
+    }
+    if let Err(warning) = record.advance(Phase::Retired) {
+        warnings.push(warning);
+    }
+    warnings
+}
+
+/// A shortcut that still starts the old executable. One that cannot be read
+/// is an error, so the caller keeps the executable.
+fn remaining_link(shell: &ShellFolders, legacy: &Path) -> Result<Option<PathBuf>, String> {
+    let mut folders = vec![
+        (shell.programs.as_path(), PROGRAMS_DEPTH),
+        (shell.desktop.as_path(), 0),
+        (shell.startup.as_path(), 0),
+    ];
+    folders.extend(shell.pinned.as_deref().map(|pinned| (pinned, 0)));
+    for (folder, depth) in folders {
+        if let Some(link) = link_in(folder, depth, legacy)? {
+            return Ok(Some(link));
         }
     }
     Ok(None)
+}
+
+fn link_in(folder: &Path, depth: usize, legacy: &Path) -> Result<Option<PathBuf>, String> {
+    let unreadable = || format!("Could not check the shortcuts in {}.", folder.display());
+    fault("list a shortcut folder")?;
+    for entry in fs::read_dir(folder).map_err(|_| unreadable())? {
+        let entry = entry.map_err(|_| unreadable())?;
+        let path = entry.path();
+        let kind = entry.file_type().map_err(|_| unreadable())?;
+        // A junction or link to a folder reports neither a folder nor a file.
+        if kind.is_dir() {
+            if depth > 0
+                && let Some(link) = link_in(&path, depth - 1, legacy)?
+            {
+                return Ok(Some(link));
+            }
+            continue;
+        }
+        if !path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("lnk"))
+        {
+            continue;
+        }
+        fault("read a remaining shortcut")?;
+        if startup::read_entry(&path)?.targets(legacy) {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+/// Delete the old executable, its marker and its folder (when empty). The
+/// executable is checked on the handle that deletes it: file ID, single link,
+/// size, SHA-256 and final path. Write and delete sharing stay denied, so the
+/// checked bytes are the deleted bytes.
+fn retire(data: &Path, expected: &LegacyImage) -> Result<(), String> {
+    let executable = shortcuts::monitor_executable(data);
+    let owner = shortcuts::legacy_monitor_marker(data);
+    let folder = data.join(shortcuts::MONITOR_DIR);
+    let retained = || {
+        format!(
+            "The old Render Bridge monitor was kept at {}. Close it and run setup again.",
+            executable.display()
+        )
+    };
+    let missing = |path: &Path| {
+        matches!(
+            fs::symlink_metadata(path),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        )
+    };
+    fault("check the old monitor")?;
+    if missing(&owner) && missing(&executable) {
+        return Ok(());
+    }
+
+    let _data = crate::uninstall::pin_install_directories(data)?;
+    shortcuts::verify_monitor_directory(&folder)?;
+    let open = |path: &Path, flags: u32| {
+        OpenOptions::new()
+            .access_mode(GENERIC_READ.0 | DELETE.0)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | flags)
+            .open(path)
+    };
+    let directory = open(&folder, FILE_FLAG_BACKUP_SEMANTICS.0).map_err(|_| retained())?;
+    if !directory
+        .metadata()
+        .is_ok_and(|entry| entry.is_dir() && !shortcuts::is_reparse(&entry))
+    {
+        return Err(retained());
+    }
+    let marker = open(&owner, 0).map_err(|_| retained())?;
+    Identity::read(&marker).map_err(|_| retained())?;
+    let mut stamp = Vec::new();
+    (&marker)
+        .take((shortcuts::MONITOR_OWNER_CONTENTS.len() + 1) as u64)
+        .read_to_end(&mut stamp)
+        .map_err(|_| retained())?;
+    if stamp != shortcuts::MONITOR_OWNER_CONTENTS {
+        return Err(retained());
+    }
+    match open(&executable, 0) {
+        Ok(file) => {
+            if !expected
+                .is(&file, &directory, shortcuts::MONITOR_EXECUTABLE)
+                .map_err(|_| retained())?
+            {
+                return Err(retained());
+            }
+            fault("delete the old monitor")?;
+            crate::setup_cleanup::delete_staged_image(&file).map_err(|_| retained())?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return Err(retained()),
+    }
+    fault("delete the old monitor marker")?;
+    startup::delete_by_handle(&marker).map_err(|_| retained())?;
+    drop(marker);
+    fault("delete the old monitor folder")?;
+    match startup::delete_by_handle(&directory) {
+        Ok(()) => Ok(()),
+        Err(error) if error.code() == ERROR_DIR_NOT_EMPTY.to_hresult() => Ok(()),
+        Err(_) => Err(retained()),
+    }
 }
 
 pub(crate) fn unique_start_entry(data: &Path, programs: &Path, executable: &Path) -> bool {
@@ -474,7 +1076,9 @@ pub(crate) fn completion(data: &Path) -> (bool, bool) {
         ShellFolders::current_user()
             .is_ok_and(|folders| unique_start_entry(data, &folders.programs, &exe))
     });
-    let monitor_removed = stamped(&data.join(RETIRED)).unwrap_or(false)
+    let retired = Record::load(data)
+        .is_ok_and(|record| record.is_some_and(|record| record.journal.phase == Phase::Retired));
+    let monitor_removed = retired
         && matches!(exists(&shortcuts::monitor_executable(data)), Ok(false))
         && matches!(exists(&shortcuts::legacy_monitor_marker(data)), Ok(false));
     (start_entry, monitor_removed)

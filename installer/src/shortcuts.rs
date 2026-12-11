@@ -10,7 +10,7 @@ const DESKTOP_LINK_NAME: &str = "Render Bridge Gaming Mode.lnk";
 #[cfg(windows)]
 pub(crate) const MONITOR_DIR: &str = "monitor";
 #[cfg(windows)]
-const MONITOR_EXECUTABLE: &str = "RenderBridgeMonitor.exe";
+pub(crate) const MONITOR_EXECUTABLE: &str = "RenderBridgeMonitor.exe";
 
 /// Where setup installs the app for the installation in `data`.
 #[cfg(windows)]
@@ -18,9 +18,9 @@ pub(crate) fn monitor_executable(data: &Path) -> PathBuf {
     data.join(MONITOR_DIR).join(MONITOR_EXECUTABLE)
 }
 #[cfg(windows)]
-const MONITOR_OWNER: &str = "render-bridge-monitor.owner";
+pub(crate) const MONITOR_OWNER: &str = "render-bridge-monitor.owner";
 #[cfg(windows)]
-const MONITOR_OWNER_CONTENTS: &[u8] = b"Render Bridge monitor directory v1\n";
+pub(crate) const MONITOR_OWNER_CONTENTS: &[u8] = b"Render Bridge monitor directory v1\n";
 #[cfg(windows)]
 const MONITOR_CONFLICT: &str = "Existing files in the Render Bridge monitor location could not be verified. The files were kept.";
 
@@ -155,9 +155,9 @@ pub(crate) fn existing_monitor_executable(data: &Path) -> Result<PathBuf, String
 }
 
 #[cfg(windows)]
-pub(crate) fn legacy_monitor_identity(
+pub(crate) fn legacy_monitor_image(
     path: &Path,
-) -> Result<crate::setup_cleanup::Identity, String> {
+) -> Result<crate::windows_migration::LegacyImage, String> {
     use windows::Win32::Storage::FileSystem::{
         FILE_SHARE_READ, GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
     };
@@ -169,9 +169,10 @@ pub(crate) fn legacy_monitor_identity(
             path.display()
         )
     };
-    // Keep the path pinned while Version.dll reads its metadata.
+    // Deny writes and renames while this handle measures the file and
+    // Version.dll reads its metadata, so both describe the same bytes.
     let file = crate::app_image::open_image(path, FILE_SHARE_READ.0).map_err(|_| error())?;
-    let identity = crate::setup_cleanup::Identity::read(&file).map_err(|_| error())?;
+    let image = crate::windows_migration::LegacyImage::measure(&file).map_err(|_| error())?;
     let path = HSTRING::from(path.as_os_str());
     // The path is an absolute, verified local executable path.
     let size = unsafe { GetFileVersionInfoSizeW(&path, None) };
@@ -230,93 +231,14 @@ pub(crate) fn legacy_monitor_identity(
     {
         return Err(error());
     }
-    Ok(identity)
+    drop(file);
+    Ok(image)
 }
 
 #[cfg(windows)]
 pub(crate) fn legacy_monitor_marker(data: &Path) -> PathBuf {
     data.join(MONITOR_DIR).join(MONITOR_OWNER)
 }
-
-#[cfg(windows)]
-pub(crate) fn retire_legacy_monitor(
-    data: &Path,
-    expected: &crate::setup_cleanup::Identity,
-) -> Result<(), String> {
-    use std::fs::{self, OpenOptions};
-    use std::io::Read;
-    use std::os::windows::fs::OpenOptionsExt;
-    use windows::Win32::Foundation::{ERROR_DIR_NOT_EMPTY, GENERIC_READ};
-    use windows::Win32::Storage::FileSystem::{
-        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-    };
-
-    let executable = monitor_executable(data);
-    let owner = legacy_monitor_marker(data);
-    let folder = data.join(MONITOR_DIR);
-    let retained = || {
-        format!(
-            "The old Render Bridge monitor was kept at {}. Close it and run setup again.",
-            executable.display()
-        )
-    };
-    let missing = |path: &Path| {
-        matches!(
-            fs::symlink_metadata(path),
-            Err(error) if error.kind() == io::ErrorKind::NotFound
-        )
-    };
-    if missing(&owner) && missing(&executable) {
-        return Ok(());
-    }
-
-    let _data = crate::uninstall::pin_install_directories(data)?;
-    verify_monitor_directory(&folder)?;
-    let open = |path: &Path, flags: u32| {
-        OpenOptions::new()
-            .access_mode(GENERIC_READ.0 | DELETE.0)
-            .share_mode(FILE_SHARE_READ.0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | flags)
-            .open(path)
-    };
-    let directory = open(&folder, FILE_FLAG_BACKUP_SEMANTICS.0).map_err(|_| retained())?;
-    if !directory
-        .metadata()
-        .is_ok_and(|entry| entry.is_dir() && !is_reparse(&entry))
-    {
-        return Err(retained());
-    }
-    let marker = open(&owner, 0).map_err(|_| retained())?;
-    crate::setup_cleanup::Identity::read(&marker).map_err(|_| retained())?;
-    let mut stamp = Vec::new();
-    (&marker)
-        .take((MONITOR_OWNER_CONTENTS.len() + 1) as u64)
-        .read_to_end(&mut stamp)
-        .map_err(|_| retained())?;
-    if stamp != MONITOR_OWNER_CONTENTS {
-        return Err(retained());
-    }
-    match open(&executable, 0) {
-        Ok(file) => {
-            if crate::setup_cleanup::Identity::read(&file).map_err(|_| retained())? != *expected {
-                return Err(retained());
-            }
-            crate::setup_cleanup::delete_staged_image(&file).map_err(|_| retained())?;
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Err(retained()),
-    }
-    startup_delete(&marker).map_err(|_| retained())?;
-    drop(marker);
-    match startup_delete(&directory) {
-        Ok(()) => Ok(()),
-        Err(error) if error.code() == ERROR_DIR_NOT_EMPTY.to_hresult() => Ok(()),
-        Err(_) => Err(retained()),
-    }
-}
-
-#[cfg(windows)]
-use crate::startup::delete_by_handle as startup_delete;
 
 #[cfg(windows)]
 pub(crate) fn remove_monitor_links(data: &Path, executable: &Path) -> Result<(), String> {
@@ -591,7 +513,7 @@ fn app_menu_link_at(programs: &Path, data: &Path, executable: &Path) -> Result<P
 }
 
 #[cfg(windows)]
-fn verify_monitor_directory(directory: &Path) -> Result<(), String> {
+pub(crate) fn verify_monitor_directory(directory: &Path) -> Result<(), String> {
     use std::fs;
 
     let metadata = fs::symlink_metadata(directory).map_err(|_| MONITOR_CONFLICT)?;
@@ -611,7 +533,7 @@ fn verify_monitor_directory(directory: &Path) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn is_reparse(entry: &std::fs::Metadata) -> bool {
+pub(crate) fn is_reparse(entry: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
@@ -747,14 +669,35 @@ pub(crate) fn write_windows_link(
     arguments: &str,
     description: &str,
 ) -> Result<PathBuf, String> {
+    let directory = destination
+        .parent()
+        .ok_or("Windows could not create the Render Bridge shortcut.")?;
+    let contents = windows_link_bytes(
+        directory,
+        executable,
+        working_directory,
+        arguments,
+        description,
+    )?;
+    save_shortcut(destination, &contents, false)
+}
+
+/// The bytes of a shell link, built in a temporary folder inside `staging`.
+#[cfg(windows)]
+pub(crate) fn windows_link_bytes(
+    staging: &Path,
+    executable: &Path,
+    working_directory: &Path,
+    arguments: &str,
+    description: &str,
+) -> Result<Vec<u8>, String> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
     use windows::core::{HSTRING, Interface};
 
     let _apartment = ComApartment::initialize()?;
     let save_error = "Windows could not create the Render Bridge shortcut.";
-    let directory = destination.parent().ok_or(save_error)?;
-    let staging = tempfile::tempdir_in(directory).map_err(|_| save_error)?;
+    let staging = tempfile::tempdir_in(staging).map_err(|_| save_error)?;
     let shortcut = staging.path().join("Render Bridge.lnk");
     let native = |error: windows::core::Error| format!("{save_error} ({})", error.code());
     // This thread owns a COM apartment. Each HSTRING is NUL-terminated.
@@ -774,8 +717,7 @@ pub(crate) fn write_windows_link(
             .Save(&HSTRING::from(shortcut.as_os_str()), true)
             .map_err(native)?;
     };
-    let contents = std::fs::read(shortcut).map_err(|_| save_error)?;
-    save_shortcut(destination, &contents, false)
+    std::fs::read(shortcut).map_err(|_| save_error.to_owned())
 }
 
 #[cfg(any(windows, test))]

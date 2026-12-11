@@ -9,17 +9,17 @@ use std::net::TcpListener;
 const BRIDGE_TOKEN: &[u8] = b"fixture-managed-token\n";
 const PIPELINE: &[u8] = br#"{"1":{"class_type":"FixtureNode","inputs":{}}}"#;
 
-struct Fixture {
-    scratch: tempfile::TempDir,
-    data: PathBuf,
-    runtime: PathBuf,
-    settings: Settings,
-    monitor: PathBuf,
+pub(super) struct Fixture {
+    pub(super) scratch: tempfile::TempDir,
+    pub(super) data: PathBuf,
+    pub(super) runtime: PathBuf,
+    pub(super) settings: Settings,
+    pub(super) monitor: PathBuf,
     legacy_version: String,
 }
 
 impl Fixture {
-    fn new(folder: &str, release: &str, pause_flag: Option<&Path>) -> Self {
+    pub(super) fn new(folder: &str, release: &str, pause_flag: Option<&Path>) -> Self {
         let scratch = tempfile::tempdir().unwrap();
         let data = scratch.path().join("Installations").join(folder);
         fs::create_dir_all(&data).unwrap();
@@ -69,13 +69,13 @@ impl Fixture {
         }
     }
 
-    fn link_path(&self, folder: &str, name: &str) -> PathBuf {
+    pub(super) fn link_path(&self, folder: &str, name: &str) -> PathBuf {
         let directory = self.scratch.path().join(folder);
         fs::create_dir_all(&directory).unwrap();
         directory.join(name)
     }
 
-    fn write_link(&self, path: &Path, args: &[OsString]) {
+    pub(super) fn write_link(&self, path: &Path, args: &[OsString]) {
         let arguments = args
             .iter()
             .map(|argument| shortcuts::windows_argument(argument.to_str().unwrap()))
@@ -85,7 +85,7 @@ impl Fixture {
             .unwrap();
     }
 
-    fn open_args(&self) -> Vec<OsString> {
+    pub(super) fn open_args(&self) -> Vec<OsString> {
         vec![
             "--job-monitor".into(),
             "--data-dir".into(),
@@ -93,7 +93,11 @@ impl Fixture {
         ]
     }
 
-    fn fixture_identity(&self, path: &Path) -> Result<crate::setup_cleanup::Identity, String> {
+    /// Stands in for the version-resource check on the fixture's plain bytes.
+    pub(super) fn fixture_image(
+        &self,
+        path: &Path,
+    ) -> Result<crate::windows_migration::LegacyImage, String> {
         use std::io::Read;
         use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
@@ -104,10 +108,26 @@ impl Fixture {
         if contents != self.legacy_version.as_bytes() {
             return Err(error.into());
         }
-        crate::setup_cleanup::Identity::read(&file).map_err(|_| error.into())
+        crate::windows_migration::LegacyImage::measure(&file).map_err(|_| error.into())
     }
 
-    fn shell_folders(&self) -> crate::windows_migration::ShellFolders {
+    pub(super) fn migrate(
+        &self,
+        app: &Path,
+        attached: bool,
+        register: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Vec<String>, String> {
+        crate::windows_migration::apply_to(
+            &self.data,
+            app,
+            attached,
+            || Ok(self.shell_folders()),
+            |legacy| self.fixture_image(legacy),
+            register,
+        )
+    }
+
+    pub(super) fn shell_folders(&self) -> crate::windows_migration::ShellFolders {
         let directory = |name| {
             self.link_path(name, "placeholder")
                 .parent()
@@ -118,6 +138,7 @@ impl Fixture {
             programs: directory("Programs"),
             desktop: directory("Desktop"),
             startup: directory("Startup"),
+            pinned: Some(directory("Pinned")),
         }
     }
 
@@ -143,21 +164,13 @@ impl Fixture {
                 self.monitor
             );
             let executable = shortcuts::install_current_app(&self.data)?;
-            let folders = self.shell_folders();
-            let warnings = crate::windows_migration::apply_to(
-                &self.data,
-                &executable,
-                &folders,
-                before.attach_only,
-                |legacy| self.fixture_identity(legacy),
-                || {
-                    fs::write(
-                        self.data.join("fixture-installed-apps"),
-                        executable.as_os_str().as_encoded_bytes(),
-                    )
-                    .map_err(|error| error.to_string())
-                },
-            )?;
+            let warnings = self.migrate(&executable, before.attach_only, || {
+                fs::write(
+                    self.data.join("fixture-installed-apps"),
+                    executable.as_os_str().as_encoded_bytes(),
+                )
+                .map_err(|error| error.to_string())
+            })?;
             assert!(warnings.is_empty(), "{warnings:?}");
             assert_eq!(
                 fs::read(self.data.join("fixture-installed-apps")).unwrap(),
@@ -199,7 +212,7 @@ impl Fixture {
     }
 }
 
-fn stage_fixture_runtime(runtime: &Path) {
+pub(super) fn stage_fixture_runtime(runtime: &Path) {
     let python = venv_python(runtime);
     fs::create_dir_all(python.parent().unwrap()).unwrap();
     fs::write(python, b"fixture, never executed").unwrap();
@@ -362,44 +375,44 @@ fn upgrade_fixture_041_managed_keeps_server_options_and_sign_in_off() {
     assert_eq!(fs::read_dir(start.parent().unwrap()).unwrap().count(), 1);
 }
 
+fn sign_in_args(fixture: &Fixture) -> Vec<OsString> {
+    let mut args = fixture.open_args();
+    args.push("--start-in-tray".into());
+    args
+}
+
+fn record_installed_apps(fixture: &Fixture, app: &Path) -> Result<(), String> {
+    fs::write(
+        fixture.data.join("fixture-installed-apps"),
+        app.as_os_str().as_encoded_bytes(),
+    )
+    .map_err(|error| error.to_string())
+}
+
 #[test]
-fn failed_registration_restores_previous_links_and_migration_can_retry() {
+fn failed_registration_keeps_the_commit_and_defers_retirement() {
     let fixture = Fixture::new("Interrupted registration", "0.4.1", None);
     let start = fixture.link_path("Programs", "Render Bridge.lnk");
     let startup_link = fixture.link_path("Startup", "Render Bridge.lnk");
     let args = fixture.open_args();
-    let mut sign_in = args.clone();
-    sign_in.push("--start-in-tray".into());
+    let sign_in = sign_in_args(&fixture);
     fixture.write_link(&start, &args);
     fixture.write_link(&startup_link, &sign_in);
-    let folders = fixture.shell_folders();
     let app = shortcuts::install_current_app(&fixture.data).unwrap();
-    let result = crate::windows_migration::apply_to(
-        &fixture.data,
-        &app,
-        &folders,
-        false,
-        |legacy| fixture.fixture_identity(legacy),
-        || Err("fixture registration interrupted".into()),
-    );
-    assert_eq!(result.unwrap_err(), "fixture registration interrupted");
-    assert!(startup::matches_existing_link(&start, &fixture.monitor, &args).unwrap());
-    assert!(startup::matches_existing_link(&startup_link, &fixture.monitor, &sign_in).unwrap());
-    assert!(fixture.monitor.exists());
-    assert!(
-        crate::windows_migration::apply_to(
-            &fixture.data,
-            &app,
-            &folders,
-            false,
-            |legacy| fixture.fixture_identity(legacy),
-            || Ok(())
-        )
-        .unwrap()
-        .is_empty()
-    );
+
+    // Installed apps is written after the commit, so its failure only warns.
+    let warnings = fixture
+        .migrate(&app, false, || {
+            Err("fixture registration interrupted".into())
+        })
+        .unwrap();
+    assert!(warnings.contains(&"fixture registration interrupted".to_owned()));
     assert!(startup::matches_existing_link(&start, &app, &args).unwrap());
     assert!(startup::matches_existing_link(&startup_link, &app, &sign_in).unwrap());
+    assert!(fixture.monitor.exists(), "Installed apps may still name it");
+
+    assert!(fixture.migrate(&app, false, || Ok(())).unwrap().is_empty());
+    assert!(startup::matches_existing_link(&start, &app, &args).unwrap());
     assert!(!fixture.monitor.exists());
 }
 
@@ -410,25 +423,15 @@ fn locked_monitor_is_deferred_without_reinstating_a_later_sign_in_choice() {
 
     let fixture = Fixture::new("Locked retirement", "0.4.1", None);
     let startup_link = fixture.link_path("Startup", "Render Bridge.lnk");
-    let mut sign_in = fixture.open_args();
-    sign_in.push("--start-in-tray".into());
+    let sign_in = sign_in_args(&fixture);
     fixture.write_link(&startup_link, &sign_in);
     let app = shortcuts::install_current_app(&fixture.data).unwrap();
-    let folders = fixture.shell_folders();
     let locked = fs::OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ.0)
         .open(&fixture.monitor)
         .unwrap();
-    let warning = crate::windows_migration::apply_to(
-        &fixture.data,
-        &app,
-        &folders,
-        false,
-        |legacy| fixture.fixture_identity(legacy),
-        || Ok(()),
-    )
-    .unwrap();
+    let warning = fixture.migrate(&app, false, || Ok(())).unwrap();
     assert!(
         warning
             .iter()
@@ -439,18 +442,7 @@ fn locked_monitor_is_deferred_without_reinstating_a_later_sign_in_choice() {
     startup::remove_matching_link(&startup_link, &app, &sign_in).unwrap();
     drop(locked);
 
-    assert!(
-        crate::windows_migration::apply_to(
-            &fixture.data,
-            &app,
-            &folders,
-            false,
-            |legacy| fixture.fixture_identity(legacy),
-            || Ok(())
-        )
-        .unwrap()
-        .is_empty()
-    );
+    assert!(fixture.migrate(&app, false, || Ok(())).unwrap().is_empty());
     assert!(!fixture.monitor.exists());
     assert!(!startup_link.exists());
 }
@@ -460,26 +452,23 @@ fn an_unrelated_start_entry_blocks_migration_before_mutating_other_entries() {
     let fixture = Fixture::new("Conflicting entry", "0.2.1", None);
     let start = fixture.link_path("Programs", "Render Bridge.lnk");
     let startup_link = fixture.link_path("Startup", "Render Bridge.lnk");
-    let mut sign_in = fixture.open_args();
-    sign_in.push("--start-in-tray".into());
+    let sign_in = sign_in_args(&fixture);
     fixture.write_link(&startup_link, &sign_in);
     fs::write(&start, b"an unrelated shortcut").unwrap();
-    let folders = fixture.shell_folders();
     let app = shortcuts::install_current_app(&fixture.data).unwrap();
-    let result = crate::windows_migration::apply_to(
-        &fixture.data,
-        &app,
-        &folders,
-        false,
-        |legacy| fixture.fixture_identity(legacy),
-        || {
-            panic!("registry should be untouched after preflight conflict");
-        },
-    );
+    let result = fixture.migrate(&app, false, || {
+        panic!("registry should be untouched after preflight conflict");
+    });
     assert!(result.unwrap_err().contains(start.to_str().unwrap()));
     assert_eq!(fs::read(&start).unwrap(), b"an unrelated shortcut");
     assert!(startup::matches_existing_link(&startup_link, &fixture.monitor, &sign_in).unwrap());
     assert!(fixture.monitor.exists());
+    assert!(
+        !fixture
+            .data
+            .join("render-bridge-legacy-migration.json")
+            .exists()
+    );
 }
 
 #[test]
@@ -501,31 +490,17 @@ fn a_locked_historical_sign_in_link_blocks_migration_before_registration() {
         .unwrap();
     let app = shortcuts::install_current_app(&fixture.data).unwrap();
     let folders = fixture.shell_folders();
-    let result = crate::windows_migration::apply_to(
-        &fixture.data,
-        &app,
-        &folders,
-        true,
-        |legacy| fixture.fixture_identity(legacy),
-        || panic!("registered before securing the legacy sign-in link"),
-    );
+    let result = fixture.migrate(&app, true, || {
+        panic!("registered before securing the legacy sign-in link")
+    });
     assert!(result.is_err());
     assert!(dedicated.exists());
     assert!(!folders.startup.join("Render Bridge.lnk").exists());
     assert!(!folders.programs.join("Render Bridge.lnk").exists());
+    assert_eq!(fs::read_dir(&folders.startup).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&folders.programs).unwrap().count(), 0);
     drop(lock);
-    assert!(
-        crate::windows_migration::apply_to(
-            &fixture.data,
-            &app,
-            &folders,
-            true,
-            |legacy| fixture.fixture_identity(legacy),
-            || Ok(()),
-        )
-        .unwrap()
-        .is_empty()
-    );
+    assert!(fixture.migrate(&app, true, || Ok(())).unwrap().is_empty());
     assert!(!dedicated.exists());
     assert!(folders.startup.join("Render Bridge.lnk").exists());
 }
@@ -534,25 +509,18 @@ fn a_locked_historical_sign_in_link_blocks_migration_before_registration() {
 fn retirement_keeps_an_unrelated_file_at_the_old_monitor_name() {
     let fixture = Fixture::new("Replaced retired image", "0.4.1", None);
     let app = shortcuts::install_current_app(&fixture.data).unwrap();
-    let folders = fixture.shell_folders();
     assert!(
-        shortcuts::legacy_monitor_identity(&fixture.monitor).is_err(),
+        shortcuts::legacy_monitor_image(&fixture.monitor).is_err(),
         "plain fixture bytes cannot prove production identity"
     );
     let verified = fixture.data.join("fixture-original-monitor.exe");
     let content = b"other executable";
-    let warnings = crate::windows_migration::apply_to(
-        &fixture.data,
-        &app,
-        &folders,
-        false,
-        |legacy| fixture.fixture_identity(legacy),
-        || {
+    let warnings = fixture
+        .migrate(&app, false, || {
             fs::rename(&fixture.monitor, &verified).map_err(|error| error.to_string())?;
             fs::write(&fixture.monitor, content).map_err(|error| error.to_string())
-        },
-    )
-    .unwrap();
+        })
+        .unwrap();
     assert!(
         warnings
             .iter()
@@ -560,4 +528,195 @@ fn retirement_keeps_an_unrelated_file_at_the_old_monitor_name() {
     );
     assert_eq!(fs::read(&fixture.monitor).unwrap(), content);
     assert!(verified.exists());
+}
+
+/// Rewrite the old executable through its own file, which keeps its Windows
+/// file ID, after the migration recorded it.
+fn rewrite_in_place(path: &Path, contents: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|error| error.to_string())?;
+    file.write_all(contents).map_err(|error| error.to_string())
+}
+
+#[test]
+fn retirement_keeps_an_old_executable_rewritten_in_place() {
+    for (case, contents) in [
+        ("same size", b"0.4.9".as_slice()),
+        ("other size", b"a longer rewritten image".as_slice()),
+    ] {
+        let fixture = Fixture::new(case, "0.4.1", None);
+        let app = shortcuts::install_current_app(&fixture.data).unwrap();
+        let identity = || {
+            use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+            crate::setup_cleanup::Identity::read(
+                &crate::app_image::open_image(&fixture.monitor, FILE_SHARE_READ.0).unwrap(),
+            )
+            .unwrap()
+        };
+        let original = identity();
+        let warnings = fixture
+            .migrate(&app, false, || rewrite_in_place(&fixture.monitor, contents))
+            .unwrap();
+        assert_eq!(identity(), original, "{case}: the rewrite kept the file ID");
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains(fixture.monitor.to_str().unwrap())),
+            "{case}: {warnings:?}"
+        );
+        assert_eq!(fs::read(&fixture.monitor).unwrap(), contents, "{case}");
+        // A later run still refuses the changed bytes.
+        assert!(!fixture.migrate(&app, false, || Ok(())).unwrap().is_empty());
+        assert_eq!(fs::read(&fixture.monitor).unwrap(), contents, "{case}");
+    }
+}
+
+#[test]
+fn an_unavailable_desktop_after_the_commit_keeps_the_new_runtime_and_entries() {
+    use std::cell::Cell;
+
+    let fixture = Fixture::new("Desktop offline", "0.4.1", None);
+    let start = fixture.link_path("Programs", "Render Bridge.lnk");
+    let gaming = fixture.link_path("Desktop", "Render Bridge Gaming Mode.lnk");
+    let args = fixture.open_args();
+    fixture.write_link(&start, &args);
+    fixture.write_link(&gaming, &args);
+    let app = shortcuts::install_current_app(&fixture.data).unwrap();
+    let _lock = lock_install(&fixture.data).unwrap();
+    let staging = tempfile::Builder::new()
+        .prefix(RUNTIME_PREFIX)
+        .tempdir_in(&fixture.data)
+        .unwrap();
+    stage_fixture_runtime(staging.path());
+    let staged = staging.path().to_path_buf();
+    let lookups = Cell::new(0);
+    let mut warnings = Vec::new();
+    activate_windows_runtime(&fixture.data, staging, &fixture.settings, || {
+        warnings = crate::windows_migration::apply_to(
+            &fixture.data,
+            &app,
+            false,
+            || {
+                lookups.set(lookups.get() + 1);
+                if lookups.get() > 1 {
+                    // The Desktop folder went offline after the links switched.
+                    return Err("Could not locate the Windows shortcut folders.".into());
+                }
+                Ok(fixture.shell_folders())
+            },
+            |legacy| fixture.fixture_image(legacy),
+            || record_installed_apps(&fixture, &app),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(active_runtime(&fixture.data).unwrap(), staged);
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.contains("shortcut folders"))
+    );
+    assert!(startup::matches_existing_link(&start, &app, &args).unwrap());
+    assert!(startup::matches_existing_link(&gaming, &app, &args).unwrap());
+    assert!(fixture.monitor.exists());
+
+    // A Desktop folder that cannot be listed also defers retirement.
+    let deferred = crate::windows_migration::apply_to(
+        &fixture.data,
+        &app,
+        false,
+        || {
+            let mut folders = fixture.shell_folders();
+            folders.desktop = fixture.scratch.path().join("Desktop offline");
+            Ok(folders)
+        },
+        |_| panic!("the committed migration does not measure again"),
+        || Ok(()),
+    )
+    .unwrap();
+    assert!(
+        deferred
+            .iter()
+            .any(|warning| warning.contains("Desktop offline")),
+        "{deferred:?}"
+    );
+    assert!(fixture.monitor.exists());
+
+    assert!(fixture.migrate(&app, false, || Ok(())).unwrap().is_empty());
+    assert!(!fixture.monitor.exists());
+}
+
+#[test]
+fn remaining_links_in_subfolders_and_taskbar_pins_defer_retirement() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let fixture = Fixture::new("Remaining links", "0.4.1", None);
+    let app = shortcuts::install_current_app(&fixture.data).unwrap();
+    let nested = fixture
+        .link_path("Programs", "placeholder")
+        .with_file_name("Tools")
+        .join("Render Bridge (old).lnk");
+    fs::create_dir_all(nested.parent().unwrap()).unwrap();
+    fixture.write_link(&nested, &[]);
+    let pin = fixture.link_path("Pinned", "Render Bridge.lnk");
+    fixture.write_link(&pin, &fixture.open_args());
+
+    for remaining in [&nested, &pin] {
+        let warnings = fixture.migrate(&app, false, || Ok(())).unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains(remaining.to_str().unwrap())),
+            "{warnings:?}"
+        );
+        assert!(fixture.monitor.exists());
+        fs::remove_file(remaining).unwrap();
+    }
+
+    // A shortcut that cannot be read might still point at the old monitor.
+    let unrelated = fixture.link_path("Desktop", "Unrelated.lnk");
+    shortcuts::write_windows_link(&unrelated, &app, &fixture.data, "", "").unwrap();
+    let locked = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&unrelated)
+        .unwrap();
+    assert!(!fixture.migrate(&app, false, || Ok(())).unwrap().is_empty());
+    assert!(fixture.monitor.exists());
+    drop(locked);
+
+    assert!(fixture.migrate(&app, false, || Ok(())).unwrap().is_empty());
+    assert!(!fixture.monitor.exists());
+    assert!(unrelated.exists());
+}
+
+#[test]
+fn an_older_setup_over_a_migrated_folder_migrates_again() {
+    let fixture = Fixture::new("Reinstalled", "0.4.1", None);
+    let start = fixture.link_path("Programs", "Render Bridge.lnk");
+    let args = fixture.open_args();
+    fixture.write_link(&start, &args);
+    let app = shortcuts::install_current_app(&fixture.data).unwrap();
+    assert!(fixture.migrate(&app, false, || Ok(())).unwrap().is_empty());
+    assert!(!fixture.monitor.exists());
+
+    // An older setup recreates its monitor and points Start back at it.
+    fs::create_dir_all(fixture.monitor.parent().unwrap()).unwrap();
+    fs::write(&fixture.monitor, "0.4.1").unwrap();
+    fs::write(
+        shortcuts::legacy_monitor_marker(&fixture.data),
+        b"Render Bridge monitor directory v1\n",
+    )
+    .unwrap();
+    fs::remove_file(&start).unwrap();
+    fixture.write_link(&start, &args);
+
+    assert!(fixture.migrate(&app, false, || Ok(())).unwrap().is_empty());
+    assert!(startup::matches_existing_link(&start, &app, &args).unwrap());
+    assert!(!fixture.monitor.exists());
 }
