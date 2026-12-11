@@ -4,6 +4,7 @@
 //! uninstall key. The entry runs the installed app with `--uninstall`, which
 //! hands the removal to a temporary copy outside the installation folder.
 
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
@@ -11,7 +12,7 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_CREATE_KEY_DISPOSITION,
     REG_CREATED_NEW_KEY, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_SZ,
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteValueW, RegEnumKeyExW, RegGetValueW,
-    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::core::HSTRING;
 
@@ -22,6 +23,7 @@ const PUBLISHER: &str = "BlackRune LLC";
 const ABOUT_URL: &str = "https://github.com/BlackRune-LLC/render-mcp-bridge";
 const RELEASES_URL: &str = "https://github.com/BlackRune-LLC/render-mcp-bridge/releases";
 const KEY_PREFIX: &str = "BlackRune.RenderBridge.";
+const RESERVATION: &str = "render-bridge-installed-apps.owner";
 const REGISTER_ERROR: &str = "Windows could not list Render Bridge in Installed apps.";
 
 /// One entry per installation folder, so two installations do not replace
@@ -90,6 +92,31 @@ impl Key {
         Ok(normalize(location.trim_end_matches('\0')) == normalize(data))
     }
 
+    fn is_empty(&self) -> Result<bool, String> {
+        let mut subkeys = 0;
+        let mut values = 0;
+        let result = unsafe {
+            RegQueryInfoKeyW(
+                self.0,
+                None,
+                None,
+                None,
+                Some(&mut subkeys),
+                None,
+                None,
+                Some(&mut values),
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        if result != ERROR_SUCCESS {
+            return Err(REGISTER_ERROR.into());
+        }
+        Ok(subkeys == 0 && values == 0)
+    }
+
     fn set(&self, name: &str, kind: REG_VALUE_TYPE, bytes: &[u8]) -> Result<(), String> {
         let result =
             unsafe { RegSetValueExW(self.0, &HSTRING::from(name), None, kind, Some(bytes)) };
@@ -107,12 +134,61 @@ fn text(value: &str) -> Vec<u8> {
         .collect()
 }
 
+fn reservation_bytes(key: &str) -> Vec<u8> {
+    format!("Render Bridge Installed apps entry v1\n{key}").into_bytes()
+}
+
+fn has_reservation(data: &Path, key: &str) -> Result<bool, String> {
+    use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let expected = reservation_bytes(key);
+    let file = match crate::app_image::open_image(&data.join(RESERVATION), FILE_SHARE_READ.0) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(REGISTER_ERROR.into()),
+    };
+    let mut current = Vec::new();
+    file.take((expected.len() + 1) as u64)
+        .read_to_end(&mut current)
+        .map_err(|_| REGISTER_ERROR)?;
+    if current != expected {
+        return Err("The Installed apps ownership record could not be verified.".into());
+    }
+    Ok(true)
+}
+
+fn reserve(data: &Path, key: &str) -> Result<(), String> {
+    if !has_reservation(data, key)? {
+        let mut file = tempfile::NamedTempFile::new_in(data).map_err(|_| REGISTER_ERROR)?;
+        file.write_all(&reservation_bytes(key))
+            .map_err(|_| REGISTER_ERROR)?;
+        file.as_file().sync_all().map_err(|_| REGISTER_ERROR)?;
+        file.persist_noclobber(data.join(RESERVATION))
+            .map_err(|_| REGISTER_ERROR)?;
+    }
+    Ok(())
+}
+
+fn can_resume_empty_key(data: &Path, key: &str, empty: bool) -> Result<bool, String> {
+    if !empty {
+        return Ok(false);
+    }
+    has_reservation(data, key)
+}
+
 /// Record the installed app at `executable` for the installation in `data`.
 pub(crate) fn register(data: &Path, executable: &Path) -> Result<(), String> {
     let (Some(data_text), Some(executable_text)) = (data.to_str(), executable.to_str()) else {
         return Err(REGISTER_ERROR.into());
     };
-    let path = HSTRING::from(key_path(data));
+    let name = key_path(data);
+    let path = HSTRING::from(name.as_str());
+    let mut preflight = HKEY::default();
+    match unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &path, None, KEY_READ, &mut preflight) } {
+        ERROR_FILE_NOT_FOUND => reserve(data, &name)?,
+        ERROR_SUCCESS => drop(Key(preflight)),
+        _ => return Err(REGISTER_ERROR.into()),
+    }
     let mut handle = HKEY::default();
     let mut disposition = REG_CREATE_KEY_DISPOSITION::default();
     let result = unsafe {
@@ -133,7 +209,10 @@ pub(crate) fn register(data: &Path, executable: &Path) -> Result<(), String> {
     }
     let key = Key(handle);
     let created = disposition == REG_CREATED_NEW_KEY;
-    if !created && !key.belongs_to(data_text)? {
+    if !created
+        && !key.belongs_to(data_text)?
+        && !can_resume_empty_key(data, &name, key.is_empty()?)?
+    {
         return Err("A different Installed apps entry was kept.".into());
     }
     let uninstall = format!(
@@ -301,6 +380,19 @@ pub(crate) fn unregister(data: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_interrupted_empty_entry_requires_the_exact_prior_reservation() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path();
+        let key = key_path(data);
+        assert!(!can_resume_empty_key(data, &key, true).unwrap());
+
+        reserve(data, &key).unwrap();
+        assert!(can_resume_empty_key(data, &key, true).unwrap());
+        assert!(!can_resume_empty_key(data, &key, false).unwrap());
+        assert!(can_resume_empty_key(data, "different key", true).is_err());
+    }
 
     #[test]
     fn each_installation_folder_has_its_own_stable_entry() {

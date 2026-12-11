@@ -155,12 +155,94 @@ pub(crate) fn existing_monitor_executable(data: &Path) -> Result<PathBuf, String
 }
 
 #[cfg(windows)]
+pub(crate) fn legacy_monitor_identity(
+    path: &Path,
+) -> Result<crate::setup_cleanup::Identity, String> {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_SHARE_READ, GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    use windows::core::HSTRING;
+
+    let error = || {
+        format!(
+            "Could not verify the old Render Bridge executable at {}. The file was kept.",
+            path.display()
+        )
+    };
+    // Keep the path pinned while Version.dll reads its metadata.
+    let file = crate::app_image::open_image(path, FILE_SHARE_READ.0).map_err(|_| error())?;
+    let identity = crate::setup_cleanup::Identity::read(&file).map_err(|_| error())?;
+    let path = HSTRING::from(path.as_os_str());
+    // The path is an absolute, verified local executable path.
+    let size = unsafe { GetFileVersionInfoSizeW(&path, None) };
+    if size == 0 || size > 64 * 1024 {
+        return Err(error());
+    }
+    let mut resource = vec![0_u32; (size as usize).div_ceil(4)];
+    // The aligned buffer owns at least size bytes for both calls.
+    unsafe { GetFileVersionInfoW(&path, None, size, resource.as_mut_ptr().cast()) }
+        .map_err(|_| error())?;
+    let read = |field| {
+        let field = HSTRING::from(format!(r"\StringFileInfo\040904B0\{field}"));
+        let mut pointer = std::ptr::null_mut();
+        let mut count = 0;
+        // Windows returns a UTF-16 string inside the owned resource data.
+        let found =
+            unsafe { VerQueryValueW(resource.as_ptr().cast(), &field, &mut pointer, &mut count) };
+        let offset = (pointer as usize).checked_sub(resource.as_ptr() as usize)?;
+        if !found.as_bool()
+            || count == 0
+            || offset % 2 != 0
+            || offset.checked_add(count as usize * 2)? > size as usize
+        {
+            return None;
+        }
+        let units = unsafe { std::slice::from_raw_parts(pointer.cast::<u16>(), count as usize) };
+        Some(
+            String::from_utf16_lossy(units)
+                .trim_end_matches('\0')
+                .to_owned(),
+        )
+    };
+    let company = read("CompanyName");
+    let product = read("ProductName");
+    let version = read("ProductVersion").ok_or_else(error)?;
+    let mut components = version.split('.').map(str::parse::<u32>);
+    let major = components.next();
+    let minor = components.next();
+    let patch = components.next();
+    let name = read("OriginalFilename");
+    let description = read("FileDescription");
+    let legacy = match (major, minor, patch, components.next()) {
+        (Some(Ok(0)), Some(Ok(2)), Some(Ok(0 | 1)), None) => {
+            name.as_deref() == Some("RenderBridgeSetup.exe")
+                && description.as_deref() == Some("Render Bridge Setup")
+        }
+        (Some(Ok(0)), Some(Ok(3 | 4)), Some(Ok(_)), None) => {
+            name.as_deref() == Some("RenderBridgeMonitor.exe")
+                && description.as_deref() == Some("Render Bridge")
+        }
+        _ => false,
+    };
+    if company.as_deref() != Some("BlackRune LLC")
+        || product.as_deref() != Some("Render Bridge")
+        || !legacy
+    {
+        return Err(error());
+    }
+    Ok(identity)
+}
+
+#[cfg(windows)]
 pub(crate) fn legacy_monitor_marker(data: &Path) -> PathBuf {
     data.join(MONITOR_DIR).join(MONITOR_OWNER)
 }
 
 #[cfg(windows)]
-pub(crate) fn retire_legacy_monitor(data: &Path) -> Result<(), String> {
+pub(crate) fn retire_legacy_monitor(
+    data: &Path,
+    expected: &crate::setup_cleanup::Identity,
+) -> Result<(), String> {
     use std::fs::{self, OpenOptions};
     use std::io::Read;
     use std::os::windows::fs::OpenOptionsExt;
@@ -216,7 +298,9 @@ pub(crate) fn retire_legacy_monitor(data: &Path) -> Result<(), String> {
     }
     match open(&executable, 0) {
         Ok(file) => {
-            crate::setup_cleanup::Identity::read(&file).map_err(|_| retained())?;
+            if crate::setup_cleanup::Identity::read(&file).map_err(|_| retained())? != *expected {
+                return Err(retained());
+            }
             crate::setup_cleanup::delete_staged_image(&file).map_err(|_| retained())?;
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}

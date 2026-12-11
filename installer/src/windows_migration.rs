@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
-use crate::{app_image, app_registration, setup::Installed, shortcuts, startup};
+use crate::{
+    app_image, app_registration, setup::Installed, setup_cleanup::Identity, shortcuts, startup,
+};
 
 const NAME: &str = "Render Bridge.lnk";
 const GAMING: &str = "Render Bridge Gaming Mode.lnk";
@@ -42,6 +44,7 @@ impl ShellFolders {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Intent {
+    legacy_identity: String,
     desktop: bool,
     startup: bool,
     dedicated: bool,
@@ -216,6 +219,36 @@ impl Link {
         Ok(())
     }
 
+    fn park(&self, target: &Path) -> Result<bool, String> {
+        let error = || {
+            format!(
+                "Could not move the verified shortcut at {}.",
+                self.path.display()
+            )
+        };
+        let _parents =
+            crate::uninstall::pin_install_directories(self.path.parent().ok_or_else(error)?)?;
+        let Some(file) = startup::open_owned_link_for_move(&self.path, target, &self.args)? else {
+            return Ok(false);
+        };
+        app_image::rename_without_replacing(&file, &self.backup()).map_err(|_| error())?;
+        Ok(true)
+    }
+
+    fn restore_parked(&self, target: &Path) -> Result<(), String> {
+        let error = || {
+            format!(
+                "The previous shortcut was kept at {}.",
+                self.backup().display()
+            )
+        };
+        let _parents =
+            crate::uninstall::pin_install_directories(self.path.parent().ok_or_else(error)?)?;
+        let file = startup::open_owned_link_for_move(&self.backup(), target, &self.args)?
+            .ok_or_else(error)?;
+        app_image::rename_without_replacing(&file, &self.path).map_err(|_| error())
+    }
+
     fn clean_backup(&self, old: &Path) -> Result<(), String> {
         let backup = self.backup();
         remove_exact_link(&backup, old, &self.args)
@@ -223,6 +256,10 @@ impl Link {
 }
 
 fn remove_exact_link(path: &Path, target: &Path, args: &[OsString]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or("The shortcut folder could not be verified.")?;
+    let _parents = crate::uninstall::pin_local_directories(parent)?;
     if let Some(file) = startup::open_owned_link_for_move(path, target, args)? {
         startup::delete_by_handle(&file)
             .map_err(|_| format!("The verified shortcut was kept at {}.", path.display()))?;
@@ -243,6 +280,7 @@ pub(crate) fn apply(installed: &Installed, executable: &Path) -> Result<Vec<Stri
         executable,
         &folders,
         crate::attached_mcp::configured(installed),
+        shortcuts::legacy_monitor_identity,
         || app_registration::register(data, executable),
     )
 }
@@ -252,6 +290,7 @@ pub(crate) fn apply_to(
     executable: &Path,
     folders: &ShellFolders,
     attached: bool,
+    identify_legacy: impl FnOnce(&Path) -> Result<Identity, String>,
     register: impl FnOnce() -> Result<(), String>,
 ) -> Result<Vec<String>, String> {
     let start = folders.programs.join(NAME);
@@ -265,59 +304,68 @@ pub(crate) fn apply_to(
     let journal = data.join(JOURNAL);
     let committed = data.join(COMMITTED);
     let retired = data.join(RETIRED);
-    if !stamped(&committed)? {
-        // A foreign file at the old monitor's name cannot make this an owned
-        // installation. A valid prior record is useful only for resuming links.
-        shortcuts::existing_monitor_executable(data)?;
-        let saved = read_record(&journal)?;
-        let (intent, new_record) = match saved {
-            Some(bytes) => (
-                serde_json::from_slice::<Intent>(&bytes)
-                    .map_err(|_| "Could not read the pending Render Bridge migration.")?,
-                false,
-            ),
-            None => {
-                let dedicated = attached && matches_entry(&dedicated, &legacy, &dedicated_args);
-                (
-                    Intent {
-                        desktop: matches_entry(&desktop, &legacy, &ordinary_args)
-                            || matches_entry(&desktop, executable, &ordinary_args),
-                        startup: dedicated
-                            || matches_entry(&startup, &legacy, &sign_in_args)
-                            || matches_entry(&startup, executable, &sign_in_args),
-                        dedicated,
-                    },
-                    true,
-                )
+    let already_committed = stamped(&committed)?;
+    let saved = read_record(&journal)?;
+    let new_record = saved.is_none();
+    let intent = match saved {
+        Some(bytes) => serde_json::from_slice::<Intent>(&bytes)
+            .map_err(|_| "Could not read the pending Render Bridge migration.")?,
+        None if already_committed => return Err("Could not find the migration intent.".into()),
+        None => {
+            shortcuts::existing_monitor_executable(data)?;
+            let legacy_identity = identify_legacy(&legacy)?.encode();
+            let dedicated = attached && matches_entry(&dedicated, &legacy, &dedicated_args);
+            Intent {
+                legacy_identity,
+                desktop: matches_entry(&desktop, &legacy, &ordinary_args)
+                    || matches_entry(&desktop, executable, &ordinary_args),
+                startup: dedicated
+                    || matches_entry(&startup, &legacy, &sign_in_args)
+                    || matches_entry(&startup, executable, &sign_in_args),
+                dedicated,
             }
-        };
-        let links = [
-            Link {
-                path: start,
-                args: ordinary_args.clone(),
-                required: true,
-            },
-            Link {
-                path: desktop,
-                args: ordinary_args,
-                required: intent.desktop,
-            },
-            Link {
-                path: startup,
-                args: sign_in_args,
-                required: intent.startup,
-            },
-        ];
-        for link in &links {
-            if link.required {
-                link.verify_destination(&legacy, executable)?;
-            }
+        }
+    };
+    let legacy_identity = Identity::parse(OsString::from(&intent.legacy_identity).as_os_str())
+        .ok_or("Could not read the saved old executable identity.")?;
+    let links = [
+        Link {
+            path: start,
+            args: ordinary_args,
+            required: true,
+        },
+        Link {
+            path: desktop,
+            args: open_args(data, false),
+            required: intent.desktop,
+        },
+        Link {
+            path: startup,
+            args: sign_in_args,
+            required: intent.startup,
+        },
+    ];
+    let dedicated = Link {
+        path: dedicated,
+        args: dedicated_args,
+        required: intent.dedicated,
+    };
+    if !already_committed {
+        for link in links
+            .iter()
+            .chain(std::iter::once(&dedicated))
+            .filter(|link| link.required)
+        {
+            link.verify_destination(&legacy, executable)?;
         }
         if new_record {
             let bytes = serde_json::to_vec(&intent)
                 .map_err(|_| "Could not save the Render Bridge migration.")?;
             publish_record(&journal, &bytes)?;
         }
+        // Park the former dedicated link before creating its replacement.
+        // This avoids ever adding a second active sign-in entry.
+        let parked = dedicated.required && dedicated.park(&legacy)?;
         let mut changed = Vec::new();
         let commit = (|| {
             for link in &links {
@@ -334,21 +382,34 @@ pub(crate) fn apply_to(
                     error.push_str(&rollback);
                 }
             }
+            if parked && let Err(rollback) = dedicated.restore_parked(&legacy) {
+                error.push(' ');
+                error.push_str(&rollback);
+            }
             return Err(error);
         }
-        if intent.dedicated {
-            remove_exact_link(&dedicated, &legacy, &dedicated_args)?;
+        // Shell and registry already use the new app. Preserve that commit
+        // if recording it or retiring backups is interrupted.
+        if let Err(warning) = publish_record(&committed, STAMP) {
+            return Ok(vec![warning]);
         }
-        for link in &links {
-            if link.required {
-                link.clean_backup(&legacy)?;
-            }
-        }
-        publish_record(&committed, STAMP)?;
     } else {
         register()?;
     }
 
+    let mut backup_warnings = Vec::new();
+    for link in links
+        .iter()
+        .chain(std::iter::once(&dedicated))
+        .filter(|link| link.required)
+    {
+        if let Err(warning) = link.clean_backup(&legacy) {
+            backup_warnings.push(warning);
+        }
+    }
+    if !backup_warnings.is_empty() {
+        return Ok(backup_warnings);
+    }
     if !stamped(&retired)? {
         if let Some(conflict) = other_legacy_link(folders, &legacy)? {
             return Ok(vec![format!(
@@ -357,10 +418,12 @@ pub(crate) fn apply_to(
                 conflict.display()
             )]);
         }
-        if let Err(warning) = shortcuts::retire_legacy_monitor(data) {
+        if let Err(warning) = shortcuts::retire_legacy_monitor(data, &legacy_identity) {
             return Ok(vec![warning]);
         }
-        publish_record(&retired, STAMP)?;
+        if let Err(warning) = publish_record(&retired, STAMP) {
+            return Ok(vec![warning]);
+        }
     }
     Ok(Vec::new())
 }
@@ -385,11 +448,31 @@ fn other_legacy_link(folders: &ShellFolders, legacy: &Path) -> Result<Option<Pat
     Ok(None)
 }
 
+pub(crate) fn unique_start_entry(data: &Path, programs: &Path, executable: &Path) -> bool {
+    let canonical = programs.join(NAME);
+    if !matches_entry(&canonical, executable, &open_args(data, false)) {
+        return false;
+    }
+    let legacy = shortcuts::monitor_executable(data);
+    fs::read_dir(programs).is_ok_and(|entries| {
+        entries.into_iter().all(|entry| {
+            entry.is_ok_and(|entry| {
+                let path = entry.path();
+                path == canonical
+                    || !path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+                    || (!startup::targets_program(&path, executable)
+                        && !startup::targets_program(&path, &legacy))
+            })
+        })
+    })
+}
+
 pub(crate) fn completion(data: &Path) -> (bool, bool) {
     let start_entry = app_image::installed(data).is_ok_and(|exe| {
-        ShellFolders::current_user().is_ok_and(|folders| {
-            matches_entry(&folders.programs.join(NAME), &exe, &open_args(data, false))
-        })
+        ShellFolders::current_user()
+            .is_ok_and(|folders| unique_start_entry(data, &folders.programs, &exe))
     });
     let monitor_removed = stamped(&data.join(RETIRED)).unwrap_or(false)
         && matches!(exists(&shortcuts::monitor_executable(data)), Ok(false))
