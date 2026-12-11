@@ -9,6 +9,7 @@ mod asset_ui;
 #[cfg(windows)]
 mod attached_mcp;
 mod catalog_control;
+mod cli;
 mod connection;
 mod diagnostics;
 mod discovery;
@@ -6503,9 +6504,12 @@ mod launch_tests {
 }
 
 fn main() -> std::process::ExitCode {
-    diagnostics::install_panic_hook();
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
+    if command.as_deref() == Some(std::ffi::OsStr::new("cli")) {
+        return cli::run(args);
+    }
+    diagnostics::install_panic_hook();
     if command.as_deref() == Some(std::ffi::OsStr::new("--add-pipeline")) {
         let data_dir = args
             .next()

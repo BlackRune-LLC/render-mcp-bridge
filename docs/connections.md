@@ -20,6 +20,40 @@ Run Render Bridge and ComfyUI on the render host. Run your MCP client on that ma
 
 To return to **Connect** in the setup wizard, reopen the wizard and choose **Open existing setup** on **Prerequisites**. For a custom installation folder, choose **Browse for an installation** and select that folder.
 
+### Use the local command line
+
+On the render host, run the installed Render Bridge executable with the
+`cli` subcommands while its local MCP server is running. The executable
+uses the installation's MCP port and reads its private token file. Use
+`cli --data-dir PATH ...` to select another local data directory explicitly.
+For a server started with a custom port or token file, set `MCP_PORT`
+(unless the data directory already has a saved port) or `MCP_TOKEN_FILE`
+to match that server. `MCP_TOKEN_FILE` holds the file path.
+
+In PowerShell 7, set `$bridge` to the path of the installed
+`RenderBridgeMonitor.exe`, then use a pipeline to wait for the windowed
+executable and capture its output.
+
+```powershell
+$tools = & $bridge cli list | ConvertFrom-Json
+$tool = & $bridge cli describe server_status | ConvertFrom-Json
+$status = & $bridge cli call server_status | ConvertFrom-Json
+$pipeline = '{"name":"My workflow"}' | & $bridge cli call export_pipeline --stdin | ConvertFrom-Json
+```
+
+`list` returns an object with a `tools` array. `describe` returns the
+selected tool definition, including its `inputSchema`. `call` returns the
+MCP tool result, including its `content` and, when the tool supplies it,
+`structuredContent`. Pass an optional JSON object as one argument, or use
+`--stdin` and pipe a UTF-8 JSON object to avoid shell quoting. Omit the
+argument for an empty object. Success writes one JSON value to stdout.
+Failure writes a diagnostic to stderr and exits nonzero. In PowerShell,
+check `$LASTEXITCODE`. From an interactive cmd prompt, use
+`cmd /d /s /c ""%BRIDGE_EXE%" cli list"` with `BRIDGE_EXE` set to the app
+path and check `%ERRORLEVEL%`. A spawned process can capture stdout and
+stderr directly. Treat results containing
+signed links, prompts, or private paths accordingly.
+
 ### Rotate the connection token
 
 1. Stop Render Bridge for the installation you want to rotate. Use **Stop server** if the panel started it, or stop the server in the terminal that launched it.
