@@ -4364,6 +4364,16 @@ impl Installer {
 }
 
 impl eframe::App for Installer {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        // egui uses this limit as its initial font atlas width. The panel's
+        // textures fit within 4096 pixels, even when the GPU advertises more.
+        if self.controls.is_some()
+            && let Some(limit) = input.max_texture_side.as_mut()
+        {
+            *limit = (*limit).min(4096);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.receive_updates();
         #[cfg(windows)]
@@ -5627,6 +5637,37 @@ fn startup_setting(mode: &LaunchMode) -> Option<StartupSetting> {
 #[cfg(test)]
 mod launch_tests {
     use super::*;
+
+    #[test]
+    fn monitor_uses_a_smaller_font_atlas_and_preserves_texture_support() {
+        let ctx = egui::Context::default();
+        let mut monitor = Installer::new(
+            &ctx,
+            LaunchMode::Controls {
+                target: MonitorTarget::Missing,
+                start_hidden: false,
+                start_server: false,
+            },
+        );
+        let mut input = egui::RawInput {
+            max_texture_side: Some(16_384),
+            ..Default::default()
+        };
+        eframe::App::raw_input_hook(&mut monitor, &ctx, &mut input);
+        let _ = ctx.run(input, |ctx| {
+            assert_eq!(ctx.fonts(|fonts| fonts.font_image_size()[0]), 4096);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                assert!(artwork::starter_image(ui, Vec2::new(200.0, 120.0)));
+            });
+        });
+
+        let mut input = egui::RawInput {
+            max_texture_side: Some(2048),
+            ..Default::default()
+        };
+        eframe::App::raw_input_hook(&mut monitor, &ctx, &mut input);
+        assert_eq!(input.max_texture_side, Some(2048));
+    }
     use std::ffi::OsString;
 
     #[test]

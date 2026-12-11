@@ -1,11 +1,31 @@
 """Check the memory safety net, the out-of-memory retry, and the fallback to system RAM."""
 
+import subprocess
+import sys
 import unittest
 from unittest.mock import AsyncMock, patch
 
 import comfy_mcp_server as bridge
 
 GB = 2**30
+
+
+class IdleMemoryTests(unittest.TestCase):
+    def test_pillow_loads_when_image_processing_starts(self):
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", """
+import sys
+import comfy_mcp_server as bridge
+
+assert 'PIL.Image' not in sys.modules
+from base64 import b64decode
+image = b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jPioAAAAASUVORK5CYII=')
+result = bridge._load_rgb(image, 'fixture image')
+assert (result.size, result.mode) == ((1, 1), 'RGBA')
+assert 'PIL.Image' in sys.modules
+"""], capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 def stats(vram_free_gb, ram_free_gb=32, vram_total_gb=24):

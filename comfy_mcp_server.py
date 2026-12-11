@@ -28,7 +28,7 @@ import time
 import uuid
 from functools import cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 from setup_render_bridge import (
@@ -41,14 +41,15 @@ if __name__ == "__main__":
 
 import httpx
 import uvicorn
-from PIL import Image as PILImage
-from PIL import ImageChops, ImageFilter, ImageOps
 from mcp.server._otel import OpenTelemetryMiddleware
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 from starlette.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
+
+if TYPE_CHECKING:
+    from PIL import Image as PILImage
 
 DATA_DIR = Path(data_dir_override() or default_data_dir()).expanduser()
 try:
@@ -1536,6 +1537,8 @@ def _saved_as(file: dict[str, Any], extension: str) -> bool:
 
 
 async def preview_content(img: dict[str, Any], max_side: int = 512) -> ImageContent | None:
+    from PIL import Image as PILImage
+
     try:
         r = await _http.get(comfy_view_url(img))
         r.raise_for_status()
@@ -2063,6 +2066,8 @@ REPAINT_MAX_FRAMES = 64
 
 def _frame_size(data: bytes, what: str) -> tuple[int, int]:
     """Pixel size of a single image as ComfyUI's LoadImage will see it (turned upright)."""
+    from PIL import Image as PILImage, ImageOps
+
     try:
         im = PILImage.open(io.BytesIO(data))
         several = getattr(im, "n_frames", 1) > 1
@@ -2076,6 +2081,8 @@ def _frame_size(data: bytes, what: str) -> tuple[int, int]:
 
 def _contact_strip(frames: list[bytes], columns: int = 8, cell: int = 192) -> PILImage.Image:
     """Every frame side by side on grey, in order, in rows of `columns`: one picture to judge an action by."""
+    from PIL import Image as PILImage
+
     ims = []
     for data in frames:
         im = PILImage.open(io.BytesIO(data)).convert("RGBA")
@@ -2570,6 +2577,8 @@ LOOP_FPS = 16.0              # the model's frame rate
 
 def _has_transparency(data: bytes) -> bool:
     """Whether an image has any pixel that is not fully opaque."""
+    from PIL import Image as PILImage
+
     im = PILImage.open(io.BytesIO(data))
     if im.mode not in ("RGBA", "LA", "PA") and "transparency" not in im.info:
         return False
@@ -2731,6 +2740,8 @@ def _load_rgb(data: bytes, what: str) -> PILImage.Image:
 
     An image that would lose information on the way to 8-bit RGB (16 bits a channel, float, CMYK) is refused: the
     promise that untouched pixels stay exactly as they were would be checked against a converted copy, not the file."""
+    from PIL import Image as PILImage, ImageOps
+
     unreadable = ToolError(f"The {what} is not an image file that can be read.")
     try:
         im = PILImage.open(io.BytesIO(data))
@@ -2759,6 +2770,8 @@ def _load_mask(data: bytes, size: tuple[int, int], what: str) -> PILImage.Image:
 
     Values under 8 count as black everywhere, so a mask saved as JPEG or with a not-quite-black background selects
     only what was painted."""
+    from PIL import ImageChops
+
     im = _load_rgb(data, what)
     if im.size != size:
         raise ToolError(f"The {what} is {im.width}x{im.height} px but the image is {size[0]}x{size[1]} px: they must "
@@ -2791,6 +2804,8 @@ def _pad_edges(im: PILImage.Image, left: int, top: int, right: int, bottom: int)
     """Pad an image by repeating its edge pixels."""
     if not (left or top or right or bottom):
         return im
+    from PIL import Image as PILImage
+
     w, h = im.size
     out = PILImage.new(im.mode, (w + left + right, h + top + bottom))
     out.paste(im, (left, top))
@@ -2807,6 +2822,8 @@ def _pad_edges(im: PILImage.Image, left: int, top: int, right: int, bottom: int)
 
 def _any_band(im: PILImage.Image) -> PILImage.Image:
     """One 8-bit band holding the largest value of all bands (getbbox on RGBA would look at alpha only)."""
+    from PIL import ImageChops
+
     bands = im.split()
     out = bands[0]
     for b in bands[1:]:
@@ -2823,6 +2840,8 @@ def plan_region(src: PILImage.Image, region: dict[str, Any] | None, mask_data: b
     border the rectangle is treated as carrying on past it, so the edit does not fade out there. A mask is used as
     painted: the server cannot know how thick each part of a shape is, and a feather wide enough for a lake fades a
     river away, so the soft edge of a mask is the caller's to paint."""
+    from PIL import Image as PILImage, ImageChops, ImageFilter
+
     width, height = src.size
     mask = None
     if region is not None:
@@ -2896,6 +2915,8 @@ def composite_region(src: PILImage.Image, edited_crop: bytes, plan: dict[str, An
 
     Returns (PNG bytes of the whole image, the context box after the edit, what changed). It checks the result
     instead of trusting the blend: a pixel that changed where the mask is 0 is an error, not a result."""
+    from PIL import Image as PILImage, ImageChops
+
     x0, y0, cw, ch = plan["context_box"]
     blend: PILImage.Image = plan["blend"]
     before = src.crop((x0, y0, x0 + cw, y0 + ch))
@@ -3488,6 +3509,8 @@ def glb_stats(data: bytes) -> dict[str, Any]:
             v = g["bufferViews"][img["bufferView"]]
             raw = binb[v.get("byteOffset", 0): v.get("byteOffset", 0) + v["byteLength"]]
             try:
+                from PIL import Image as PILImage
+
                 w, h = PILImage.open(io.BytesIO(raw)).size
             except Exception:  # noqa: BLE001
                 w = h = 0
@@ -3624,6 +3647,8 @@ async def pack_spritesheet(
     use_project(project)
     if not animations:
         raise ToolError("Give at least one animation with frames.")
+    from PIL import Image as PILImage
+
     frames: list[PILImage.Image] = []
     anim_specs = []
     for a in animations:
@@ -3753,6 +3778,8 @@ async def export_icons(
     bad = [p for p in plats if p not in ICON_SETS]
     if bad:
         raise ToolError(f"Unknown platform(s) {bad}; choose from {list(ICON_SETS)}")
+    from PIL import Image as PILImage
+
     try:
         bg = PILImage.new("RGBA", (1, 1), background).getpixel((0, 0))
     except ValueError:
@@ -3882,6 +3909,8 @@ async def set_project_context(
         else:
             data, shown = await read_ref(style_anchor)
             try:
+                from PIL import Image as PILImage
+
                 im = PILImage.open(io.BytesIO(data))
                 im.load()
             except Exception:  # noqa: BLE001

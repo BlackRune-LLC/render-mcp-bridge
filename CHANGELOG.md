@@ -2,7 +2,8 @@
 
 ## 0.4.2
 
-- On Windows, the Render Bridge app no longer grows in memory while it stays open. Its queue and server checks started new threads every few seconds, and the NVIDIA OpenGL driver keeps some memory for every thread started by a program that has an OpenGL window, so the app grew by about 300 MB an hour, whether ComfyUI was running or not. The checks now reuse their threads, and in a 35-minute test the app's memory held at about 145 MB instead of climbing. The checks themselves, what they send and where, are unchanged.
+- On Windows, the Render Bridge app reuses threads for queue and server checks. This fixes a leak on NVIDIA OpenGL that could add about 300 MB per hour while the app was open.
+- The desktop panel uses a smaller font atlas to reduce idle memory. The MCP server loads Pillow when an image operation first needs it, so queue and health checks can run without loading it.
 
 ## 0.4.1
 
