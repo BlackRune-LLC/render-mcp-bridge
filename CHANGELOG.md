@@ -2,6 +2,8 @@
 
 ## 0.4.2
 
+- On Windows, updating an installation from 0.2.0 to 0.4.1 moves it to the one `RenderBridge.exe` app. Setup points the Start menu, sign-in, and Gaming Mode desktop shortcuts, and an attached server's own sign-in shortcut, at the app, keeps your token, settings, pipelines, attach-only mode, and sign-in choice, and then removes the old `monitor\RenderBridgeMonitor.exe`. An update that stops partway is finished by the next setup or update.
+- Setup keeps the old monitor while any shortcut it cannot read as an ordinary shortcut file could still start it, and names that shortcut. This includes a symbolic link, a damaged shortcut, and possibly any shortcut on a Desktop that OneDrive backs up. Nothing breaks, since no shortcut points at a missing program, but on such a Desktop the old monitor file may stay and a Gaming Mode shortcut there keeps opening it. [Windows installation](docs/configuration.md#windows-installation-repair-and-removal)
 - On Windows, the Render Bridge app reuses threads for queue and server checks. This fixes a leak on NVIDIA OpenGL that could add about 300 MB per hour while the app was open.
 - The desktop panel uses a smaller font atlas to reduce idle memory. The MCP server loads Pillow when an image operation first needs it, so queue and health checks can run without loading it.
 
