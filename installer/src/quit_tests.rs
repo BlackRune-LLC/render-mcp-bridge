@@ -64,11 +64,15 @@ fn empty_and_unavailable_queue_fixtures_take_different_paths() {
     let origin = format!("http://{}", closed.local_addr().unwrap());
     let targets = |owned| Targets {
         engines: BTreeMap::from([(origin.clone(), owned)]),
-        bridges: BTreeMap::new(),
+        ..Targets::default()
     };
     drop(closed);
+    assert_eq!(Targets::default().check(true).queue, Queue::Idle);
     assert_eq!(targets(false).check(true).queue, Queue::Idle);
     assert_eq!(targets(true).check(true).queue, Queue::Unknown);
+    let mut known = targets(false);
+    known.known_engines.insert(origin);
+    assert_eq!(known.check(true).queue, Queue::Unknown);
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -80,21 +84,28 @@ fn empty_and_unavailable_queue_fixtures_take_different_paths() {
                 std::thread::sleep(Duration::from_millis(10));
                 continue;
             };
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
             let mut reader = std::io::BufReader::new(&mut stream);
             let mut line = String::new();
-            // The first TCP probe sends no request.
             if reader.read_line(&mut line).unwrap() == 0 {
                 continue;
             }
-            assert!(line.starts_with("GET /api/jobs?"));
+            let is_queue = line.starts_with("GET /api/jobs?");
             while line != "\r\n" {
                 line.clear();
                 if reader.read_line(&mut line).unwrap() == 0 {
                     break;
                 }
+            }
+            if !is_queue {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                continue;
             }
             let body = r#"{"jobs":[],"pagination":{"offset":0,"total":0,"has_more":false}}"#;
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
@@ -102,14 +113,27 @@ fn empty_and_unavailable_queue_fixtures_take_different_paths() {
         }
         panic!("the queue fixture was never checked");
     });
-    let sample = Targets {
-        engines: BTreeMap::from([(format!("http://127.0.0.1:{port}"), false)]),
-        bridges: BTreeMap::new(),
-    }
-    .check(true);
+    let ctx = egui::Context::default();
+    let mut app = standalone_app(&ctx, port);
+    app.load_controls(&ctx);
+    let sample = Targets::capture(&mut app).check(true);
     worker.join().unwrap();
     assert_eq!(sample.queue, Queue::Idle);
     assert_eq!(sample.outside, BTreeSet::from([("ComfyUI", port)]));
+}
+
+#[test]
+fn listener_inventory_distinguishes_loopback_and_absent_ports() {
+    for host in ["127.0.0.1", "::1"] {
+        let listener = TcpListener::bind((host, 0)).unwrap();
+        let url = url::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        assert!(matches!(listeners::state(&url), listeners::Listener::Open));
+        drop(listener);
+        assert!(matches!(
+            listeners::state(&url),
+            listeners::Listener::Absent
+        ));
+    }
 }
 
 #[test]
@@ -124,15 +148,13 @@ fn cancelling_finish_discards_an_already_completed_idle_check() {
         },
     );
     let (send, sample) = mpsc::channel();
-    send.send(Sample {
-        queue: Queue::Idle,
-        outside: Outside::new(),
-    })
-    .ok()
-    .unwrap();
+    send.send(Sample::new(Queue::Idle)).ok().unwrap();
     app.quit.state = State::Finishing {
         deadline: Instant::now() + MAX_WAIT,
-        sample,
+        check: Some(Check {
+            targets: Targets::default(),
+            sample,
+        }),
     };
     Quit::cancel(&mut app);
     Quit::tick(&mut app, &ctx);
@@ -142,17 +164,11 @@ fn cancelling_finish_discards_an_already_completed_idle_check() {
 #[test]
 fn enter_selects_the_safe_button_in_each_quit_dialog() {
     let states = [
-        State::Prompt(Sample {
-            queue: Queue::Busy {
-                running: 1,
-                queued: 2,
-            },
-            outside: Outside::new(),
-        }),
-        State::Prompt(Sample {
-            queue: Queue::Unknown,
-            outside: Outside::new(),
-        }),
+        State::Prompt(Sample::new(Queue::Busy {
+            running: 1,
+            queued: 2,
+        })),
+        State::Prompt(Sample::new(Queue::Unknown)),
         State::Download { stop_now: false },
     ];
     for state in states {
@@ -185,4 +201,92 @@ fn enter_selects_the_safe_button_in_each_quit_dialog() {
         });
         assert!(matches!(app.quit.state, State::Running));
     }
+}
+
+fn standalone_app(ctx: &egui::Context, port: u16) -> Installer {
+    Installer::new(
+        ctx,
+        crate::LaunchMode::Controls {
+            target: crate::MonitorTarget::ComfyUrl(format!("http://127.0.0.1:{port}")),
+            start_hidden: false,
+            start_server: false,
+        },
+    )
+}
+
+#[test]
+fn checks_wait_for_startup_and_discard_stale_idle_samples() {
+    let ctx = egui::Context::default();
+    let unused = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut app = standalone_app(&ctx, unused.local_addr().unwrap().port());
+    drop(unused);
+    let (_startup, worker) = mpsc::channel();
+    app.worker = Some(worker);
+    Quit::request(&mut app, &ctx);
+    Quit::tick(&mut app, &ctx);
+    assert!(matches!(
+        app.quit.state,
+        State::Checking { check: None, .. }
+    ));
+    app.worker = None;
+
+    let (send, sample) = mpsc::channel();
+    send.send(Sample::new(Queue::Idle)).ok().unwrap();
+    app.quit.state = State::Checking {
+        force: false,
+        check: Some(Check {
+            targets: Targets::default(),
+            sample,
+        }),
+    };
+    Quit::tick(&mut app, &ctx);
+    assert!(matches!(
+        app.quit.state,
+        State::Checking { check: Some(_), .. }
+    ));
+}
+
+#[test]
+fn windows_session_messages_allow_shutdown_and_close_without_a_prompt() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, MSG, PM_REMOVE, PeekMessageW, SendMessageW,
+        WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    };
+    use windows::core::w;
+    let window = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!("Render Bridge session fixture"),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let ending_session = Arc::new(AtomicBool::new(false));
+    let mut message = MSG::default();
+    let (watched, allowed, cancelled, ended, posted_close) = unsafe {
+        let watched = watch_session(window.0 as isize, ending_session.clone());
+        let allowed = SendMessageW(window, WM_QUERYENDSESSION, None, None).0;
+        SendMessageW(window, WM_ENDSESSION, Some(WPARAM(0)), None);
+        let cancelled = ending_session.load(Ordering::Acquire);
+        SendMessageW(window, WM_ENDSESSION, Some(WPARAM(1)), None);
+        let ended = ending_session.load(Ordering::Acquire);
+        let posted =
+            PeekMessageW(&mut message, Some(window), WM_CLOSE, WM_CLOSE, PM_REMOVE).as_bool();
+        DestroyWindow(window).unwrap();
+        (watched, allowed, cancelled, ended, posted)
+    };
+    assert_eq!(
+        (watched, allowed, cancelled, ended, posted_close),
+        (true, 1, false, true, true)
+    );
+    assert_eq!(Arc::strong_count(&ending_session), 1);
 }

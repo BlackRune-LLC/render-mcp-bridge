@@ -106,6 +106,14 @@ impl ModelManager {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn pause_for_quit(&mut self) {
+        self.catalog.pause_for_quit();
+        if let Some(transfer) = &self.transfer {
+            transfer.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn desktop_transfer_active(&self) -> bool {
         self.transfer.is_some()
     }

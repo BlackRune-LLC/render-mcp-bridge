@@ -1,26 +1,40 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    PostMessageW, WM_CLOSE, WM_ENDSESSION, WM_PAINT, WM_QUERYENDSESSION,
+    PostMessageW, WM_CLOSE, WM_ENDSESSION, WM_NCDESTROY, WM_PAINT, WM_QUERYENDSESSION,
 };
 
-use crate::{Installer, connection, jobs, server_lifecycle, setup};
+use crate::{Installer, connection, jobs, setup};
+
+#[path = "quit_listeners.rs"]
+mod listeners;
 
 const MAX_WAIT: Duration = Duration::from_secs(3600);
 const INTERVAL: Duration = Duration::from_secs(2);
-static END_SESSION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub(crate) fn ending_session() -> bool {
-    END_SESSION.load(std::sync::atomic::Ordering::Acquire)
-}
-
-pub(crate) fn watch_session(window: isize) -> bool {
-    unsafe { SetWindowSubclass(HWND(window as *mut _), Some(session_message), 1, 0).as_bool() }
+fn watch_session(window: isize, ending_session: Arc<AtomicBool>) -> bool {
+    let data = Arc::into_raw(ending_session);
+    let watching = unsafe {
+        SetWindowSubclass(
+            HWND(window as *mut _),
+            Some(session_message),
+            1,
+            data as usize,
+        )
+        .as_bool()
+    };
+    if !watching {
+        drop(unsafe { Arc::from_raw(data) });
+    }
+    watching
 }
 
 unsafe extern "system" fn session_message(
@@ -28,18 +42,24 @@ unsafe extern "system" fn session_message(
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
-    _: usize,
-    _: usize,
+    id: usize,
+    data: usize,
 ) -> LRESULT {
     if message == WM_QUERYENDSESSION {
         return LRESULT(1);
     }
     if message == WM_ENDSESSION && wparam.0 != 0 {
-        END_SESSION.store(true, std::sync::atomic::Ordering::Release);
+        unsafe { &*(data as *const AtomicBool) }.store(true, Ordering::Release);
         unsafe {
             let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
         return LRESULT(0);
+    }
+    if message == WM_NCDESTROY {
+        unsafe {
+            let _ = RemoveWindowSubclass(window, Some(session_message), id);
+            drop(Arc::from_raw(data as *const AtomicBool));
+        }
     }
     unsafe { DefSubclassProc(window, message, wparam, lparam) }
 }
@@ -127,10 +147,12 @@ fn outside_notice(outside: &Outside) -> Option<String> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct Targets {
     engines: BTreeMap<String, bool>,
     bridges: BTreeMap<String, bool>,
+    known_engines: BTreeSet<String>,
+    known_bridges: BTreeSet<String>,
 }
 
 fn add_target(targets: &mut BTreeMap<String, bool>, endpoint: &str, owned: bool) {
@@ -176,22 +198,82 @@ impl Targets {
         if let Some(controls) = &app.controls {
             if let Some(backend) = &controls.backend_url {
                 add_target(&mut targets.engines, backend, false);
+                if controls
+                    .queue
+                    .as_ref()
+                    .is_some_and(|queue| queue.was_reachable())
+                {
+                    targets.known_engines.insert(backend.clone());
+                }
+            }
+            if controls.bridge_online
+                && let Some(installed) = &app.installed
+            {
+                if let Ok(origin) =
+                    setup::validate_comfy_url(installed.mcp_url.trim_end_matches("/mcp"))
+                {
+                    targets.known_bridges.insert(origin);
+                }
             }
         } else {
             add_target(&mut targets.engines, &app.settings.comfy_url, false);
+            if app
+                .instances
+                .iter()
+                .any(|instance| instance.url == app.settings.comfy_url)
+                && let Ok(origin) = setup::validate_comfy_url(&app.settings.comfy_url)
+            {
+                targets.known_engines.insert(origin);
+            }
+        }
+        targets
+            .known_engines
+            .extend(app.quit.known_engines.iter().cloned());
+        targets
+            .known_bridges
+            .extend(app.quit.known_bridges.iter().cloned());
+        if let Some(stopped) = &app.comfy_idle_stopped {
+            targets.known_engines.remove(stopped);
         }
         targets
     }
 
-    fn check(self, inspect_queue: bool) -> Sample {
+    fn check(&self, inspect_queue: bool) -> Sample {
         let mut outside = Outside::new();
         let (mut running, mut queued) = (0_usize, 0_usize);
         let mut unknown = false;
-        for (name, targets) in [("Render Bridge", self.bridges), ("ComfyUI", self.engines)] {
-            for (origin, owned) in targets {
-                let url = url::Url::parse(&origin).expect("validated loopback URL");
-                if !owned && !server_lifecycle::port_answers(&url) {
-                    continue;
+        let mut reached_engines = BTreeSet::new();
+        let mut reached_bridges = BTreeSet::new();
+        for (name, targets, known, reached) in [
+            (
+                "Render Bridge",
+                &self.bridges,
+                &self.known_bridges,
+                &mut reached_bridges,
+            ),
+            (
+                "ComfyUI",
+                &self.engines,
+                &self.known_engines,
+                &mut reached_engines,
+            ),
+        ] {
+            for (origin, &owned) in targets {
+                let url = url::Url::parse(origin).expect("validated loopback URL");
+                if !owned {
+                    match listeners::state(&url) {
+                        listeners::Listener::Open => {
+                            reached.insert(origin.clone());
+                        }
+                        listeners::Listener::Absent => {
+                            unknown |= known.contains(origin);
+                            continue;
+                        }
+                        listeners::Listener::Unverified => {
+                            unknown = true;
+                            continue;
+                        }
+                    }
                 }
                 if !owned && let Some(port) = url.port_or_known_default() {
                     outside.insert((name, port));
@@ -200,14 +282,14 @@ impl Targets {
                     continue;
                 }
                 if name == "ComfyUI" {
-                    match jobs::check(&origin) {
+                    match jobs::check(origin) {
                         Ok(status) => {
                             running = running.saturating_add(status.running);
                             queued = queued.saturating_add(status.queued);
                         }
                         Err(_) => unknown = true,
                     }
-                } else if owned && connection::jobs_active(&format!("{origin}/mcp")) != Ok(false) {
+                } else if connection::jobs_active(&format!("{origin}/mcp")) != Ok(false) {
                     unknown = true;
                 }
             }
@@ -219,21 +301,46 @@ impl Targets {
         } else {
             Queue::Idle
         };
-        Sample { queue, outside }
+        Sample {
+            queue,
+            outside,
+            reached_engines,
+            reached_bridges,
+        }
     }
 }
 
 struct Sample {
     queue: Queue,
     outside: Outside,
+    reached_engines: BTreeSet<String>,
+    reached_bridges: BTreeSet<String>,
+}
+
+impl Sample {
+    fn new(queue: Queue) -> Self {
+        Self {
+            queue,
+            outside: Outside::new(),
+            reached_engines: BTreeSet::new(),
+            reached_bridges: BTreeSet::new(),
+        }
+    }
+}
+
+struct Check {
+    targets: Targets,
+    sample: Receiver<Sample>,
 }
 
 #[derive(Default)]
 enum State {
     #[default]
     Running,
-    Checking(Receiver<Sample>),
-    Stopping(Receiver<Sample>),
+    Checking {
+        force: bool,
+        check: Option<Check>,
+    },
     Prompt(Sample),
     Download {
         stop_now: bool,
@@ -243,7 +350,7 @@ enum State {
     },
     Finishing {
         deadline: Instant,
-        sample: Receiver<Sample>,
+        check: Option<Check>,
     },
     Closing,
 }
@@ -252,11 +359,23 @@ enum State {
 pub(crate) struct Quit {
     state: State,
     pub(crate) window: Option<isize>,
+    ending_session: Arc<AtomicBool>,
     focused: bool,
     timed_out: bool,
+    known_engines: BTreeSet<String>,
+    known_bridges: BTreeSet<String>,
 }
 
 impl Quit {
+    pub(crate) fn watch_window(&mut self, window: isize) -> bool {
+        self.window = Some(window);
+        watch_session(window, self.ending_session.clone())
+    }
+
+    pub(crate) fn ending_session(&self) -> bool {
+        self.ending_session.load(Ordering::Acquire)
+    }
+
     pub(crate) fn closing(&self) -> bool {
         matches!(self.state, State::Closing)
     }
@@ -266,8 +385,9 @@ impl Quit {
         ctx: &egui::Context,
         delay: Duration,
         inspect_queue: bool,
-    ) -> Receiver<Sample> {
+    ) -> Check {
         let targets = Targets::capture(app);
+        let worker_targets = targets.clone();
         let (send, recv) = mpsc::channel();
         let ctx = ctx.clone();
         let window = app.quit.window;
@@ -275,7 +395,7 @@ impl Quit {
             .name("check-queue-for-quit".into())
             .spawn(move || {
                 std::thread::sleep(delay);
-                let _ = send.send(targets.check(inspect_queue));
+                let _ = send.send(worker_targets.check(inspect_queue));
                 if let Some(window) = window {
                     unsafe {
                         let _ = PostMessageW(
@@ -288,7 +408,10 @@ impl Quit {
                 }
                 ctx.request_repaint();
             });
-        recv
+        Check {
+            targets,
+            sample: recv,
+        }
     }
 
     pub(crate) fn request(app: &mut Installer, ctx: &egui::Context) {
@@ -302,8 +425,11 @@ impl Quit {
         if app.model_manager.downloading() {
             Self::download(app, ctx, false);
         } else {
-            app.quit.state = State::Checking(Self::check(app, ctx, Duration::ZERO, true));
-            ctx.request_repaint_after(INTERVAL);
+            app.quit.state = State::Checking {
+                force: false,
+                check: None,
+            };
+            ctx.request_repaint();
         }
     }
 
@@ -342,88 +468,125 @@ impl Quit {
         }
     }
 
-    fn receive(sample: &Receiver<Sample>) -> Option<Sample> {
-        match sample.try_recv() {
+    fn receive(check: &Check) -> Option<Sample> {
+        match check.sample.try_recv() {
             Ok(sample) => Some(sample),
             Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some(Sample {
-                queue: Queue::Unknown,
-                outside: Outside::new(),
-            }),
+            Err(TryRecvError::Disconnected) => Some(Sample::new(Queue::Unknown)),
         }
+    }
+
+    fn current(app: &mut Installer, targets: Targets, sample: Sample) -> Option<Sample> {
+        if Targets::capture(app) != targets {
+            return None;
+        }
+        app.quit
+            .known_engines
+            .extend(sample.reached_engines.iter().cloned());
+        app.quit
+            .known_bridges
+            .extend(sample.reached_bridges.iter().cloned());
+        Some(sample)
     }
 
     pub(crate) fn tick(app: &mut Installer, ctx: &egui::Context) {
         // Startup and maintenance workers may be transferring ownership to
         // the UI. Let receive_updates collect their result before deciding.
         if app.worker.is_some() || app.update.blocks_controls() || app.uninstall.is_running() {
-            ctx.request_repaint_after(INTERVAL);
+            if matches!(app.quit.state, State::Finishing { deadline, .. } if Instant::now() >= deadline)
+            {
+                Self::cancel(app);
+                app.quit.timed_out = true;
+                Self::present(app, ctx, Sample::new(Queue::Unknown));
+                return;
+            }
+            match &mut app.quit.state {
+                State::Checking { check, .. } | State::Finishing { check, .. } => {
+                    *check = None;
+                    ctx.request_repaint_after(INTERVAL);
+                }
+                _ => {}
+            }
             return;
         }
-        match &app.quit.state {
-            State::Checking(sample) => {
-                if let Some(sample) = Self::receive(sample) {
-                    Self::present(app, ctx, sample);
-                } else {
-                    ctx.request_repaint_after(INTERVAL);
-                }
-            }
-            State::Stopping(sample) => {
-                if let Some(sample) = Self::receive(sample) {
-                    if app.model_manager.downloading() {
-                        Self::download(app, ctx, true);
-                    } else {
-                        Self::close(app, ctx, &sample.outside);
+        let state = std::mem::take(&mut app.quit.state);
+        app.quit.state = match state {
+            State::Checking { force, mut check } => {
+                if let Some(pending) = check.as_ref()
+                    && let Some(sample) = Self::receive(pending)
+                {
+                    let targets = check.take().unwrap().targets;
+                    if let Some(sample) = Self::current(app, targets, sample) {
+                        if force && app.model_manager.downloading() {
+                            Self::download(app, ctx, true);
+                        } else if force {
+                            Self::close(app, ctx, &sample.outside);
+                        } else {
+                            Self::present(app, ctx, sample);
+                        }
+                        return;
                     }
-                } else {
-                    ctx.request_repaint_after(INTERVAL);
                 }
+                if check.is_none() {
+                    check = Some(Self::check(app, ctx, Duration::ZERO, !force));
+                }
+                ctx.request_repaint_after(INTERVAL);
+                State::Checking { force, check }
             }
             State::Pausing { stop_now } if !app.model_manager.downloading() => {
-                let stop_now = *stop_now;
-                app.quit.state = State::Running;
                 if stop_now {
                     Self::stop_now(app, ctx);
                 } else {
                     Self::request(app, ctx);
                 }
+                return;
             }
-            State::Finishing { deadline, sample } => {
-                let deadline = *deadline;
-                let sample = Self::receive(sample);
+            State::Finishing {
+                deadline,
+                mut check,
+            } => {
+                let sample = if let Some(pending) = check.as_ref()
+                    && let Some(sample) = Self::receive(pending)
+                {
+                    Self::current(app, check.take().unwrap().targets, sample)
+                } else {
+                    None
+                };
                 match finishing(
                     deadline,
                     Instant::now(),
                     sample.as_ref().map(|sample| sample.queue),
                 ) {
-                    Finish::Quit => Self::present(app, ctx, sample.unwrap()),
+                    Finish::Quit => {
+                        Self::cancel(app);
+                        Self::present(app, ctx, sample.unwrap());
+                        return;
+                    }
                     Finish::AskAgain => {
                         Self::cancel(app);
                         app.quit.timed_out = true;
                         Self::present(
                             app,
                             ctx,
-                            sample.unwrap_or(Sample {
-                                queue: Queue::Unknown,
-                                outside: Outside::new(),
-                            }),
+                            sample.unwrap_or_else(|| Sample::new(Queue::Unknown)),
                         );
+                        return;
                     }
                     Finish::Wait(count) if sample.is_some() => {
                         if let Some(tray) = &app.tray_panel {
                             tray.icon.finishing(Some(count));
                         }
-                        app.quit.state = State::Finishing {
-                            deadline,
-                            sample: Self::check(app, ctx, INTERVAL, true),
-                        };
                     }
                     Finish::Wait(_) => {}
                 }
+                if check.is_none() {
+                    check = Some(Self::check(app, ctx, INTERVAL, true));
+                }
                 ctx.request_repaint_after(INTERVAL);
+                State::Finishing { deadline, check }
             }
-            _ => {}
-        }
+            state => state,
+        };
     }
 
     pub(crate) fn cancel(app: &mut Installer) {
@@ -440,8 +603,11 @@ impl Quit {
         } else {
             // Refresh notices before closing, including servers that appeared while waiting.
             Self::cancel(app);
-            app.quit.state = State::Stopping(Self::check(app, ctx, Duration::ZERO, false));
-            ctx.request_repaint_after(INTERVAL);
+            app.quit.state = State::Checking {
+                force: true,
+                check: None,
+            };
+            ctx.request_repaint();
         }
     }
 
@@ -454,7 +620,11 @@ impl Quit {
                 let mut details = match sample.queue {
                     Queue::Busy { running, queued } => vec![
                         format!("{running} job(s) rendering and {queued} queued."),
-                        "Finish first keeps the tray icon until the queue is done, then stops everything. You can cancel it from the tray.".into(),
+                        if app.tray_panel.is_some() {
+                            "Finish first keeps the tray icon until the queue is done, then stops everything. You can cancel it from the tray.".into()
+                        } else {
+                            "Finish first keeps this window open until the queue is done, then stops everything. You can cancel the wait here.".into()
+                        },
                     ],
                     _ => vec!["The engine did not answer, so a job may still be rendering.".into()],
                 };
@@ -554,7 +724,7 @@ impl Quit {
                     Self::cancel(app);
                 }
                 (1, State::Download { stop_now }) => {
-                    app.model_manager.cancel();
+                    app.model_manager.pause_for_quit();
                     app.quit.state = State::Pausing { stop_now };
                 }
                 (
@@ -571,7 +741,7 @@ impl Quit {
                     let deadline = Instant::now() + MAX_WAIT;
                     app.quit.state = State::Finishing {
                         deadline,
-                        sample: Self::check(app, ctx, Duration::ZERO, true),
+                        check: None,
                     };
                 }
                 (1, State::Prompt(_)) => Self::request(app, ctx),

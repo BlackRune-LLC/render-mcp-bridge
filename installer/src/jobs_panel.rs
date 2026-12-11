@@ -50,6 +50,8 @@ struct QueueState {
     manual: bool,
     stop_waiting: bool,
     cancellation: Option<Cancellation>,
+    #[cfg(windows)]
+    was_reachable: bool,
 }
 
 impl QueueState {
@@ -64,6 +66,10 @@ impl QueueState {
     }
 
     fn finish(&mut self, result: Result<QueueStatus, String>, explicit: bool) -> bool {
+        #[cfg(windows)]
+        if result.is_ok() {
+            self.was_reachable = true;
+        }
         self.checking = false;
         self.checked_at = Some(Instant::now());
         if explicit {
@@ -137,6 +143,11 @@ impl QueueView {
         self.state.lock().is_ok_and(
             |state| matches!(state.snapshot.as_deref(), Some(Ok(queue)) if !queue.is_idle()),
         )
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn was_reachable(&self) -> bool {
+        self.state.lock().is_ok_and(|state| state.was_reachable)
     }
 
     fn start_worker(&mut self, ctx: &egui::Context, mut explicit: bool) {

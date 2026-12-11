@@ -5,6 +5,7 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
     RegCreateKeyExW, RegSetValueExW,
 };
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
 use windows::core::{HSTRING, w};
 
 const APP_ID: &str = "BlackRune.RenderBridge";
@@ -12,6 +13,16 @@ const APP_ID: &str = "BlackRune.RenderBridge";
 pub(crate) fn show(message: &str) {
     if !register() || toast(message).is_err() {
         crate::diagnostics::server_lifecycle("quit_notice_unavailable");
+        // Windows can disable desktop notifications. The files and owned
+        // processes are already closed, so only the information box remains.
+        unsafe {
+            MessageBoxW(
+                None,
+                &HSTRING::from(message),
+                w!("Render Bridge"),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
     }
 }
 
@@ -27,7 +38,13 @@ fn toast(message: &str) -> windows::core::Result<()> {
         "<toast><visual><binding template=\"ToastGeneric\"><text>Render Bridge</text><text>{message}</text></binding></visual></toast>"
     )))?;
     let notification = ToastNotification::CreateToastNotification(&xml)?;
-    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?.Show(&notification)
+    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_ID))?;
+    if notifier.Setting()? != windows::UI::Notifications::NotificationSetting::Enabled {
+        return Err(windows::core::Error::from(
+            windows::Win32::Foundation::E_ACCESSDENIED,
+        ));
+    }
+    notifier.Show(&notification)
 }
 
 fn register() -> bool {

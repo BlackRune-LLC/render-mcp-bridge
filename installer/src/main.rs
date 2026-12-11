@@ -3959,7 +3959,11 @@ impl Installer {
             .data_dir
             .as_deref()
             .and_then(setup::existing_install_at);
-        let url = installed.as_ref().and_then(setup::installed_comfy_url);
+        let url = if controls.data_dir.is_none() {
+            controls.backend_url.clone()
+        } else {
+            installed.as_ref().and_then(setup::installed_comfy_url)
+        };
         let current = installed.as_ref().map(VerificationTarget::capture);
         let changed = current != controls.installation;
         controls.backend_url = url.clone();
@@ -4827,7 +4831,7 @@ impl eframe::App for Installer {
         {
             self.model_manager.cancel();
             self.stop_owned_servers();
-            if !quit::ending_session()
+            if !self.quit.ending_session()
                 && let Some(installed) = self.app_to_open_on_exit()
             {
                 let _ = shortcuts::open_monitor(installed);
@@ -4842,7 +4846,7 @@ impl Installer {
     // eframe runs logic for repaint requests even when the tray has hidden the panel.
     fn desktop_logic(&mut self, ctx: &egui::Context) {
         #[cfg(windows)]
-        if quit::ending_session() || self.quit.closing() {
+        if self.quit.ending_session() || self.quit.closing() {
             return;
         }
         self.receive_updates();
@@ -4980,7 +4984,7 @@ impl Installer {
     fn desktop_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx();
         #[cfg(windows)]
-        if quit::ending_session() || self.quit.closing() {
+        if self.quit.ending_session() || self.quit.closing() {
             return;
         }
         #[cfg(windows)]
@@ -6912,8 +6916,7 @@ fn open_app() -> eframe::Result {
                         RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
                         _ => None,
                     });
-                installer.quit.window = root;
-                if !root.is_some_and(quit::watch_session) {
+                if !root.is_some_and(|window| installer.quit.watch_window(window)) {
                     diagnostics::server_lifecycle("quit_session_watcher_unavailable");
                 }
                 if let Some(key) = key {

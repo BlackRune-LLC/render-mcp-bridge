@@ -214,6 +214,18 @@ impl Catalog {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn pause_for_quit(&mut self) {
+        self.update();
+        if let Some(transfer) = &mut self.transfer {
+            if transfer.action == PackAction::Verify {
+                transfer.cancel.store(true, Ordering::Relaxed);
+            } else {
+                let _ = transfer.pause();
+            }
+        }
+    }
+
     pub(crate) fn update(&mut self) -> bool {
         let Some(transfer) = self
             .transfer
@@ -318,17 +330,7 @@ impl Catalog {
             .as_mut()
             .filter(|transfer| transfer.data_dir == data_dir && transfer.id == id)
             .ok_or("Unknown model transfer ID.")?;
-        if transfer.pause {
-            return Ok(transfer.snapshot());
-        }
-        if transfer.action == PackAction::Verify
-            || transfer.outcome.is_some()
-            || transfer.cancel.load(Ordering::Relaxed)
-        {
-            return Err("Only an active model download or repair can be paused.".into());
-        }
-        transfer.pause = true;
-        transfer.cancel.store(true, Ordering::Relaxed);
+        transfer.pause()?;
         Ok(transfer.snapshot())
     }
 
@@ -427,6 +429,21 @@ impl Catalog {
 }
 
 impl Transfer {
+    fn pause(&mut self) -> Result<(), String> {
+        if self.pause {
+            return Ok(());
+        }
+        if self.action == PackAction::Verify
+            || self.outcome.is_some()
+            || self.cancel.load(Ordering::Relaxed)
+        {
+            return Err("Only an active model download or repair can be paused.".into());
+        }
+        self.pause = true;
+        self.cancel.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn spawn(&mut self, settings: Settings, ctx: &egui::Context) -> Result<(), String> {
         let (sender, result) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1165,6 +1182,14 @@ mod tests {
         };
         let ctx = egui::Context::default();
         assert!(catalog.pause(dir.path(), 2).is_err());
+        #[cfg(windows)]
+        {
+            catalog.pause_for_quit();
+            assert_eq!(
+                catalog.status(dir.path(), Some(1), false).unwrap()["status"],
+                "pausing"
+            );
+        }
         assert_eq!(catalog.pause(dir.path(), 1).unwrap()["status"], "pausing");
         assert!(
             catalog
