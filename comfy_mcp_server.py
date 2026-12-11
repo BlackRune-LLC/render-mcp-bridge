@@ -746,6 +746,8 @@ async def memory_stats(*, reclaim_cached: bool = True) -> dict[str, int] | None:
         stats = (await _http.get("/system_stats", timeout=5)).json()
         system = stats.get("system", {})
         devices = stats.get("devices", [])
+        if not reclaim_cached and not isinstance(devices, list):
+            return None
         for device in devices if reclaim_cached else devices[:1]:
             total = int(device.get("vram_total") or 0)
             kind = device.get("type", "cuda" if reclaim_cached else None)
@@ -950,9 +952,9 @@ async def estimate_memory_spill(graph: dict[str, Any]) -> dict[str, Any]:
     if reserve.endswith(" GB reserved"):
         try:
             gib = float(reserve.removesuffix(" GB reserved"))
-            if math.isfinite(gib):
+            if math.isfinite(gib) and gib > 0:
                 reserved_vram = max(reserved_vram, int(min(gib, stats["vram_total"] / 2**30) * 2**30))
-        except ValueError:
+        except (ValueError, OverflowError):
             pass
     gpu_budget = max(0, stats["vram_free"] - reserved_vram)
     offload_mode = mode_name in {"normal (automatic)", "normalvram", "lowvram", "novram"}

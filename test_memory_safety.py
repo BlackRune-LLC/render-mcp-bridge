@@ -111,6 +111,12 @@ class MakeRoomTests(unittest.IsolatedAsyncioTestCase):
 
 
 class MemoryStatsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_advisory_stats_ignore_a_non_list_device_payload(self):
+        response = unittest.mock.Mock()
+        response.json.return_value = {"system": {"ram_free": 40 * GB}, "devices": {}}
+        with patch.object(bridge._http, "get", AsyncMock(return_value=response)):
+            self.assertIsNone(await bridge.memory_stats(reclaim_cached=False))
+
     async def test_comfyuis_own_cached_models_count_as_available(self):
         response = unittest.mock.Mock()
         response.json.return_value = {
@@ -176,6 +182,12 @@ class SpillEstimateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["ram_budget_bytes"], 7 * GB)
         self.assertEqual(result["estimated_spill_bytes"], 5 * GB)
         self.readings.assert_awaited_once_with(reclaim_cached=False)
+
+    async def test_negative_engine_vram_reserve_keeps_the_bridge_floor(self):
+        self.mode.return_value = "lowvram, -1e300 GB reserved"
+        result = await bridge.estimate_memory_spill(self.graph)
+        self.assertEqual(result["status"], "spill_expected")
+        self.assertEqual(result["gpu_budget_bytes"], 10 * GB)
 
     async def test_reports_when_model_fits_the_gpu_estimate(self):
         self.size.return_value = 10 * GB
