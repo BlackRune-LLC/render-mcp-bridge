@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::{LaunchMode, MonitorTarget, launch_mode, shortcuts, startup, uninstall};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::net::TcpListener;
 
@@ -122,6 +123,7 @@ impl Fixture {
             app,
             attached,
             || Ok(self.shell_folders()),
+            Vec::new,
             |legacy| self.fixture_image(legacy),
             register,
         )
@@ -139,6 +141,7 @@ impl Fixture {
             desktop: directory("Desktop"),
             startup: directory("Startup"),
             pinned: Some(directory("Pinned")),
+            moved: Vec::new(),
         }
     }
 
@@ -448,26 +451,382 @@ fn locked_monitor_is_deferred_without_reinstating_a_later_sign_in_choice() {
 }
 
 #[test]
-fn an_unrelated_start_entry_blocks_migration_before_mutating_other_entries() {
+fn an_unrelated_start_entry_skips_the_migration_before_any_change() {
     let fixture = Fixture::new("Conflicting entry", "0.2.1", None);
     let start = fixture.link_path("Programs", "Render Bridge.lnk");
     let startup_link = fixture.link_path("Startup", "Render Bridge.lnk");
     let sign_in = sign_in_args(&fixture);
     fixture.write_link(&startup_link, &sign_in);
     fs::write(&start, b"an unrelated shortcut").unwrap();
-    let app = shortcuts::install_current_app(&fixture.data).unwrap();
-    let result = fixture.migrate(&app, false, || {
-        panic!("registry should be untouched after preflight conflict");
-    });
-    assert!(result.unwrap_err().contains(start.to_str().unwrap()));
+    assert_skipped(
+        &fixture,
+        || Ok(fixture.shell_folders()),
+        Vec::new,
+        start.to_str().unwrap(),
+    );
     assert_eq!(fs::read(&start).unwrap(), b"an unrelated shortcut");
     assert!(startup::matches_existing_link(&startup_link, &fixture.monitor, &sign_in).unwrap());
-    assert!(fixture.monitor.exists());
+}
+
+const SKIPPED: &str = "Render Bridge kept the old app layout.";
+
+/// Every file and link under the fixture's scratch folder outside its
+/// installations. A link or junction is listed, not followed.
+fn shell_tree(fixture: &Fixture) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let installations = fixture.data.parent().unwrap();
+    let mut found = BTreeMap::new();
+    let mut folders = vec![fixture.scratch.path().to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(&folder).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let kind = entry.file_type().unwrap();
+            if kind.is_symlink() {
+                found.insert(path, None);
+            } else if kind.is_dir() {
+                if path != installations {
+                    folders.push(path);
+                }
+            } else {
+                let bytes = fs::read(&path).unwrap();
+                found.insert(path, Some(bytes));
+            }
+        }
+    }
+    found
+}
+
+/// One update in which the migration is skipped. It says so in one line,
+/// changes no shortcut, writes no record and keeps the old app, and the
+/// update itself goes on: the new runtime is active and Installed apps lists
+/// the new app, as an update did before the migration existed.
+fn assert_skipped(
+    fixture: &Fixture,
+    folders: impl Fn() -> Result<crate::windows_migration::ShellFolders, String>,
+    others: impl FnOnce() -> Vec<PathBuf>,
+    cause: &str,
+) {
+    let app = shortcuts::install_current_app(&fixture.data).unwrap();
+    let shell = shell_tree(fixture);
+    let monitor = fs::read(&fixture.monitor).unwrap();
+    let _lock = lock_install(&fixture.data).unwrap();
+    let staging = tempfile::Builder::new()
+        .prefix(RUNTIME_PREFIX)
+        .tempdir_in(&fixture.data)
+        .unwrap();
+    stage_fixture_runtime(staging.path());
+    let staged = staging.path().to_path_buf();
+    let mut warnings = Vec::new();
+    activate_windows_runtime(&fixture.data, staging, &fixture.settings, || {
+        warnings = crate::windows_migration::apply_to(
+            &fixture.data,
+            &app,
+            false,
+            folders,
+            others,
+            |legacy| fixture.fixture_image(legacy),
+            || record_installed_apps(fixture, &app),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let line = &warnings[0];
+    assert!(line.starts_with(SKIPPED), "{line}");
+    assert!(line.contains(cause), "{line}");
+    assert!(line.contains("\"Finish the move by hand\""), "{line}");
+    assert_eq!(active_runtime(&fixture.data).unwrap(), staged);
+    assert_eq!(shell_tree(fixture), shell, "a shortcut changed");
     assert!(
         !fixture
             .data
             .join("render-bridge-legacy-migration.json")
             .exists()
+    );
+    assert_eq!(fs::read(&fixture.monitor).unwrap(), monitor);
+    assert!(shortcuts::legacy_monitor_marker(&fixture.data).exists());
+    assert_eq!(
+        fs::read(fixture.data.join("fixture-installed-apps")).unwrap(),
+        app.as_os_str().as_encoded_bytes()
+    );
+}
+
+/// Make `link` a junction to the folder `target`. Creating one needs no
+/// privilege. The console window is suppressed.
+pub(super) fn junction(link: &Path, target: &Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let shell = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
+    let status = std::process::Command::new(shell)
+        .raw_arg(format!(
+            "/d /c mklink /J \"{}\" \"{}\"",
+            link.display(),
+            target.display()
+        ))
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "could not link {}", link.display());
+}
+
+/// A 0.4.1 installation with Start, Gaming Mode and sign-in links.
+fn linked_fixture(name: &str) -> Fixture {
+    let fixture = Fixture::new(name, "0.4.1", None);
+    let args = fixture.open_args();
+    fixture.write_link(&fixture.link_path("Programs", "Render Bridge.lnk"), &args);
+    fixture.write_link(
+        &fixture.link_path("Desktop", "Render Bridge Gaming Mode.lnk"),
+        &args,
+    );
+    fixture.write_link(
+        &fixture.link_path("Startup", "Render Bridge.lnk"),
+        &sign_in_args(&fixture),
+    );
+    fixture.shell_folders();
+    fixture
+}
+
+#[test]
+fn a_linked_shell_folder_skips_the_migration_before_any_change() {
+    for name in ["Programs", "Desktop", "Startup", "Pinned"] {
+        let fixture = linked_fixture(&format!("Linked {name}"));
+        let folder = fixture.scratch.path().join(name);
+        let target = fixture.scratch.path().join(format!("{name} target"));
+        fs::rename(&folder, &target).unwrap();
+        junction(&folder, &target);
+        assert_skipped(
+            &fixture,
+            || Ok(fixture.shell_folders()),
+            Vec::new,
+            folder.to_str().unwrap(),
+        );
+    }
+
+    // A folder inside a linked one, as a profile moved by a junction.
+    let fixture = linked_fixture("Inside a linked folder");
+    let profile = fixture.scratch.path().join("Profile");
+    let target = fixture.scratch.path().join("Profile target");
+    fs::create_dir(&target).unwrap();
+    fs::rename(
+        fixture.scratch.path().join("Desktop"),
+        target.join("Desktop"),
+    )
+    .unwrap();
+    junction(&profile, &target);
+    let desktop = profile.join("Desktop");
+    assert_skipped(
+        &fixture,
+        || {
+            let mut folders = fixture.shell_folders();
+            folders.desktop = desktop.clone();
+            Ok(folders)
+        },
+        Vec::new,
+        desktop.to_str().unwrap(),
+    );
+
+    // A symbolic link, where this account may create one.
+    let fixture = linked_fixture("Symbolic Programs");
+    let folder = fixture.scratch.path().join("Programs");
+    let target = fixture.scratch.path().join("Programs target");
+    fs::rename(&folder, &target).unwrap();
+    match std::os::windows::fs::symlink_dir(&target, &folder) {
+        Ok(()) => assert_skipped(
+            &fixture,
+            || Ok(fixture.shell_folders()),
+            Vec::new,
+            folder.to_str().unwrap(),
+        ),
+        Err(error) => eprintln!("Skipped the symbolic link case: {error}"),
+    }
+}
+
+#[test]
+fn a_folder_linked_during_the_switch_leaves_no_record_or_staged_link() {
+    // The Programs case fails on its first staged link. The Desktop case
+    // fails after the Start link was staged in Programs, which the rollback
+    // must then remove.
+    for name in ["Programs", "Desktop"] {
+        let fixture = linked_fixture(&format!("Relinked {name}"));
+        let app = shortcuts::install_current_app(&fixture.data).unwrap();
+        let shell = shell_tree(&fixture);
+        let folder = fixture.scratch.path().join(name);
+        let target = fixture.scratch.path().join(format!("{name} target"));
+        let _lock = lock_install(&fixture.data).unwrap();
+        let previous = active_runtime(&fixture.data).unwrap();
+        let staging = tempfile::Builder::new()
+            .prefix(RUNTIME_PREFIX)
+            .tempdir_in(&fixture.data)
+            .unwrap();
+        stage_fixture_runtime(staging.path());
+        let error = activate_windows_runtime(&fixture.data, staging, &fixture.settings, || {
+            crate::windows_migration::apply_to(
+                &fixture.data,
+                &app,
+                false,
+                || Ok(fixture.shell_folders()),
+                Vec::new,
+                |legacy| {
+                    // The folder becomes a junction after it was checked.
+                    fs::rename(&folder, &target).unwrap();
+                    junction(&folder, &target);
+                    fixture.fixture_image(legacy)
+                },
+                || panic!("registered without a commit"),
+            )
+            .map(drop)
+        })
+        .unwrap_err();
+        assert!(error.contains(folder.to_str().unwrap()), "{error}");
+        assert!(!error.contains("could not undo"), "{error}");
+        assert_eq!(active_runtime(&fixture.data).unwrap(), previous);
+        assert!(
+            !fixture
+                .data
+                .join("render-bridge-legacy-migration.json")
+                .exists(),
+            "{name}: the record was kept"
+        );
+        fs::remove_dir(&folder).unwrap();
+        fs::rename(&target, &folder).unwrap();
+        assert_eq!(shell_tree(&fixture), shell, "{name}: a shortcut changed");
+        assert!(fixture.monitor.exists());
+    }
+}
+
+#[test]
+fn another_old_installation_skips_the_migration() {
+    // One that setup finds through Installed apps or its own folders.
+    let fixture = linked_fixture("First of two");
+    let other = fixture.data.with_file_name("Second of two");
+    assert_skipped(
+        &fixture,
+        || Ok(fixture.shell_folders()),
+        || vec![other.clone()],
+        other.to_str().unwrap(),
+    );
+
+    // One whose Start entry replaced this installation's.
+    let fixture = Fixture::new("Start opens another", "0.4.1", None);
+    let second = Fixture::new("Owner of Start", "0.4.1", None);
+    let start = fixture.link_path("Programs", "Render Bridge.lnk");
+    second.write_link(&start, &second.open_args());
+    fixture.write_link(
+        &fixture.link_path("Desktop", "Render Bridge Gaming Mode.lnk"),
+        &fixture.open_args(),
+    );
+    assert_skipped(
+        &fixture,
+        || Ok(fixture.shell_folders()),
+        Vec::new,
+        start.to_str().unwrap(),
+    );
+}
+
+#[test]
+fn a_redirected_or_network_shell_folder_skips_the_migration() {
+    // Redirected away from its usual place by a policy.
+    let fixture = linked_fixture("Redirected Desktop");
+    let desktop = fixture.shell_folders().desktop;
+    assert_skipped(
+        &fixture,
+        || {
+            let mut folders = fixture.shell_folders();
+            folders.moved = vec![folders.desktop.clone()];
+            Ok(folders)
+        },
+        Vec::new,
+        desktop.to_str().unwrap(),
+    );
+
+    // A network profile. The share is never opened: the path alone decides.
+    let fixture = linked_fixture("Network profile");
+    let share = Path::new(r"\\fixture-host\profile");
+    let programs = share.join(r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs");
+    assert_skipped(
+        &fixture,
+        || {
+            let mut folders = fixture.shell_folders();
+            folders.programs = programs.clone();
+            folders.desktop = share.join("Desktop");
+            folders.moved = vec![folders.programs.clone(), folders.desktop.clone()];
+            Ok(folders)
+        },
+        || panic!("looked for installations in an unsupported profile"),
+        programs.to_str().unwrap(),
+    );
+}
+
+#[test]
+fn a_cloud_backed_desktop_skips_the_migration() {
+    // OneDrive backup moves the Desktop into the OneDrive folder.
+    let fixture = linked_fixture("Cloud Desktop");
+    let desktop = fixture.scratch.path().join("OneDrive").join("Desktop");
+    fs::create_dir_all(&desktop).unwrap();
+    fs::rename(
+        fixture.link_path("Desktop", "Render Bridge Gaming Mode.lnk"),
+        desktop.join("Render Bridge Gaming Mode.lnk"),
+    )
+    .unwrap();
+    assert_skipped(
+        &fixture,
+        || {
+            let mut folders = fixture.shell_folders();
+            folders.desktop = desktop.clone();
+            folders.moved = vec![desktop.clone()];
+            Ok(folders)
+        },
+        || panic!("looked for installations in an unsupported profile"),
+        desktop.to_str().unwrap(),
+    );
+}
+
+#[test]
+fn an_odd_shortcut_file_skips_the_migration_before_any_change() {
+    let odd: [(&str, &str, &dyn Fn(&Path)); 3] = [
+        ("Programs", r"Tools\Nested\Damaged.lnk", &|path| {
+            fs::write(path, b"not a shell link").unwrap()
+        }),
+        ("Desktop", "Oversized.lnk", &|path| {
+            fs::write(path, vec![0; 256 * 1024]).unwrap()
+        }),
+        ("Startup", "Linked.lnk", &|path| {
+            let elsewhere = path.with_file_name("Elsewhere.lnk.target");
+            fs::write(&elsewhere, b"elsewhere").unwrap();
+            if let Err(error) = std::os::windows::fs::symlink_file(&elsewhere, path) {
+                eprintln!("Used a damaged file for the linked shortcut case: {error}");
+                fs::write(path, b"not a shell link").unwrap();
+            }
+        }),
+    ];
+    for (folder, name, write) in odd {
+        let fixture = linked_fixture(&format!("Odd {folder}"));
+        let path = fixture.link_path(folder, name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        write(&path);
+        assert_skipped(
+            &fixture,
+            || Ok(fixture.shell_folders()),
+            Vec::new,
+            path.to_str().unwrap(),
+        );
+    }
+
+    // A linked folder inside Programs cannot be searched without following it.
+    let fixture = linked_fixture("Linked Programs subfolder");
+    let target = fixture.scratch.path().join("Tools elsewhere");
+    fs::create_dir(&target).unwrap();
+    let nested = fixture
+        .link_path("Programs", "placeholder")
+        .with_file_name("Tools");
+    junction(&nested, &target);
+    assert_skipped(
+        &fixture,
+        || Ok(fixture.shell_folders()),
+        Vec::new,
+        nested.to_str().unwrap(),
     );
 }
 
@@ -609,6 +968,7 @@ fn an_unavailable_desktop_after_the_commit_keeps_the_new_runtime_and_entries() {
                 }
                 Ok(fixture.shell_folders())
             },
+            Vec::new,
             |legacy| fixture.fixture_image(legacy),
             || record_installed_apps(&fixture, &app),
         )?;
@@ -635,6 +995,7 @@ fn an_unavailable_desktop_after_the_commit_keeps_the_new_runtime_and_entries() {
             folders.desktop = fixture.scratch.path().join("Desktop offline");
             Ok(folders)
         },
+        || panic!("the committed migration does not look for installations"),
         |_| panic!("the committed migration does not measure again"),
         || Ok(()),
     )

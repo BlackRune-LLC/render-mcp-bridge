@@ -8,6 +8,11 @@
 //! undoes a link: each later step only warns, and the record tells the next
 //! setup or update where to resume. Every delete checks identity on the handle
 //! it deletes through.
+//!
+//! Only one installation with ordinary local shell folders and ordinary
+//! shortcut files is supported. Anything else is found before the record is
+//! written, and the migration is then skipped with one line for the user:
+//! nothing in the shell changes and the update continues.
 
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
@@ -45,31 +50,155 @@ pub(crate) struct ShellFolders {
     pub(crate) startup: PathBuf,
     /// The taskbar pins, when this profile has them.
     pub(crate) pinned: Option<PathBuf>,
+    /// Folders Windows keeps away from their usual place: redirected by a
+    /// policy, a network profile or OneDrive backup.
+    pub(crate) moved: Vec<PathBuf>,
 }
 
 impl ShellFolders {
     fn current_user() -> Result<Self, String> {
         use windows::Win32::UI::Shell::{
             FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_Startup, FOLDERID_UserPinned,
+            KF_FLAG_DEFAULT_PATH, KF_FLAG_DONT_VERIFY, KF_FLAG_NOT_PARENT_RELATIVE,
         };
 
+        // Only the paths are read here. Nothing in a folder is opened until
+        // the folder is known to be an ordinary local one.
         let error = "Could not locate the Windows shortcut folders.";
-        let pinned = shortcuts::windows_known_folder(&FOLDERID_UserPinned, error)
+        let mut moved = Vec::new();
+        let mut folder = |id| -> Result<PathBuf, String> {
+            let path = known_folder(id, KF_FLAG_DONT_VERIFY).map_err(|()| error.to_owned())?;
+            let usual = known_folder(
+                id,
+                KF_FLAG_DEFAULT_PATH | KF_FLAG_NOT_PARENT_RELATIVE | KF_FLAG_DONT_VERIFY,
+            );
+            if !usual.is_ok_and(|usual| same_text(&usual, &path)) {
+                moved.push(path.clone());
+            }
+            Ok(path)
+        };
+        let programs = folder(&FOLDERID_Programs)?;
+        let desktop = folder(&FOLDERID_Desktop)?;
+        let startup = folder(&FOLDERID_Startup)?;
+        let pinned = folder(&FOLDERID_UserPinned)
             .ok()
             .map(|folder| folder.join("TaskBar"))
             .filter(|taskbar| {
-                // A profile without taskbar pins has nothing to check. Any
-                // other failure is left for the scan, which then defers.
-                !matches!(fs::symlink_metadata(taskbar),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound)
+                // A profile without taskbar pins has nothing to check. A
+                // folder that is not local is kept, so the check names it.
+                !on_fixed_drive(taskbar)
+                    || !matches!(fs::symlink_metadata(taskbar),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound)
             });
         Ok(Self {
-            programs: shortcuts::windows_known_folder(&FOLDERID_Programs, error)?,
-            desktop: shortcuts::windows_known_folder(&FOLDERID_Desktop, error)?,
-            startup: shortcuts::windows_known_folder(&FOLDERID_Startup, error)?,
+            programs,
+            desktop,
+            startup,
             pinned,
+            moved,
         })
     }
+
+    /// Every folder the migration reads or changes.
+    fn all(&self) -> Vec<&Path> {
+        let mut folders = vec![
+            self.programs.as_path(),
+            self.desktop.as_path(),
+            self.startup.as_path(),
+        ];
+        folders.extend(self.pinned.as_deref());
+        folders
+    }
+
+    /// The folders searched for shortcuts, with how many subfolder levels.
+    fn searched(&self) -> Vec<(&Path, usize)> {
+        self.all()
+            .into_iter()
+            .map(|folder| {
+                let depth = if folder == self.programs {
+                    PROGRAMS_DEPTH
+                } else {
+                    0
+                };
+                (folder, depth)
+            })
+            .collect()
+    }
+}
+
+fn known_folder(
+    id: &windows::core::GUID,
+    flags: windows::Win32::UI::Shell::KNOWN_FOLDER_FLAG,
+) -> Result<PathBuf, ()> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::SHGetKnownFolderPath;
+
+    // The known-folder API allocates a NUL-terminated path. Copy it, then free it.
+    unsafe {
+        let path = SHGetKnownFolderPath(id, flags, None).map_err(|_| ())?;
+        let folder = PathBuf::from(OsString::from_wide(path.as_wide()));
+        CoTaskMemFree(Some(path.0.cast()));
+        Ok(folder)
+    }
+}
+
+fn same_text(left: &Path, right: &Path) -> bool {
+    let text = |path: &Path| path.to_string_lossy().trim_end_matches('\\').to_lowercase();
+    text(left) == text(right)
+}
+
+/// Whether `path` is an absolute path on a fixed local drive, decided from
+/// the path and the drive type alone, without opening it. A network share,
+/// including one mapped to a drive letter, is not.
+pub(crate) fn on_fixed_drive(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows::core::PCWSTR;
+
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        return false;
+    };
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return false;
+    }
+    let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+    // DRIVE_FIXED. The root is a NUL-terminated drive root.
+    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == 3 }
+}
+
+/// Why this profile's shell folders are not supported, if they are not. Each
+/// must be in its usual place on a fixed local drive and be an ordinary
+/// folder below ordinary folders. A folder is opened only after its path
+/// passed the first two checks.
+fn unsupported_folders(shell: &ShellFolders) -> Option<String> {
+    let folders = shell.all();
+    if let Some(folder) = folders.iter().find(|folder| !on_fixed_drive(folder)) {
+        return Some(format!(
+            "The shortcut folder {} is not on a local drive.",
+            folder.display()
+        ));
+    }
+    if let Some(folder) = shell.moved.first() {
+        return Some(format!(
+            "The shortcut folder {} was moved from its usual place, for example by OneDrive backup or a network profile.",
+            folder.display()
+        ));
+    }
+    for folder in folders {
+        // The same check that guards each rename and delete in it later.
+        let pinned = fault("check a shortcut folder")
+            .and_then(|()| crate::uninstall::pin_install_directories(folder));
+        if pinned.is_err() {
+            return Some(format!(
+                "The shortcut folder {} is missing, is a link, or is inside a linked folder.",
+                folder.display()
+            ));
+        }
+    }
+    None
 }
 
 /// The previous executable as validated: its file ID, size and SHA-256,
@@ -492,7 +621,10 @@ impl Link {
     fn rename(&self, step: &str, from: &Path, target: &Path, to: &Path) -> Result<(), String> {
         let error = || format!("Could not move the shortcut at {}.", from.display());
         fault(&format!("{step} the {} shortcut", self.label))?;
-        let _parents = crate::uninstall::pin_install_directories(from.parent().ok_or_else(error)?)?;
+        let _parents = from
+            .parent()
+            .and_then(|parent| crate::uninstall::pin_install_directories(parent).ok())
+            .ok_or_else(error)?;
         let file =
             startup::open_owned_link_for_move(from, target, &self.args)?.ok_or_else(error)?;
         app_image::rename_without_replacing(&file, to).map_err(|_| error())
@@ -522,6 +654,10 @@ impl Link {
         let bytes =
             shortcuts::windows_link_bytes(data, new, data, &command, crate::APP_DESCRIPTION)?;
         fault(&format!("stage the {} shortcut", self.label))?;
+        let _parents = staged
+            .parent()
+            .and_then(|parent| crate::uninstall::pin_install_directories(parent).ok())
+            .ok_or_else(error)?;
         publish(&staged, &bytes, false, error)?;
         if !startup::read_entry(&staged)?.is(new, &self.args) {
             return Err(conflict(&staged));
@@ -577,10 +713,10 @@ impl Link {
 }
 
 fn remove_exact_link(path: &Path, target: &Path, args: &[OsString]) -> Result<(), String> {
-    let parent = path
+    let _parents = path
         .parent()
-        .ok_or("The shortcut folder could not be verified.")?;
-    let _parents = crate::uninstall::pin_local_directories(parent)?;
+        .and_then(|parent| crate::uninstall::pin_local_directories(parent).ok())
+        .ok_or_else(|| format!("Could not remove the shortcut at {}.", path.display()))?;
     if let Some(file) = startup::open_owned_link_for_move(path, target, args)? {
         startup::delete_by_handle(&file)
             .map_err(|_| format!("The verified shortcut was kept at {}.", path.display()))?;
@@ -646,19 +782,70 @@ pub(crate) fn apply(installed: &Installed, executable: &Path) -> Result<Vec<Stri
         executable,
         crate::attached_mcp::configured(installed),
         ShellFolders::current_user,
+        || other_installations(data),
         shortcuts::legacy_monitor_image,
         || app_registration::register(data, executable),
     )
 }
 
+/// Other installations on this computer whose old monitor is still there.
+/// Their shortcuts have the same names, so this run cannot tell them apart.
+fn other_installations(data: &Path) -> Vec<PathBuf> {
+    shortcuts::existing_installations()
+        .into_iter()
+        .filter(|folder| !same_folder(folder, data))
+        .filter(|folder| !matches!(exists(&shortcuts::monitor_executable(folder)), Ok(false)))
+        .collect()
+}
+
+/// Whether two paths name the same folder, also through another spelling.
+fn same_folder(left: &Path, right: &Path) -> bool {
+    let open = |path: &Path| {
+        OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(path)
+    };
+    same_text(left, right)
+        || matches!((open(left), open(right)), (Ok(left), Ok(right))
+            if matches!((final_path(&left), final_path(&right)), (Ok(left), Ok(right))
+                if same_text(&left, &right)))
+}
+
+/// The one line shown when the migration is skipped.
+pub(crate) fn skip_line(cause: &str) -> String {
+    format!(
+        "Render Bridge kept the old app layout. {cause} To finish the move by hand, see \"Finish the move by hand\" in the Render Bridge configuration guide (docs/configuration.md)."
+    )
+}
+
+/// The line shown when an earlier run's changes could not all be undone yet.
+pub(crate) fn unfinished_line(problem: &str) -> String {
+    format!(
+        "Render Bridge could not finish undoing an earlier change to its shortcuts. {problem} It will try again the next time setup or an update runs."
+    )
+}
+
+/// Installed apps only adds a way to uninstall, so a failure only warns.
+fn register_only(register: impl FnOnce() -> Result<(), String>) -> Vec<String> {
+    fault("register Installed apps")
+        .and_then(|()| register())
+        .err()
+        .into_iter()
+        .collect()
+}
+
 /// Run the migration for the installation in `data`. An error means nothing
 /// was committed in this run and its own changes were rolled back as far as
-/// the message says. Once this run commits, it returns only warnings.
+/// the message says. A setup this migration does not support, or an earlier
+/// run it cannot finish undoing, gives one line instead and changes nothing
+/// more. Once this run commits, it returns only warnings.
 pub(crate) fn apply_to(
     data: &Path,
     executable: &Path,
     attached: bool,
     folders: impl Fn() -> Result<ShellFolders, String>,
+    others: impl FnOnce() -> Vec<PathBuf>,
     measure_legacy: impl FnOnce(&Path) -> Result<LegacyImage, String>,
     register: impl FnOnce() -> Result<(), String>,
 ) -> Result<Vec<String>, String> {
@@ -671,23 +858,28 @@ pub(crate) fn apply_to(
         // An older setup ran over this folder after it migrated. Start again.
         record.take().expect("retired record").delete()?;
     }
-    let record = match record {
-        Some(record) if record.journal.phase != Phase::Prepared => record,
-        None if !legacy_present(data)? => {
-            // Installed apps only adds a way to uninstall. Keep the install.
-            return Ok(fault("register Installed apps")
-                .and_then(|()| register())
-                .err()
-                .into_iter()
-                .collect());
+    if let Some(prepared) = record.take_if(|record| record.journal.phase == Phase::Prepared) {
+        // An earlier run stopped before its commit. Undo it, then start again.
+        if let Err(problem) = finish_restore(data, executable, &folders, prepared) {
+            let mut warnings = vec![unfinished_line(&problem)];
+            warnings.extend(register_only(register));
+            return Ok(warnings);
         }
-        prepared => {
-            fault("locate the shortcut folders")?;
-            let links = Links::new(data, executable, &folders()?);
-            let mut record = match prepared {
-                Some(record) => record,
-                None => prepare(data, &links, attached, measure_legacy)?,
-            };
+    }
+    let record = match record {
+        Some(record) => record,
+        None if !legacy_present(data)? => return Ok(register_only(register)),
+        None => {
+            let (links, mut record) =
+                match prepare(data, executable, attached, &folders, others, measure_legacy) {
+                    Ok(prepared) => prepared,
+                    Err(cause) => {
+                        // Nothing changed. Keep the old layout and update the rest.
+                        let mut warnings = vec![skip_line(&cause)];
+                        warnings.extend(register_only(register));
+                        return Ok(warnings);
+                    }
+                };
             if let Err(error) = roll_forward(data, &links, &mut record) {
                 return Err(roll_back(&links, record, error));
             }
@@ -702,14 +894,44 @@ fn legacy_present(data: &Path) -> Result<bool, String> {
     exists(&shortcuts::monitor_executable(data))
 }
 
-/// Validate the old executable, read every link's state and write the record.
-/// Nothing changes before the record exists.
+/// Return every link to its state before a run that stopped before its
+/// commit, then delete that run's record.
+fn finish_restore(
+    data: &Path,
+    executable: &Path,
+    folders: &impl Fn() -> Result<ShellFolders, String>,
+    record: Record,
+) -> Result<(), String> {
+    fault("locate the shortcut folders to undo")?;
+    let links = Links::new(data, executable, &folders()?);
+    restore(&links, &record.journal)?;
+    record.delete()
+}
+
+/// Check that this setup is supported, validate the old executable, read
+/// every link's state and write the record. Nothing changes before the
+/// record exists, and every error says why the migration is skipped.
 fn prepare(
     data: &Path,
-    links: &Links,
+    executable: &Path,
     attached: bool,
+    folders: &impl Fn() -> Result<ShellFolders, String>,
+    others: impl FnOnce() -> Vec<PathBuf>,
     measure_legacy: impl FnOnce(&Path) -> Result<LegacyImage, String>,
-) -> Result<Record, String> {
+) -> Result<(Links, Record), String> {
+    fault("locate the shortcut folders")?;
+    let shell = folders()?;
+    if let Some(cause) = unsupported_folders(&shell) {
+        return Err(cause);
+    }
+    fault("look for other installations")?;
+    if let Some(other) = others().first() {
+        return Err(format!(
+            "Another installation at {} still uses the old app, and both use the same shortcuts.",
+            other.display()
+        ));
+    }
+    let links = Links::new(data, executable, &shell);
     shortcuts::existing_monitor_executable(data)?;
     fault("validate the old monitor")?;
     let legacy = measure_legacy(&links.legacy)?;
@@ -723,28 +945,37 @@ fn prepare(
     } else {
         Before::Absent
     };
-    let before = |link: &Link, required: bool| -> Result<Before, String> {
+    let before = |link: &Link| -> Result<Before, String> {
         let disk = link.disk(&links.legacy, Some(&links.app))?;
         Ok(match disk.path {
             At::Old => Before::Old,
             At::New => Before::New,
             At::Absent if disk.backup => Before::Old,
             At::Absent => Before::Absent,
-            At::Other if required => return Err(conflict(&link.path)),
-            // A different file under another entry's name is not ours.
-            At::Other => Before::Absent,
+            // Another installation's shortcut, or one changed by hand.
+            At::Other => {
+                return Err(format!(
+                    "The shortcut at {} does not open this installation.",
+                    link.path.display()
+                ));
+            }
         })
     };
     let journal = Journal {
         version: JOURNAL_VERSION,
         phase: Phase::Prepared,
         legacy,
-        start: before(&links.start, true)?,
-        desktop: before(&links.desktop, false)?,
-        sign_in: before(&links.sign_in, attached_sign_in == Before::Old)?,
+        start: before(&links.start)?,
+        desktop: before(&links.desktop)?,
+        sign_in: before(&links.sign_in)?,
         attached_sign_in,
     };
-    Record::create(data, journal)
+    // A shortcut file that cannot be read as one could still start the old
+    // app after the move, so the old app could never be removed.
+    for (folder, depth) in shell.searched() {
+        link_in(folder, depth, None)?;
+    }
+    Ok((links, Record::create(data, journal)?))
 }
 
 /// Stage every replacement, then switch with renames only, then commit.
@@ -807,21 +1038,36 @@ fn append(error: &mut String, problem: &str) {
     error.push_str(problem);
 }
 
-/// Return every link to its state in the record. A complete rollback deletes
-/// the record; an incomplete one keeps it and names what it kept.
-fn roll_back(links: &Links, record: Record, mut error: String) -> String {
-    let (old, new) = (links.legacy.as_path(), links.app.as_path());
-    let mut complete = true;
-    let mut sign_in_restored = true;
-    // The standard sign-in entry goes back before the attached one returns.
-    for (link, before) in links.standard(&record.journal).into_iter().rev() {
-        if let Err(problem) = link.restore(old, new, before) {
-            complete = false;
-            sign_in_restored &= link.kind != Kind::SignIn;
-            append(&mut error, &problem);
+/// Undo a failed switch. A complete rollback deletes the record; an
+/// incomplete one keeps it at prepared, and the next run finishes it.
+fn roll_back(links: &Links, record: Record, error: String) -> String {
+    let undone = match restore(links, &record.journal) {
+        Ok(()) => record.delete(),
+        Err(problems) => Err(format!(
+            "Render Bridge could not undo every shortcut change yet. {problems}"
+        )),
+    };
+    match undone {
+        Ok(()) => error,
+        Err(problem) => {
+            format!("{error} {problem} It will finish the next time setup or an update runs.")
         }
     }
-    if record.journal.attached_sign_in == Before::Old {
+}
+
+/// Return every link to its state in the record. An error names what was kept.
+fn restore(links: &Links, journal: &Journal) -> Result<(), String> {
+    let (old, new) = (links.legacy.as_path(), links.app.as_path());
+    let mut problems = String::new();
+    let mut sign_in_restored = true;
+    // The standard sign-in entry goes back before the attached one returns.
+    for (link, before) in links.standard(journal).into_iter().rev() {
+        if let Err(problem) = link.restore(old, new, before) {
+            sign_in_restored &= link.kind != Kind::SignIn;
+            append(&mut problems, &problem);
+        }
+    }
+    if journal.attached_sign_in == Before::Old {
         let link = &links.attached;
         let restored = if sign_in_restored {
             link.disk(old, None)
@@ -841,14 +1087,14 @@ fn roll_back(links: &Links, record: Record, mut error: String) -> String {
             ))
         };
         if let Err(problem) = restored {
-            complete = false;
-            append(&mut error, &problem);
+            append(&mut problems, &problem);
         }
     }
-    if complete && let Err(problem) = record.delete() {
-        append(&mut error, &problem);
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.trim_start().to_owned())
     }
-    error
 }
 
 /// Everything after the commit only warns. The record keeps the retry.
@@ -872,7 +1118,7 @@ fn after_commit(
     }
     let legacy = shortcuts::monitor_executable(data);
     let kept = format!(
-        "The old Render Bridge monitor was kept at {}. Run setup again to remove it.",
+        "The old Render Bridge monitor was kept at {}. Setup tries to remove it again at the next update.",
         legacy.display()
     );
     let shell = match fault("locate the shortcut folders").and_then(|()| folders()) {
@@ -932,21 +1178,18 @@ fn after_commit(
 /// or that is not a plain shell link file, is an error, so the caller keeps
 /// the executable: it might still start it.
 fn remaining_link(shell: &ShellFolders, legacy: &Path) -> Result<Option<PathBuf>, String> {
-    let mut folders = vec![
-        (shell.programs.as_path(), PROGRAMS_DEPTH),
-        (shell.desktop.as_path(), 0),
-        (shell.startup.as_path(), 0),
-    ];
-    folders.extend(shell.pinned.as_deref().map(|pinned| (pinned, 0)));
-    for (folder, depth) in folders {
-        if let Some(link) = link_in(folder, depth, legacy)? {
+    for (folder, depth) in shell.searched() {
+        if let Some(link) = link_in(folder, depth, Some(legacy))? {
             return Ok(Some(link));
         }
     }
     Ok(None)
 }
 
-fn link_in(folder: &Path, depth: usize, legacy: &Path) -> Result<Option<PathBuf>, String> {
+/// The first shortcut in `folder` that starts `legacy`, if one is given. Any
+/// shortcut file that cannot be read as one, and any linked subfolder, is an
+/// error.
+fn link_in(folder: &Path, depth: usize, legacy: Option<&Path>) -> Result<Option<PathBuf>, String> {
     let unreadable = || format!("Could not check the shortcuts in {}.", folder.display());
     fault("list a shortcut folder")?;
     for entry in fs::read_dir(folder).map_err(|_| unreadable())? {
@@ -981,7 +1224,9 @@ fn link_in(folder: &Path, depth: usize, legacy: &Path) -> Result<Option<PathBuf>
         }
         fault("read a remaining shortcut")?;
         match startup::read_entry(&path)? {
-            Entry::Link(contents) if startup::same_program(&contents.0, legacy) => {
+            Entry::Link(contents)
+                if legacy.is_some_and(|legacy| startup::same_program(&contents.0, legacy)) =>
+            {
                 return Ok(Some(path));
             }
             Entry::Link(_) | Entry::Missing => {}
@@ -1110,8 +1355,11 @@ pub(crate) fn unique_start_entry(data: &Path, programs: &Path, executable: &Path
 
 pub(crate) fn completion(data: &Path) -> (bool, bool) {
     let start_entry = app_image::installed(data).is_ok_and(|exe| {
-        ShellFolders::current_user()
-            .is_ok_and(|folders| unique_start_entry(data, &folders.programs, &exe))
+        ShellFolders::current_user().is_ok_and(|folders| {
+            on_fixed_drive(&folders.programs)
+                && !folders.moved.contains(&folders.programs)
+                && unique_start_entry(data, &folders.programs, &exe)
+        })
     });
     let retired = Record::load(data)
         .is_ok_and(|record| record.is_some_and(|record| record.journal.phase == Phase::Retired));
@@ -1119,4 +1367,54 @@ pub(crate) fn completion(data: &Path) -> (bool, bool) {
         && matches!(exists(&shortcuts::monitor_executable(data)), Ok(false))
         && matches!(exists(&shortcuts::legacy_monitor_marker(data)), Ok(false));
     (start_entry, monitor_removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_absolute_paths_on_a_fixed_drive_count_as_local() {
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        assert!(on_fixed_drive(&system));
+        let mut verbatim = OsString::from(r"\\?\");
+        verbatim.push(&system);
+        assert!(on_fixed_drive(Path::new(&verbatim)));
+        for path in [
+            r"\\fixture-host\profile\Desktop",
+            r"\\?\UNC\fixture-host\profile\Desktop",
+            r"\\.\C:\Users",
+            r"Desktop",
+            r"\Users\Desktop",
+            r"C:Desktop",
+            r"C:\Users\..\Desktop",
+        ] {
+            assert!(!on_fixed_drive(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn folder_paths_compare_without_case_or_a_trailing_separator() {
+        assert!(same_text(
+            Path::new(r"C:\Users\Fixture\Desktop\"),
+            Path::new(r"c:\users\fixture\desktop")
+        ));
+        assert!(!same_text(
+            Path::new(r"C:\Users\Fixture\Desktop"),
+            Path::new(r"C:\Users\Fixture\OneDrive\Desktop")
+        ));
+    }
+
+    #[test]
+    fn the_same_folder_is_found_under_another_spelling() {
+        let scratch = tempfile::tempdir().unwrap();
+        let folder = scratch.path().join("Install");
+        let other = scratch.path().join("Other");
+        fs::create_dir(&folder).unwrap();
+        fs::create_dir(&other).unwrap();
+        let dotted = scratch.path().join(".").join("INSTALL");
+        assert!(same_folder(&folder, &dotted));
+        assert!(!same_folder(&folder, &other));
+        assert!(!same_folder(&folder, &scratch.path().join("Missing")));
+    }
 }

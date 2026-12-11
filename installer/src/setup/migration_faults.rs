@@ -20,6 +20,8 @@ const BACKUP: &str = ".render-bridge-previous";
 const STAGED: &str = ".render-bridge-next";
 const REGISTRATION: &str = "fixture-installed-apps";
 const RECORD: &str = "render-bridge-legacy-migration.json";
+const SKIPPED: &str = "Render Bridge kept the old app layout.";
+const UNFINISHED: &str = "Render Bridge could not finish undoing an earlier change";
 
 #[derive(Clone, Copy, Debug)]
 enum Shape {
@@ -402,10 +404,34 @@ impl Case {
         }
 
         match result {
-            Some(Ok(_)) => assert!(
-                matches!(phase.as_deref(), Some("committed" | "retired")),
-                "{context}: succeeded without a commit"
-            ),
+            Some(Ok(warnings)) => {
+                let lines = |start: &str| {
+                    warnings
+                        .iter()
+                        .filter(|line| line.starts_with(start))
+                        .count()
+                };
+                let first =
+                    |start: &str| warnings.first().is_some_and(|line| line.starts_with(start));
+                let (skipped, unfinished) = (lines(SKIPPED), lines(UNFINISHED));
+                match phase.as_deref() {
+                    Some("committed" | "retired") => assert_eq!(
+                        (skipped, unfinished),
+                        (0, 0),
+                        "{context}: committed with a skip line"
+                    ),
+                    // A skipped migration changed nothing and says so once.
+                    None => assert!(
+                        first(SKIPPED) && (skipped, unfinished) == (1, 0),
+                        "{context}: succeeded without a commit or a skip line"
+                    ),
+                    // An earlier run it could not finish undoing, said once.
+                    Some(_) => assert!(
+                        first(UNFINISHED) && (skipped, unfinished) == (0, 1),
+                        "{context}: kept a prepared record without saying so"
+                    ),
+                }
+            }
             // An error leaves no commit of its own. A run that resumed a
             // committed migration may stop with an error only before it
             // changed anything, as when its record cannot be read.
@@ -489,6 +515,8 @@ impl Case {
 /// The fault points of a clean update of one shape, in order.
 struct Points {
     names: Vec<String>,
+    /// Where the support checks start. A fault from here to `create` skips.
+    locate: usize,
     /// Where the record is written.
     create: usize,
     /// Where the record commits: its first advance.
@@ -508,6 +536,7 @@ impl Points {
                 .position(|passed| passed == name)
                 .unwrap_or_else(|| panic!("{shape:?} passed no point {name:?}"))
         };
+        let locate = find("locate the shortcut folders");
         let create = find("create the migration record");
         let commit = find("advance the migration record");
         assert!(
@@ -517,6 +546,7 @@ impl Points {
         );
         Self {
             names,
+            locate,
             create,
             commit,
         }
@@ -554,8 +584,9 @@ fn each(count: usize, body: impl Fn(usize) + Sync) {
     });
 }
 
-/// Fail each point alone, then resume. A fault errs exactly when it comes
-/// before the commit has been written.
+/// Fail each point alone, then resume. A fault in the support checks or the
+/// record's creation skips the migration with one line and the update goes
+/// on. Any other fault before the commit is written errs.
 fn each_point_fails(shape: Shape) {
     let points = Points::of(shape);
     each(points.names.len(), |index| {
@@ -563,13 +594,21 @@ fn each_point_fails(shape: Shape) {
         let (outcome, previous, staged) = case.update(&[index]);
         let label = format!("fail {index} {:?}", outcome.hits);
         assert_eq!(outcome.hits, [points.names[index].clone()], "{label}");
+        let skipped = (points.locate..=points.create).contains(&index);
         let failed = matches!(outcome.result, Some(Err(_)));
         assert_eq!(
             failed,
-            index <= points.commit,
+            !skipped && index <= points.commit,
             "{label}: {:?}",
             outcome.result
         );
+        if skipped {
+            let warnings = outcome.result.clone().unwrap().unwrap();
+            assert_eq!(warnings.len(), 1, "{label}: {warnings:?}");
+            assert!(warnings[0].starts_with(SKIPPED), "{label}: {warnings:?}");
+            assert_eq!(case.phase(), None, "{label}");
+            assert!(case.fixture.data.join(REGISTRATION).exists(), "{label}");
+        }
         case.check(&label, &outcome.result, Some((&previous, &staged)), None);
         case.finish(&label);
     });
@@ -759,6 +798,114 @@ fn a_migration_stopped_at_any_point_resumes() {
     ] {
         each_point_stops(shape);
     }
+}
+
+#[test]
+fn a_rollback_left_unfinished_is_finished_by_the_next_run() {
+    let shape = Shape::AttachedEverything;
+    let points = Points::of(shape);
+    let _apartment = shortcuts::ComApartment::initialize().unwrap();
+    let case = Case::new(shape);
+
+    // The commit fails, and then the first step of its rollback fails too.
+    let faults = [points.commit, points.commit + 1];
+    let (outcome, previous, staged) = case.update(&faults);
+    let label = format!("fail {faults:?} {:?}", outcome.hits);
+    assert_eq!(outcome.hits.len(), 2, "{label}");
+    case.check(&label, &outcome.result, Some((&previous, &staged)), None);
+    assert_eq!(case.phase().as_deref(), Some("prepared"), "{label}");
+    let error = outcome.result.clone().unwrap().unwrap_err();
+    assert!(
+        error.contains("could not undo every shortcut change yet")
+            && error.contains("It will finish the next time setup or an update runs."),
+        "{label}: {error}"
+    );
+
+    // A run that cannot finish undoing it says so in one line, keeps the
+    // record, and the update goes on.
+    let before = case.state();
+    let (outcome, previous, staged) = case.update(&[1]);
+    let label = format!("{label}, then fail 1 {:?}", outcome.hits);
+    assert_eq!(
+        outcome.hits,
+        ["locate the shortcut folders to undo"],
+        "{label}"
+    );
+    case.check(
+        &label,
+        &outcome.result,
+        Some((&previous, &staged)),
+        Some(&before),
+    );
+    let warnings = outcome.result.unwrap().unwrap();
+    assert_eq!(warnings.len(), 1, "{label}: {warnings:?}");
+    assert!(warnings[0].starts_with(UNFINISHED), "{label}: {warnings:?}");
+    assert_eq!(case.state(), before, "{label}");
+
+    // The next clean run finishes undoing it first, then migrates.
+    let (outcome, previous, staged) = case.update(&[]);
+    let label = format!("{label}, then resumed");
+    case.check(&label, &outcome.result, Some((&previous, &staged)), None);
+    assert_eq!(outcome.result, Some(Ok(Vec::new())), "{label}");
+    let at = |name: &str| {
+        outcome
+            .passed
+            .iter()
+            .position(|passed| passed == name)
+            .unwrap_or_else(|| panic!("{label}: passed no point {name:?}"))
+    };
+    assert!(
+        at("locate the shortcut folders to undo") < at("restore the sign-in shortcut")
+            && at("restore the sign-in shortcut") < at("create the migration record"),
+        "{label}: {:?}",
+        outcome.passed
+    );
+    case.finish(&label);
+}
+
+#[test]
+fn a_folder_linked_after_a_stopped_run_is_undone_then_skipped() {
+    let shape = Shape::Managed041;
+    let points = Points::of(shape);
+    let _apartment = shortcuts::ComApartment::initialize().unwrap();
+    let case = Case::new(shape);
+
+    // Stop after the Start link was staged in Programs.
+    let stop = points
+        .names
+        .iter()
+        .position(|name| name == "build the Gaming Mode desktop shortcut")
+        .unwrap();
+    let outcome = case.stopped(&[stop]);
+    let label = format!("stop {stop} {:?}", outcome.hits);
+    assert_eq!(case.phase().as_deref(), Some("prepared"), "{label}");
+    let programs = &case.folders()[0];
+    assert!(
+        programs.join(format!("Render Bridge.lnk{STAGED}")).exists(),
+        "{label}"
+    );
+
+    // The Desktop becomes a junction before the next update.
+    let desktop = case.folders()[1].clone();
+    let target = desktop.with_file_name("Desktop target");
+    fs::rename(&desktop, &target).unwrap();
+    super::upgrade_fixtures::junction(&desktop, &target);
+    let (outcome, previous, staged) = case.update(&[]);
+    let label = format!("{label}, then linked");
+    case.check(&label, &outcome.result, Some((&previous, &staged)), None);
+    let warnings = outcome.result.clone().unwrap().unwrap();
+    assert_eq!(warnings.len(), 1, "{label}: {warnings:?}");
+    assert!(
+        warnings[0].starts_with(SKIPPED) && warnings[0].contains(desktop.to_str().unwrap()),
+        "{label}: {warnings:?}"
+    );
+    assert_eq!(case.phase(), None, "{label}");
+    assert_eq!(case.shell_files(), case.shell, "{label}");
+
+    // Once the Desktop is an ordinary folder again, the next update migrates.
+    fs::remove_dir(&desktop).unwrap();
+    fs::rename(&target, &desktop).unwrap();
+    case.finish(&label);
 }
 
 #[test]
