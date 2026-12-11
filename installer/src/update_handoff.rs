@@ -3,16 +3,15 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_DIR_NOT_EMPTY, ERROR_INVALID_PARAMETER, GENERIC_READ, HANDLE, WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{
-    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FileDispositionInfo,
-    SetFileInformationByHandle,
+    DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_READ,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -84,7 +83,11 @@ pub struct FinishRequest {
 
 impl FinishRequest {
     pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
-        let [data, pid, stage, identity] = args.into_iter().collect::<Vec<_>>().try_into().map_err(|_| INVALID)?;
+        let [data, pid, stage, identity] = args
+            .into_iter()
+            .collect::<Vec<_>>()
+            .try_into()
+            .map_err(|_| INVALID)?;
         let identity = Identity::parse(&identity).ok_or(INVALID)?;
         let data_dir = existing_directory(&data)?;
         if !is_installed_monitor(&data_dir) {
@@ -104,9 +107,9 @@ impl FinishRequest {
         })
     }
 
-    pub fn cleanup_after_helper(&self) -> Result<(), String> {
+    pub fn cleanup_after_helper(&self) -> crate::update_ui::Completion {
         let executable = self.cleanup_stage.join(INSTALLER_NAME);
-        (|| {
+        let cleanup_warning = (|| {
             wait_for_image(self.helper_pid, &executable, PROCESS_WAIT_MS)?;
             let app = std::env::current_exe().map_err(|_| INVALID)?;
             clean_stage(
@@ -119,8 +122,16 @@ impl FinishRequest {
             )
         })()
         .map_err(|error| {
-            format!("{error} Check the retained update files at {}.", self.cleanup_stage.display())
+            format!(
+                "{error} Check the retained update files at {}.",
+                self.cleanup_stage.display()
+            )
         })
+        .err();
+        crate::update_ui::Completion {
+            download_removed: matches!(executable.try_exists(), Ok(false)),
+            cleanup_warning,
+        }
     }
 }
 
@@ -282,7 +293,10 @@ impl Process {
             )
         };
         queried.is_ok()
-            && same_image(&PathBuf::from(OsString::from_wide(&path[..len as usize])), expected)
+            && same_image(
+                &PathBuf::from(OsString::from_wide(&path[..len as usize])),
+                expected,
+            )
     }
 }
 
@@ -291,8 +305,14 @@ const UNVERIFIED_PROCESS: &str =
 
 fn open_process(pid: u32) -> windows::core::Result<Process> {
     // This opens only a read/wait handle and never signals or terminates a process.
-    unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, false, pid) }
-        .map(Process)
+    unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            false,
+            pid,
+        )
+    }
+    .map(Process)
 }
 
 pub(crate) fn open_running_image(pid: u32, expected: &Path) -> Result<Process, String> {
@@ -332,7 +352,11 @@ fn wait_for_image(pid: u32, expected: &Path, wait_ms: u32) -> Result<(), String>
 fn marker_data(data: &Path, pid: u32, identity: &Identity) -> Result<Vec<u8>, String> {
     let canonical = fs::canonicalize(data).map_err(|_| INVALID)?;
     let data = canonical.to_str().ok_or(INVALID)?;
-    Ok(format!("Render Bridge update handoff v2\n{pid}\n{}\n{data}", identity.encode()).into_bytes())
+    Ok(format!(
+        "Render Bridge update handoff v2\n{pid}\n{}\n{data}",
+        identity.encode()
+    )
+    .into_bytes())
 }
 
 fn owned_marker(file: &File, data: &Path, pid: u32, identity: &Identity) -> bool {
@@ -382,27 +406,42 @@ fn clean_stage(
     {
         return Err(INVALID.into());
     }
-    delete_file(executable).map_err(|_| CLEANUP_ERROR)?;
-    delete_file(marker).map_err(|_| CLEANUP_ERROR)?;
-    match delete_file(directory) {
-        Ok(()) => Ok(()),
-        Err(error) if error.code() == ERROR_DIR_NOT_EMPTY.to_hresult() => {
-            Err(format!("The update folder was kept at {} because it contains other files.", stage.display()))
-        }
-        Err(_) => Err(CLEANUP_ERROR.into()),
-    }
+    setup_cleanup::delete_staged_image(&executable).map_err(|_| CLEANUP_ERROR)?;
+    drop(executable);
+    crate::startup::delete_by_handle(&marker).map_err(|_| CLEANUP_ERROR)?;
+    drop(marker);
+    remove_empty_stage(&stage, &directory)
 }
 
-fn delete_file(file: File) -> windows::core::Result<()> {
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-    // Mark only this opened and verified handle for removal when it closes.
-    unsafe {
-        SetFileInformationByHandle(
-            HANDLE(file.as_raw_handle().cast()),
-            FileDispositionInfo,
-            (&disposition as *const FILE_DISPOSITION_INFO).cast(),
-            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
-        )
+fn remove_empty_stage(stage: &Path, directory: &File) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match crate::startup::delete_by_handle(directory) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.code() == ERROR_DIR_NOT_EMPTY.to_hresult() => {
+                // The marked executable can remain visible until the filesystem
+                // releases it. Never remove other entries from the stage.
+                let has_other_files =
+                    fs::read_dir(stage)
+                        .map_err(|_| CLEANUP_ERROR)?
+                        .any(|entry| {
+                            entry.map_or(true, |entry| {
+                                !matches!(
+                                    entry.file_name().to_str(),
+                                    Some(INSTALLER_NAME | HANDOFF_MARKER)
+                                )
+                            })
+                        });
+                if has_other_files || Instant::now() >= deadline {
+                    return Err(format!(
+                        "The update folder was kept at {}.",
+                        stage.display()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return Err(CLEANUP_ERROR.into()),
+        }
     }
 }
 
@@ -460,7 +499,8 @@ mod tests {
         assert_eq!(fs::read(&executable).unwrap(), b"installer fixture");
         fs::write(&marker, marker_data(root.path(), 123, &identity).unwrap()).unwrap();
         assert!(clean_stage(&stage, root.path(), root.path(), 456, &identity, |_| true).is_err());
-        let retained = clean_stage(&stage, root.path(), root.path(), 123, &identity, |_| true).unwrap_err();
+        let retained =
+            clean_stage(&stage, root.path(), root.path(), 123, &identity, |_| true).unwrap_err();
         assert!(retained.contains(&stage.to_string_lossy().to_string()));
         assert!(!marker.exists());
         assert!(!executable.exists());

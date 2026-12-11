@@ -630,19 +630,20 @@ impl StartupSetting {
 
         card(ui, |ui| {
             field_label(ui, "Repair");
-            caption(ui, "Stop the server and exit the tray app before applying a repair.");
+            caption(
+                ui,
+                "Stop the server and exit the tray app before applying a repair.",
+            );
             if secondary(ui, "Open setup", true).clicked() {
-                self.message = Some(
-                    app_image::installed(&installed.data_dir).and_then(|app| {
-                        setup::quiet_command(app)
-                            .arg("--data-dir")
-                            .arg(&installed.data_dir)
-                            .current_dir(&installed.data_dir)
-                            .spawn()
-                            .map(|_| "Setup opened.")
-                            .map_err(|_| "Could not open setup. Try again.".to_owned())
-                    }),
-                );
+                self.message = Some(app_image::installed(&installed.data_dir).and_then(|app| {
+                    setup::quiet_command(app)
+                        .arg("--data-dir")
+                        .arg(&installed.data_dir)
+                        .current_dir(&installed.data_dir)
+                        .spawn()
+                        .map(|_| "Setup opened.")
+                        .map_err(|_| "Could not open setup. Try again.".to_owned())
+                }));
             }
         });
 
@@ -1479,6 +1480,10 @@ struct Installer {
     #[cfg(windows)]
     setup_source: Option<Result<setup_cleanup::SetupSource, String>>,
     #[cfg(windows)]
+    handoff_notice: Option<String>,
+    #[cfg(windows)]
+    update_completion: Option<update_ui::Completion>,
+    #[cfg(windows)]
     uninstall: uninstall_ui::UninstallDialog,
     #[cfg(windows)]
     update: update_ui::UpdateDialog,
@@ -1608,6 +1613,10 @@ impl Installer {
             open_monitor_after_finish: false,
             #[cfg(windows)]
             setup_source: None,
+            #[cfg(windows)]
+            handoff_notice: data_dir.and_then(setup_cleanup::read_notice),
+            #[cfg(windows)]
+            update_completion: None,
             verify_claude: false,
             verify_codex: false,
             codex_profile: String::new(),
@@ -4567,9 +4576,7 @@ impl Installer {
                     #[cfg(windows)]
                     self.monitor_update_action(ui);
                 });
-                ui.label(
-                    RichText::new(APP_DESCRIPTION).color(theme::color(ctx, RAIL_TEXT)),
-                );
+                ui.label(RichText::new(APP_DESCRIPTION).color(theme::color(ctx, RAIL_TEXT)));
                 ui.add_space(3.0);
                 let compact = ui.available_width() < COMPACT_MONITOR_WIDTH;
                 ui.horizontal_wrapped(|ui| {
@@ -4603,6 +4610,10 @@ impl Installer {
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().id_salt(self.workspace_tab).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = if self.workspace_tab == WorkspaceTab::Jobs { 5.0 } else { 7.0 };
+                    #[cfg(windows)]
+                    if let Some(message) = &self.handoff_notice {
+                        status(ui, "Check the setup files", message, CAUTION);
+                    }
                     if self.workspace_tab == WorkspaceTab::Connect {
                         self.installed_connect(ui);
                         return;
@@ -4862,9 +4873,10 @@ impl eframe::App for Installer {
                 )
                 && let Some(source) = &self.setup_source
             {
-                let handoff = source.as_ref().map_err(Clone::clone).and_then(|source| {
-                    source.finish(&installed.data_dir, self.open_app_on_close)
-                });
+                let handoff = source
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(|source| source.finish(&installed.data_dir, self.open_app_on_close));
                 if let Err(message) = handoff {
                     setup_cleanup::show_warning(&message);
                 }
@@ -5042,6 +5054,13 @@ impl Installer {
         }
         if self.controls.is_some() {
             self.controls_screen(ctx);
+            #[cfg(windows)]
+            if let Some(completion) = &self.update_completion {
+                if completion.show(ctx) {
+                    self.update_completion = None;
+                }
+                return;
+            }
             self.jobs_dialog(ctx);
             return;
         }
@@ -6095,14 +6114,13 @@ fn completed_setup(
 #[cfg(windows)]
 fn app_launch_mode(mode: LaunchMode, executable: Option<&Path>) -> LaunchMode {
     if !matches!(
-            &mode,
-            LaunchMode::Setup(SetupLaunch {
-                config: None,
-                directory: None,
-                invalid: false
-            })
-        )
-    {
+        &mode,
+        LaunchMode::Setup(SetupLaunch {
+            config: None,
+            directory: None,
+            invalid: false
+        })
+    ) {
         return mode;
     }
     let data = executable.and_then(|executable| {
@@ -6829,7 +6847,20 @@ fn main() -> std::process::ExitCode {
             return uninstall_ui::run_from_installed_apps(args);
         }
     }
-    if open_app().is_ok() {
+    #[cfg(windows)]
+    let finished_setup = if command.as_deref() == Some(std::ffi::OsStr::new(setup_cleanup::FINISH))
+    {
+        match setup_cleanup::finish(args) {
+            Ok(Some(data)) => Some(data),
+            Ok(None) => return std::process::ExitCode::SUCCESS,
+            Err(_) => return std::process::ExitCode::FAILURE,
+        }
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let finished_setup = None;
+    if open_app(finished_setup).is_ok() {
         std::process::ExitCode::SUCCESS
     } else {
         diagnostics::window_error();
@@ -6837,10 +6868,18 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-fn open_app() -> eframe::Result {
+fn open_app(finished_setup: Option<PathBuf>) -> eframe::Result {
     let args = std::env::args_os().skip(1);
     #[cfg(windows)]
-    let mode = {
+    let mut update_completion = None;
+    #[cfg(windows)]
+    let mode = if let Some(data) = finished_setup {
+        LaunchMode::Controls {
+            target: MonitorTarget::Installation(data),
+            start_hidden: false,
+            start_server: false,
+        }
+    } else {
         let mut args = args.peekable();
         let command = args.peek().and_then(|value| value.to_str());
         if matches!(command, Some("--apply-update" | "--finish-update")) {
@@ -6852,17 +6891,6 @@ fn open_app() -> eframe::Result {
             }
         }
         match args.peek().and_then(|value| value.to_str()) {
-            Some(setup_cleanup::FINISH) => {
-                args.next();
-                let Ok(Some(data_dir)) = setup_cleanup::finish(args) else {
-                    return Ok(());
-                };
-                LaunchMode::Controls {
-                    target: MonitorTarget::Installation(data_dir),
-                    start_hidden: false,
-                    start_server: false,
-                }
-            }
             Some("--start-attached-if-enabled") => {
                 args.next();
                 let target = args
@@ -6890,9 +6918,7 @@ fn open_app() -> eframe::Result {
                     Ok(request) => request,
                     Err(error) => return update_ui::apply(Err(error)),
                 };
-                if let Err(error) = request.cleanup_after_helper() {
-                    setup_cleanup::show_warning(&error);
-                }
+                update_completion = Some(request.cleanup_after_helper());
                 LaunchMode::Controls {
                     target: MonitorTarget::Installation(request.data_dir),
                     start_hidden: false,
@@ -6903,7 +6929,10 @@ fn open_app() -> eframe::Result {
         }
     };
     #[cfg(not(windows))]
-    let mode = launch_mode(args);
+    let mode = {
+        let _ = finished_setup;
+        launch_mode(args)
+    };
     #[cfg(windows)]
     let setup_source = matches!(&mode, LaunchMode::Setup(launch) if !launch.invalid)
         .then(setup_cleanup::SetupSource::capture);
@@ -6982,6 +7011,7 @@ fn open_app() -> eframe::Result {
                 let mut installer = installer;
                 installer.startup_setting = startup_setting;
                 installer.setup_source = setup_source;
+                installer.update_completion = update_completion;
                 let root = creation
                     .window_handle()
                     .ok()

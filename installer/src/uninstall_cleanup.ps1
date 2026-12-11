@@ -56,7 +56,40 @@ public static class RenderBridgeUninstall {
         return String.Format("{0:x}-{1:x}-{2:x}", info.Volume, info.IndexHigh, info.IndexLow);
     }
 
-    public static void Delete(SafeFileHandle handle) {
+    public static void DeleteImage(SafeFileHandle handle) {
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        while (true) {
+            try {
+                Delete(handle);
+                return;
+            } catch (Win32Exception error) {
+                if ((error.NativeErrorCode != 5 && error.NativeErrorCode != 32
+                    && error.NativeErrorCode != 33) || elapsed.ElapsedMilliseconds >= 2000) throw;
+                // Process exit can signal before Windows releases the image section.
+                System.Threading.Thread.Sleep(20);
+            }
+        }
+    }
+
+    public static void DeleteEmptyStage(SafeFileHandle handle, string directory, string image) {
+        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        while (true) {
+            try {
+                Delete(handle);
+                return;
+            } catch (Win32Exception error) {
+                if (error.NativeErrorCode != 145 || elapsed.ElapsedMilliseconds >= 2000) throw;
+                // An image marked for deletion can remain visible until the filesystem
+                // releases it. Leave any other entry alone.
+                foreach (string entry in Directory.EnumerateFileSystemEntries(directory)) {
+                    if (!String.Equals(entry, image, StringComparison.OrdinalIgnoreCase)) throw;
+                }
+                System.Threading.Thread.Sleep(20);
+            }
+        }
+    }
+
+    static void Delete(SafeFileHandle handle) {
         byte delete = 1;
         if (!SetFileInformationByHandle(handle, 4, ref delete, 1)) throw new Win32Exception();
     }
@@ -82,10 +115,10 @@ public static class RenderBridgeUninstall {
                 if ([RenderBridgeUninstall]::Id($delete) -cne $env:RENDER_BRIDGE_UNINSTALL_ID) {
                     throw 'The staged uninstaller was replaced.'
                 }
-                [RenderBridgeUninstall]::Delete($delete)
+                [RenderBridgeUninstall]::DeleteImage($delete)
             } finally { $delete.Dispose() }
         } finally { $image.Dispose() }
-        [RenderBridgeUninstall]::Delete($directory)
+        [RenderBridgeUninstall]::DeleteEmptyStage($directory, $folder, $program)
     } finally { $directory.Dispose() }
 } catch {
     $message = "Check the temporary uninstaller files at $folder."

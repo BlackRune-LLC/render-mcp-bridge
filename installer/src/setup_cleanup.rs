@@ -3,16 +3,18 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::windows::fs::{OpenOptionsExt};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{GENERIC_READ, HANDLE};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, GENERIC_READ, HANDLE,
+};
 use windows::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, GetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, GetFileInformationByHandle,
 };
 
 use crate::{app_image, setup, startup, uninstall, update_handoff};
@@ -20,6 +22,11 @@ use crate::{app_image, setup, startup, uninstall, update_handoff};
 pub(crate) const FINISH: &str = "--finish-setup";
 const HANDOFF_ERROR: &str = "Could not verify the setup that just completed.";
 const READY: u8 = 1;
+const NOTICE_FILE: &str = "render-bridge-setup-cleanup.txt";
+const NOTICE_HEADER: &str = "Render Bridge setup cleanup v1\n";
+const NOTICE_LIMIT: u64 = 256 * 1024;
+const IMAGE_RELEASE_WAIT: Duration = Duration::from_secs(2);
+const IMAGE_RELEASE_POLL: Duration = Duration::from_millis(20);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Identity {
@@ -37,7 +44,10 @@ impl Identity {
             || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
             || !file.metadata()?.is_file()
         {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "expected one regular file link"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected one regular file link",
+            ));
         }
         Ok(Self {
             volume: info.dwVolumeSerialNumber,
@@ -58,7 +68,10 @@ impl Identity {
     }
 
     pub(crate) fn encode(&self) -> String {
-        format!("{:x}-{:x}-{:x}", self.volume, self.index_high, self.index_low)
+        format!(
+            "{:x}-{:x}-{:x}",
+            self.volume, self.index_high, self.index_low
+        )
     }
 }
 
@@ -71,10 +84,13 @@ pub(crate) struct SetupSource {
 impl SetupSource {
     pub(crate) fn capture() -> Result<Self, String> {
         let path = std::env::current_exe().map_err(|_| HANDOFF_ERROR)?;
-        let image = app_image::open_image(&path, FILE_SHARE_READ.0)
-            .map_err(|_| retained(&path))?;
+        let image = app_image::open_image(&path, FILE_SHARE_READ.0).map_err(|_| retained(&path))?;
         let identity = Identity::read(&image).map_err(|_| retained(&path))?;
-        Ok(Self { path, identity, _image: image })
+        Ok(Self {
+            path,
+            identity,
+            _image: image,
+        })
     }
 
     /// The installed child acknowledges the verified request before the source
@@ -86,7 +102,9 @@ impl SetupSource {
                 setup::quiet_command(app)
                     .current_dir(data)
                     .spawn()
-                    .map_err(|_| "Could not reopen Render Bridge. Open it from Windows Start.".to_owned())?;
+                    .map_err(|_| {
+                        "Could not reopen Render Bridge. Open it from Windows Start.".to_owned()
+                    })?;
             }
             return Ok(());
         }
@@ -120,7 +138,10 @@ impl SetupSource {
 /// A setup cleanup request is accepted only while the exact source process is
 /// alive and both copies contain the verified installed image.
 pub(crate) fn finish(args: impl Iterator<Item = OsString>) -> Result<Option<PathBuf>, String> {
-    let args: [OsString; 5] = args.collect::<Vec<_>>().try_into().map_err(|_| HANDOFF_ERROR)?;
+    let args: [OsString; 5] = args
+        .collect::<Vec<_>>()
+        .try_into()
+        .map_err(|_| HANDOFF_ERROR)?;
     let [data, pid, source, identity, action] = args;
     let data = PathBuf::from(data);
     let source = PathBuf::from(source);
@@ -139,20 +160,28 @@ pub(crate) fn finish(args: impl Iterator<Item = OsString>) -> Result<Option<Path
     let process = update_handoff::open_running_image(pid, &source)?;
     let held = app_image::open_image(&source, FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
         .map_err(|_| HANDOFF_ERROR)?;
-    if Identity::read(&held).ok().as_ref() != Some(&identity)
-        || !same_contents(&held, &current)
-    {
+    if Identity::read(&held).ok().as_ref() != Some(&identity) || !same_contents(&held, &current) {
         return Err(HANDOFF_ERROR.into());
     }
     let mut stdout = io::stdout().lock();
-    stdout.write_all(&[READY]).and_then(|()| stdout.flush()).map_err(|_| HANDOFF_ERROR)?;
+    stdout
+        .write_all(&[READY])
+        .and_then(|()| stdout.flush())
+        .map_err(|_| HANDOFF_ERROR)?;
     drop(stdout);
 
     let exited = process.wait();
     drop(process);
-    let cleanup = exited.and_then(|()| remove_exact(&source, &held).map_err(|error| error.to_string()));
+    let cleanup = exited.and_then(|()| {
+        retry_image_removal(|| remove_exact(&source, &held)).map_err(|error| error.to_string())
+    });
     if let Err(error) = cleanup {
-        show_warning(&format!("{} {error}", retained(&source)));
+        let message = format!("{} {error}", retained(&source));
+        let _ = writeln!(io::stderr().lock(), "{message}");
+        let recorded = record_notice(&data, &message).is_ok();
+        if !open || !recorded {
+            return Err(message);
+        }
     }
     drop(parents);
     Ok(open.then_some(data))
@@ -174,9 +203,75 @@ fn remove_exact(path: &Path, held: &File) -> io::Result<()> {
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)?;
     if Identity::read(&file)? != Identity::read(held)? {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "setup was replaced"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "setup was replaced",
+        ));
     }
-    startup::delete_by_handle(&file).map_err(io::Error::other)
+    mark_image_for_deletion(&file)
+}
+
+pub(crate) fn delete_staged_image(file: &File) -> io::Result<()> {
+    retry_image_removal(|| mark_image_for_deletion(file))
+}
+
+fn mark_image_for_deletion(file: &File) -> io::Result<()> {
+    startup::delete_by_handle(file).map_err(|error| {
+        for code in [
+            ERROR_ACCESS_DENIED,
+            ERROR_SHARING_VIOLATION,
+            ERROR_LOCK_VIOLATION,
+        ] {
+            if error.code() == code.to_hresult() {
+                return io::Error::from_raw_os_error(code.0 as i32);
+            }
+        }
+        io::Error::other(error)
+    })
+}
+
+fn retry_image_removal(mut remove: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    let deadline = Instant::now() + IMAGE_RELEASE_WAIT;
+    loop {
+        let result = remove();
+        if !result
+            .as_ref()
+            .err()
+            .is_some_and(|error| matches!(error.raw_os_error(), Some(5 | 32 | 33)))
+            || Instant::now() >= deadline
+        {
+            return result;
+        }
+        // A signalled process can still have an executable image section that
+        // Windows has not released. Retry the exact identity check and disposition.
+        std::thread::sleep(IMAGE_RELEASE_POLL);
+    }
+}
+
+pub(crate) fn read_notice(data: &Path) -> Option<String> {
+    let mut notice = String::new();
+    app_image::open_image(&data.join(NOTICE_FILE), FILE_SHARE_READ.0)
+        .ok()?
+        .take(NOTICE_LIMIT)
+        .read_to_string(&mut notice)
+        .ok()?;
+    notice.strip_prefix(NOTICE_HEADER).map(str::to_owned)
+}
+
+fn record_notice(data: &Path, message: &str) -> io::Result<()> {
+    let path = data.join(NOTICE_FILE);
+    let content = format!("{NOTICE_HEADER}{message}");
+    let mut staged = tempfile::NamedTempFile::new_in(data)?;
+    staged.write_all(content.as_bytes())?;
+    staged.as_file().sync_all()?;
+    if read_notice(data).is_some() {
+        staged.persist(&path).map_err(|error| error.error)?;
+    } else {
+        staged
+            .persist_noclobber(&path)
+            .map_err(|error| error.error)?;
+    }
+    Ok(())
 }
 
 fn retained(path: &Path) -> String {
@@ -204,7 +299,8 @@ mod tests {
         let replacement = root.path().join("Restore.exe");
         fs::write(&download, b"same image").unwrap();
         fs::write(&replacement, b"same image").unwrap();
-        let held = app_image::open_image(&download, FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0).unwrap();
+        let held =
+            app_image::open_image(&download, FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0).unwrap();
 
         assert!(remove_exact(&replacement, &held).is_err());
         assert!(replacement.exists());
@@ -221,7 +317,8 @@ mod tests {
         let alias = root.path().join("Other.exe");
         fs::write(&download, b"setup image").unwrap();
         fs::hard_link(&download, &alias).unwrap();
-        let held = app_image::open_image(&download, FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0).unwrap();
+        let held =
+            app_image::open_image(&download, FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0).unwrap();
         assert!(Identity::read(&held).is_err());
         assert!(remove_exact(&download, &held).is_err());
         assert!(download.exists());

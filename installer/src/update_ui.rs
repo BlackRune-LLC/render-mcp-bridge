@@ -250,6 +250,33 @@ fn start_installer(data: &Path, release: &Release, staging: StagedInstaller) -> 
     Ok(())
 }
 
+pub(crate) struct Completion {
+    pub(crate) download_removed: bool,
+    pub(crate) cleanup_warning: Option<String>,
+}
+
+impl Completion {
+    pub(crate) fn show(&self, ctx: &egui::Context) -> bool {
+        panel_modal(ctx, "render-bridge-update-complete")
+            .show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 48.0).clamp(120.0, 394.0));
+                utility_ui::heading(ui, UtilityIcon::Download, "Updated", None);
+                utility_ui::scroll_body(ui, "update-completion-body", |ui| {
+                    caption(ui, "✓ Settings, token and pipelines kept");
+                    if self.download_removed {
+                        caption(ui, "✓ Downloaded setup file removed");
+                    }
+                    if let Some(warning) = &self.cleanup_warning {
+                        status(ui, "Check the update files", warning, CAUTION);
+                    }
+                });
+                utility_ui::footer(ui);
+                primary(ui, "Open Render Bridge", true).clicked()
+            })
+            .inner
+    }
+}
+
 enum ApplyEvent {
     Progress(String),
     /// The installation folder after the update. A pre-0.3.0 default folder
@@ -376,7 +403,10 @@ impl eframe::App for ApplyWindow {
                         }
                         Err(error) => {
                             self.error = Some(match &self.target {
-                                Some((_, stage)) => format!("{error} The downloaded setup was kept at {}.", stage.display()),
+                                Some((_, stage)) => format!(
+                                    "{error} The downloaded setup was kept at {}.",
+                                    stage.display()
+                                ),
                                 None => error,
                             });
                         }

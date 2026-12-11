@@ -40,6 +40,8 @@ Check the compact panel on that Windows profile with the optional Gaming Mode sh
 10. Switch between Images mode, **Local LLM Mode**, and Gaming Mode and check `gpu_mode` in `server_status`. With Ollama or LM Studio holding a model, turn on **Unload local LLM models before each image job** and start a job. Separately, leave too little free VRAM and confirm the existing memory safety net unloads them and applies its fallback rule. Save a different RAM reserve through `set_memory_options`, restart the Bridge, and confirm the effective value and advisory estimates. For any real spill trial, compare the estimate with ComfyUI's measured memory use and the system RAM remaining during the workload.
 11. With an attached server registered in `attached-mcp.json` and **Start Render Bridge when I sign in** on, sign out and back in and confirm the app starts that server once, with no separate startup entry. Press **Start** or **Stop** while that start is still running and confirm the app says the server is busy.
 
+Run `python -B tools/test_windows_setup_cleanup.py <debug-build-path>` to exercise the actual cleanup helper on a private Windows desktop. This test holds the source executable's image open past process exit and checks both successful removal and the reported retained path.
+
 ### Test on a clean Windows PC
 
 Share the release installer and checksum with the tester. Ask them to confirm the SHA-256 before opening the file. Test a fresh profile and a separate profile with v0.1.0 installed so the upgrade can be verified independently.
