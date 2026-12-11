@@ -248,7 +248,7 @@ impl RunOptions {
         *self == Self::default()
     }
 
-    fn is_valid(self) -> bool {
+    pub(crate) fn is_valid(self) -> bool {
         self.fps.is_none_or(|fps| (1..=120).contains(&fps))
             && self.size.is_none_or(|size| (320..=832).contains(&size))
     }
@@ -476,6 +476,12 @@ fn valid_pipeline_name(name: &str) -> bool {
         )
 }
 
+pub(crate) fn check_name(name: &str) -> Result<(), String> {
+    valid_pipeline_name(name)
+        .then_some(())
+        .ok_or_else(|| "Choose a valid saved pipeline name.".into())
+}
+
 fn pipeline_path(data_dir: &Path, name: &str) -> Result<PathBuf, String> {
     if !valid_pipeline_name(name) {
         return Err(BAD_NAME.into());
@@ -539,7 +545,7 @@ fn read_saved(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn revision_of(bytes: &[u8]) -> [u8; 32] {
+pub(crate) fn revision_of(bytes: &[u8]) -> [u8; 32] {
     let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
     let mut revision = [0; 32];
     revision.copy_from_slice(digest.as_ref());

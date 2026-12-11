@@ -16,6 +16,7 @@ const MAX_RECEIPT_BYTES: usize = PREVIEW_SIZE * PREVIEW_SIZE * 8 + 4096;
 const PREVIEW_MODE: &str = "RENDER_BRIDGE_FIRST_RENDER_PREVIEW";
 
 type CheckedReceipt = Result<Option<egui::ColorImage>, &'static str>;
+type ReceiptData = Result<Option<String>, &'static str>;
 
 #[derive(Default)]
 pub(crate) struct FirstRender {
@@ -28,6 +29,76 @@ pub(crate) struct FirstRender {
 }
 
 impl FirstRender {
+    pub(crate) fn agent_challenge(
+        &mut self,
+        ctx: &egui::Context,
+        installed: &Installed,
+    ) -> Result<serde_json::Value, String> {
+        self.update_receipt(ctx, Some(installed));
+        if self.prefix.is_none() {
+            self.prefix = new_prefix();
+        }
+        let prefix = self
+            .prefix
+            .as_deref()
+            .ok_or("Could not create a first-render challenge.")?;
+        Ok(serde_json::json!({
+            "filename_prefix": prefix, "preset": "z_image_turbo", "width": 512, "height": 512,
+            "batch_size": 1, "transparent": false, "preview": false, "use_project_style": false
+        }))
+    }
+
+    pub(crate) fn agent_verify(
+        &mut self,
+        ctx: &egui::Context,
+        installed: Installed,
+        path: String,
+        reply: crate::host_control::Reply,
+    ) {
+        self.update_receipt(ctx, Some(&installed));
+        let Some(prefix) = self.prefix.clone() else {
+            reply.send(Err(
+                "Request the first-render challenge before verifying its receipt.".into(),
+            ));
+            return;
+        };
+        if self.worker.is_some() || !path.starts_with("/files/") || path.len() > MAX_LINK_BYTES {
+            reply.send(Err(
+                "Use the matching signed download path and query when verification is idle.".into(),
+            ));
+            return;
+        }
+        let Some(origin) = installed.mcp_url.strip_suffix("/mcp") else {
+            reply.send(Err("The active Bridge has no valid MCP endpoint.".into()));
+            return;
+        };
+        let link = format!("{origin}{path}");
+        let ctx = ctx.clone();
+        let (sender, receiver) = mpsc::channel();
+        match thread::Builder::new()
+            .name("verify-agent-first-render".into())
+            .spawn(move || {
+                let checked = check_receipt(&installed, &prefix, &link);
+                let _ = sender.send(
+                    checked
+                        .as_ref()
+                        .map(|data| receipt_preview(data.as_deref()))
+                        .map_err(|error| *error),
+                );
+                ctx.request_repaint();
+                reply.send(checked.and_then(|preview| {
+                    let preview = preview.ok_or("The signed PNG was verified, but its preview could not be read.")?;
+                    Ok(serde_json::json!({
+                        "verified": true, "preview_rgba": preview, "preview_width": PREVIEW_SIZE,
+                        "preview_height": PREVIEW_SIZE, "preview_encoding": "hex"
+                    }))
+                }).map_err(str::to_owned));
+            }) {
+            Ok(_) => self.worker = Some(receiver),
+            Err(_) => self.result = Some(Err("Could not start the PNG check.")),
+        }
+    }
+
     pub(crate) fn update_receipt(
         &mut self,
         ctx: &egui::Context,
@@ -220,6 +291,10 @@ fn test_prompt(mcp_url: &str, prefix: &str) -> String {
 }
 
 fn check_link(installed: &Installed, prefix: &str, link: &str) -> CheckedReceipt {
+    check_receipt(installed, prefix, link).map(|preview| receipt_preview(preview.as_deref()))
+}
+
+fn check_receipt(installed: &Installed, prefix: &str, link: &str) -> ReceiptData {
     let failed = "The PNG check could not finish. Reopen setup or paste the signed link again.";
     let mut child = setup::quiet_command(setup::venv_python(&installed.app_dir))
         .arg(installed.app_dir.join("verify_render_bridge.py"))
@@ -230,6 +305,7 @@ fn check_link(installed: &Installed, prefix: &str, link: &str) -> CheckedReceipt
         .current_dir(&installed.app_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|_| failed)?;
     // The signed link is a private one-file credential. Send it over stdin, keeping
@@ -260,7 +336,10 @@ fn check_link(installed: &Installed, prefix: &str, link: &str) -> CheckedReceipt
     }
     let answer: serde_json::Value = serde_json::from_slice(&stdout).map_err(|_| failed)?;
     match answer["first_render"].as_str() {
-        Some("ok") => Ok(receipt_preview(answer["preview_rgba"].as_str())),
+        Some("ok") => Ok(answer["preview_rgba"]
+            .as_str()
+            .filter(|preview| receipt_preview(Some(preview)).is_some())
+            .map(str::to_owned)),
         Some("wrong_link") => Err("Use the matching, unexpired PNG link from this setup test."),
         Some("download_failed") => Err(
             "Could not download the PNG. Check the server and paste a fresh link if it expired.",

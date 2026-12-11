@@ -5248,6 +5248,103 @@ async def _catalog_request(operation: str, **arguments: Any) -> dict[str, Any]:
     return await _app_json_request(b"C", operation, **arguments)
 
 
+async def _desktop_action(operation: str, **arguments: Any) -> dict[str, Any]:
+    encoded = json.dumps({"operation": operation, **arguments}, ensure_ascii=False).encode()
+    if len(encoded) > 2 * 1024 * 1024 + 8192:
+        raise ToolError("Desktop app request exceeds the size limit.")
+    return await _app_request(b"G", len(encoded).to_bytes(4, "big") + encoded, timeout=30)
+
+
+@mcp.tool(structured_output=False)
+async def copy_finished_assets(destination: Literal["library", "backup"]) -> dict[str, Any]:
+    """Copy finished output to the configured library or backup. Poll asset_copy_status."""
+    return await _desktop_action("copy_finished_assets", destination=destination)
+
+
+@mcp.tool(structured_output=False)
+async def asset_copy_status(copy_id: StrictInt) -> dict[str, Any]:
+    """Read progress and the result of an asset copy."""
+    return await _desktop_action("asset_copy_status", copy_id=copy_id)
+
+
+@mcp.tool(structured_output=False)
+async def pause_model_pack(transfer_id: StrictInt) -> dict[str, Any]:
+    """Pause an existing MCP download or repair and keep partial files."""
+    return await _desktop_action("pause_model_pack", transfer_id=transfer_id)
+
+
+@mcp.tool(structured_output=False)
+async def resume_model_pack(transfer_id: StrictInt) -> dict[str, Any]:
+    """Resume the same paused transfer after its worker has stopped."""
+    return await _desktop_action("resume_model_pack", transfer_id=transfer_id)
+
+
+@mcp.tool(structured_output=False)
+async def inspect_staged_node_pack() -> dict[str, Any]:
+    """Inspect the current pack staged in the desktop Nodes workspace."""
+    return await _desktop_action("inspect_staged_node_pack")
+
+
+@mcp.tool(structured_output=False)
+async def discard_staged_node_pack(stage_id: str) -> dict[str, Any]:
+    """Discard the same Bridge-owned stage returned by inspect_staged_node_pack."""
+    return await _desktop_action("discard_staged_node_pack", stage_id=stage_id)
+
+
+@mcp.tool(structured_output=False)
+async def open_pipeline(name: str) -> dict[str, Any]:
+    """Read the named pipeline graph and its revision for editing."""
+    return await _desktop_action("open_pipeline", name=name)
+
+
+@mcp.tool(structured_output=False)
+async def validate_pipeline_draft(workflow: dict[str, Any]) -> dict[str, Any]:
+    """Validate an API graph against the configured ComfyUI inventory."""
+    return await _desktop_action("validate_pipeline_draft", workflow=workflow)
+
+
+@mcp.tool(structured_output=False)
+async def save_pipeline(name: str, workflow: dict[str, Any], revision: str | None = None) -> dict[str, Any]:
+    """Save a validated graph. Omit revision to create a new name, or pass its revision to update."""
+    return await _desktop_action("save_pipeline", name=name, workflow=workflow, revision=revision)
+
+
+@mcp.tool(structured_output=False)
+async def validate_builtin_pipeline(variant: Literal["distilled", "full-quality"], options: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Validate typed Wan Animate 2 options and check installed dependencies."""
+    return await _desktop_action("validate_builtin_pipeline", variant=variant, options=options or {})
+
+
+@mcp.tool(structured_output=False)
+async def save_builtin_pipeline_revision(variant: Literal["distilled", "full-quality"], options: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Validate and save a ready Wan Animate 2 draft as a numbered revision."""
+    return await _desktop_action("save_builtin_pipeline_revision", variant=variant, options=options or {})
+
+
+@mcp.tool(structured_output=False)
+async def test_pipeline(name: str, revision: str) -> dict[str, Any]:
+    """Queue a guarded local test of an exact saved workflow revision."""
+    return await _desktop_action("test_pipeline", name=name, revision=revision)
+
+
+@mcp.tool(structured_output=False)
+async def pipeline_test_status(job_id: str) -> dict[str, Any]:
+    """Get the status and output identifiers of a Bridge pipeline test."""
+    return await _desktop_action("pipeline_test_status", job_id=job_id)
+
+
+@mcp.tool(structured_output=False)
+async def first_render_challenge() -> dict[str, Any]:
+    """Get the current Bridge setup challenge and required filename prefix."""
+    return await _desktop_action("first_render_challenge")
+
+
+@mcp.tool(structured_output=False)
+async def verify_first_render_receipt(signed_path: str) -> dict[str, Any]:
+    """Verify a signed PNG for the current challenge. Pass only the download path and query."""
+    return await _desktop_action("verify_first_render_receipt", signed_path=signed_path)
+
+
 async def _preferences_request(operation: str, **arguments: Any) -> dict[str, Any]:
     return await _app_json_request(b"P", operation, **arguments)
 

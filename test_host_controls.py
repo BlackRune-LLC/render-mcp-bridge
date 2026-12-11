@@ -16,6 +16,83 @@ import comfy_mcp_server as bridge
 
 
 class HostControlsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_desktop_action_tools_authenticate_and_forward(self):
+        calls = {
+            "copy_finished_assets": ({"destination": "library"}, {"destination": "elsewhere"}),
+            "asset_copy_status": ({"copy_id": 1}, {"copy_id": "bad"}),
+            "pause_model_pack": ({"transfer_id": 1}, {"transfer_id": "bad"}),
+            "resume_model_pack": ({"transfer_id": 1}, {"transfer_id": "bad"}),
+            "inspect_staged_node_pack": ({}, None),
+            "discard_staged_node_pack": ({"stage_id": "abc"}, {"stage_id": []}),
+            "open_pipeline": ({"name": "Fixture"}, {"name": []}),
+            "validate_pipeline_draft": ({"workflow": {}}, {"workflow": []}),
+            "save_pipeline": ({"name": "Fixture", "workflow": {}}, {"name": [], "workflow": {}}),
+            "validate_builtin_pipeline": ({"variant": "distilled"}, {"variant": "bad"}),
+            "save_builtin_pipeline_revision": ({"variant": "distilled"}, {"variant": "bad"}),
+            "test_pipeline": ({"name": "Fixture", "revision": "abc"}, {"revision": []}),
+            "pipeline_test_status": ({"job_id": "abc"}, {"job_id": []}),
+            "first_render_challenge": ({}, None),
+            "verify_first_render_receipt": ({"signed_path": "/files/fixture"}, {"signed_path": []}),
+        }
+        app = bridge.mcp.streamable_http_app(stateless_http=True, host="127.0.0.1")
+        auth = bridge.BearerAuth(app, "fixture-bearer")
+        key = b"g" * 32
+        seen = []
+
+        async def panel(reader, writer):
+            try:
+                nonce = bytes(range(16))
+                writer.write(nonce)
+                await writer.drain()
+                header = await reader.readexactly(33)
+                length = await reader.readexactly(4)
+                body = await reader.readexactly(int.from_bytes(length, "big"))
+                proof = hmac.digest(key, nonce + b"G" + length + body, "sha256")
+                if header != b"G" + proof:
+                    return
+                seen.append(json.loads(body))
+                writer.write(b'{"fixture":true}\n')
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        async with await asyncio.start_server(panel, "127.0.0.1", 0) as server, \
+                app.router.lifespan_context(app), httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=auth),
+            base_url="http://127.0.0.1:8189",
+            headers={"Accept": "application/json, text/event-stream"},
+        ) as client:
+            port = server.sockets[0].getsockname()[1]
+            self.enterContext(patch.dict(bridge.os.environ, {
+                "RENDER_BRIDGE_APP_CONTROL": f"{port}:{key.hex()}",
+            }))
+            async def call(name, arguments, token=None):
+                headers = {"Authorization": f"Bearer {token}"} if token else {}
+                return await client.post("/mcp", headers=headers, json={
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                })
+
+            for name, (good, bad) in calls.items():
+                with self.subTest(tool=name):
+                    for token in (None, "wrong"):
+                        self.assertEqual((await call(name, good, token)).status_code, 401)
+                    before = len(seen)
+                    if bad is not None:
+                        self.assertIn('"isError":true', (await call(name, bad, "fixture-bearer")).text)
+                    self.assertEqual(len(seen), before)
+                    response = await call(name, good, "fixture-bearer")
+                    message = next(line[6:] for line in response.text.splitlines() if line.startswith("data: "))
+                    result = json.loads(message)["result"]
+                    self.assertFalse(result["isError"], result)
+                    self.assertEqual(json.loads(result["content"][0]["text"]), {"fixture": True})
+                    self.assertEqual(len(seen), before + 1)
+                    request = seen[-1]
+                    self.assertEqual(request["operation"], name)
+                    for field, value in good.items():
+                        self.assertEqual(request[field], value)
+
     async def test_engine_demand_shares_wake_and_waits_for_readiness(self):
         checked = asyncio.Event()
         ready = asyncio.Event()
