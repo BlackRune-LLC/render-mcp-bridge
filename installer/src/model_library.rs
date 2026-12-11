@@ -62,6 +62,40 @@ pub fn inspect(url: &str) -> Result<Library, String> {
 }
 
 impl Library {
+    pub(crate) fn inventory_page(&self, offset: usize) -> Value {
+        const PAGE_SIZE: usize = 100;
+        let mut entries = self
+            .files
+            .iter()
+            .flat_map(|(category, names)| names.iter().map(move |name| (category, name)))
+            .skip(offset);
+        let mut models = Vec::new();
+        let mut folders = BTreeMap::new();
+        for (category, id) in entries.by_ref().take(PAGE_SIZE) {
+            let basename = id.rsplit(['/', '\\']).next();
+            let catalog_links: std::collections::BTreeSet<_> = crate::models::DOWNLOAD_PIPELINES
+                .iter()
+                .flat_map(|pack| pack.files)
+                .filter(|file| {
+                    model_category(file) == Some(category) && basename == Some(file.filename)
+                })
+                .map(|file| file.source)
+                .collect();
+            folders.entry(category).or_insert_with(|| {
+                self.category_paths(category)
+                    .map(|paths| paths.iter().take(16).collect::<Vec<_>>())
+            });
+            models.push(
+                serde_json::json!({"category": category, "id": id, "catalog_links": catalog_links}),
+            );
+        }
+        serde_json::json!({
+            "models": models,
+            "registered_folders": folders,
+            "next_offset": entries.next().and_then(|_| offset.checked_add(PAGE_SIZE)),
+        })
+    }
+
     pub(crate) fn require_registered_folders(&mut self) -> Result<(), String> {
         let paths = self
             .paths
@@ -445,6 +479,33 @@ mod tests {
 
     fn pack() -> &'static [ModelFile] {
         crate::models::STARTER_PIPELINES[0].files
+    }
+
+    #[test]
+    fn inventory_pages_keep_registered_folders_and_match_only_catalog_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = &pack()[0];
+        let category = model_category(file).unwrap().to_owned();
+        let first = format!("a/{}", file.filename);
+        let mut names = vec![first.clone()];
+        names.extend((0..100).map(|i| format!("custom-{i:03}.safetensors")));
+        let library = Library {
+            files: BTreeMap::from([(category.clone(), names)]),
+            paths: Some(BTreeMap::from([(
+                category.clone(),
+                vec![temp.path().to_path_buf()],
+            )])),
+        };
+        let page = library.inventory_page(0);
+        assert_eq!(page["models"].as_array().unwrap().len(), 100);
+        assert_eq!(page["models"][0]["id"], first);
+        assert_eq!(page["models"][0]["catalog_links"], json!([file.source]));
+        assert_eq!(page["registered_folders"][&category], json!([temp.path()]));
+        assert_eq!(page["next_offset"], 100);
+        let page = library.inventory_page(100);
+        assert_eq!(page["models"][0]["id"], "custom-099.safetensors");
+        assert_eq!(page["models"][0]["catalog_links"], json!([]));
+        assert!(page["next_offset"].is_null());
     }
 
     #[test]

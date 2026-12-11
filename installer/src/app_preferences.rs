@@ -6,11 +6,31 @@ use serde::{Deserialize, Serialize};
 pub(crate) enum Operation {
     GetAppDiagnostics {},
     GetAppearance {},
-    SetAppearance { theme: Theme },
+    SetAppearance {
+        theme: Theme,
+    },
     GetStartAtSignIn {},
-    SetStartAtSignIn { enabled: bool },
+    SetStartAtSignIn {
+        enabled: bool,
+    },
     CheckAppUpdate {},
     GetStorageFolders {},
+    CheckPrerequisites {},
+    GetServerOptions {},
+    GetNetworkState {
+        active_address: Option<std::net::Ipv4Addr>,
+        network_listening: bool,
+        public_urls_overridden: bool,
+    },
+    ExportSetupConfig {},
+    GetCustomTheme {},
+    ApplyCustomTheme {
+        theme: crate::theme::ThemePlugin,
+    },
+    ResetCustomTheme {},
+    InspectComfyQueue {
+        bridge_prompt_ids: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -45,7 +65,8 @@ impl From<Theme> for egui::ThemePreference {
 mod windows {
     use super::{Operation, Theme};
     use crate::{
-        Installer, asset_folders, diagnostics, host_control, jobs, model_library, setup, updates,
+        Installer, asset_folders, diagnostics, discovery, host_control, jobs, model_library,
+        server_lifecycle, server_options, setup, tailscale, theme, updates,
     };
     use eframe::egui;
     use serde_json::{Value, json};
@@ -93,6 +114,75 @@ mod windows {
                 }
                 Operation::GetStorageFolders {} => {
                     reply.send(storage_folders(&installed.data_dir, &settings))
+                }
+                Operation::CheckPrerequisites {} => {
+                    let python = self.selected_python.clone();
+                    self.run_app_check(reply, move || {
+                        Ok(prerequisites(&settings, python.as_deref()))
+                    });
+                }
+                Operation::GetServerOptions {} => reply.send(
+                    server_options::load(&installed.data_dir).map(|saved| json!({"saved": saved})),
+                ),
+                Operation::GetNetworkState {
+                    active_address,
+                    network_listening,
+                    public_urls_overridden,
+                } => self.run_app_check(reply, move || {
+                    let saved = server_options::load(&installed.data_dir)?;
+                    Ok(network_summary(
+                        &saved,
+                        active_address,
+                        network_listening,
+                        public_urls_overridden,
+                        server_options::local_private_addresses(),
+                        tailscale::status(),
+                    ))
+                }),
+                Operation::ExportSetupConfig {} => reply.send(Ok(json!({"settings": settings}))),
+                Operation::GetCustomTheme {} => reply.send(
+                    theme::load_plugin(Some(&installed.data_dir))
+                        .map(|theme| json!({"theme": theme})),
+                ),
+                Operation::ApplyCustomTheme { theme } => {
+                    let result = theme::save_plugin(Some(&installed.data_dir), &theme).map(|()| {
+                        theme::apply_plugin(ctx, Some(theme.clone()));
+                        if let Some(setting) = &mut self.startup_setting {
+                            setting.theme_editor = Default::default();
+                        }
+                        json!({"theme": theme})
+                    });
+                    reply.send(result);
+                }
+                Operation::ResetCustomTheme {} => {
+                    let result = theme::reset_plugin(Some(&installed.data_dir)).map(|()| {
+                        theme::apply_plugin(ctx, None);
+                        if let Some(setting) = &mut self.startup_setting {
+                            setting.theme_editor = Default::default();
+                        }
+                        json!({"theme": null})
+                    });
+                    reply.send(result);
+                }
+                Operation::InspectComfyQueue { bridge_prompt_ids } => {
+                    if bridge_prompt_ids.len() > 128
+                        || !bridge_prompt_ids.iter().all(|id| jobs::valid_prompt_id(id))
+                    {
+                        reply.send(Err("Invalid Bridge job identifiers.".into()));
+                        return;
+                    }
+                    let progress = self
+                        .controls
+                        .as_ref()
+                        .and_then(|controls| controls.queue.as_ref())
+                        .filter(|queue| queue.is_for(&settings.comfy_url))
+                        .and_then(|queue| queue.progress_reader());
+                    self.run_app_check(reply, move || {
+                        let queue = jobs::check_for_agent(&settings.comfy_url)?;
+                        Ok(queue_summary(queue, &bridge_prompt_ids, |id| {
+                            progress.as_ref().and_then(|read| read(id))
+                        }))
+                    });
                 }
                 Operation::GetAppearance {} => {
                     reply.send(Ok(json!({"theme": Theme::from(self.appearance)})))
@@ -148,6 +238,109 @@ mod windows {
         }
     }
 
+    fn prerequisites(settings: &setup::Settings, selected_python: Option<&Path>) -> Value {
+        use setup::PythonReadiness::*;
+        let (status, version) = match setup::check_python(selected_python) {
+            Ready { version, .. } => ("ready", Some(version)),
+            TooOld { version } => ("too_old", Some(version)),
+            MissingVenv { version } => ("missing_venv", Some(version)),
+            Missing => ("missing", None),
+            InvalidSelection => ("invalid_selection", None),
+        };
+        let detected: Vec<_> = discovery::discover(&settings.comfy_url)
+            .into_iter()
+            .map(|instance| {
+                let selected = instance.url == settings.comfy_url;
+                json!({
+                    "api_port": url::Url::parse(&instance.url).ok().and_then(|url| url.port_or_known_default()),
+                    "selected": selected,
+                    "conventional_folders": instance.root.is_some(),
+                    "configured_folders_match": selected.then(|| setup::verify_folders(settings, Some(&instance)).is_ok_and(|matches| matches)),
+                })
+            })
+            .collect();
+        let probe = setup::probe(settings);
+        let pairing = match &probe {
+            Ok(info) => match setup::verify_folders(settings, info.reported.as_ref()) {
+                Ok(true) => "verified",
+                Ok(false) => "unverified",
+                Err(_) => "mismatch",
+            },
+            Err(_) => "unverified",
+        };
+        json!({
+            "python": {"status": status, "version": version},
+            "winget_available": setup::winget_available(),
+            "detected_builds": detected,
+            "selected_build": {
+                "api_responding": probe.is_ok(),
+                "folder_pairing": pairing,
+                "app_launch_supported": server_lifecycle::comfy_command(settings).is_ok(),
+                "starter_models": probe.ok().map(|info| info.models.into_iter().map(|model|
+                    json!({"filename": model.filename, "available": model.available})
+                ).collect::<Vec<_>>()),
+            }
+        })
+    }
+
+    fn network_summary(
+        saved: &server_options::ServerOptions,
+        active_address: Option<std::net::Ipv4Addr>,
+        listening: bool,
+        public_urls_overridden: bool,
+        eligible: Vec<server_options::LocalAddress>,
+        tailscale: tailscale::Status,
+    ) -> Value {
+        let tailscale = match tailscale {
+            tailscale::Status::Missing => "missing",
+            tailscale::Status::NeedsLogin { .. } => "needs_login",
+            tailscale::Status::Stopped => "stopped",
+            tailscale::Status::Running { .. } => "running",
+            tailscale::Status::Unknown(_) => "unknown",
+        };
+        let address = active_address
+            .map(|address| address.to_string())
+            .filter(|address| server_options::private_network_address(address));
+        json!({
+            "saved_address": (!saved.network_address.is_empty()).then_some(&saved.network_address),
+            "effective": {
+                "configured_address": address,
+                "listening": address.is_some() && listening,
+                "public_urls_overridden": public_urls_overridden,
+            },
+            "eligible_addresses": eligible.into_iter().take(64).map(|entry| json!({
+                "address": entry.address, "tailscale": entry.tailscale
+            })).collect::<Vec<_>>(),
+            "tailscale": tailscale,
+        })
+    }
+
+    fn queue_summary(
+        queue: jobs::QueueStatus,
+        known: &[String],
+        progress: impl Fn(&str) -> Option<crate::job_progress::Progress>,
+    ) -> Value {
+        let rows = |ids: Vec<String>, running: bool| {
+            ids.into_iter()
+            .filter(|id| jobs::valid_prompt_id(id))
+            .map(|id| {
+                let sample = running.then(|| progress(&id)).flatten();
+                json!({
+                    "id": id,
+                    "source": if known.contains(&id) { "bridge" } else { "external_or_untracked" },
+                    "node_progress": sample.map(|sample| json!({"value": sample.value, "max": sample.max})),
+                })
+            }).collect::<Vec<_>>()
+        };
+        let running = rows(queue.running_ids, true);
+        let pending = rows(queue.pending_ids, false);
+        json!({
+            "running_count": queue.running, "pending_count": queue.queued,
+            "truncated": running.len() < queue.running || pending.len() < queue.queued,
+            "running": running, "pending": pending
+        })
+    }
+
     fn diagnostic_summary(queue: Result<jobs::QueueStatus, String>, logs_available: bool) -> Value {
         let queue = queue.ok();
         json!({
@@ -187,6 +380,66 @@ mod windows {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn network_summary_excludes_tailscale_sign_in_url_and_account_name() {
+            let saved = server_options::ServerOptions {
+                network_address: "192.168.1.12".into(),
+                ..Default::default()
+            };
+            let address = "100.64.1.2".parse().unwrap();
+            for status in [
+                tailscale::Status::NeedsLogin {
+                    auth_url: Some("https://example.test/auth/fixture-secret".into()),
+                },
+                tailscale::Status::Running {
+                    address: "100.64.1.2".into(),
+                    name: Some("fixture-secret".into()),
+                },
+                tailscale::Status::Unknown("fixture-secret".into()),
+            ] {
+                let result = network_summary(&saved, Some(address), false, true, vec![], status);
+                assert_eq!(result["saved_address"], "192.168.1.12");
+                assert_eq!(result["effective"]["configured_address"], "100.64.1.2");
+                assert_eq!(result["effective"]["listening"], false);
+                assert_eq!(result["effective"]["public_urls_overridden"], true);
+                assert!(!result.to_string().contains("fixture-secret"));
+            }
+        }
+
+        #[test]
+        fn queue_reports_only_valid_ids_and_progress_for_running_jobs() {
+            let snapshot = jobs::QueueStatus {
+                running: 2,
+                queued: 1,
+                running_ids: vec![
+                    "bridge-fixture".into(),
+                    "https://example.test/?token=fixture-secret".into(),
+                ],
+                pending_ids: vec!["another-job".into()],
+            };
+            let result = queue_summary(snapshot, &["bridge-fixture".into()], |_| {
+                Some(crate::job_progress::Progress {
+                    value: 1.0,
+                    max: 4.0,
+                })
+            });
+            assert_eq!(result["running_count"], 2);
+            assert_eq!(
+                result["running"],
+                json!([{
+                    "id": "bridge-fixture", "source": "bridge", "node_progress": {"value": 1.0, "max": 4.0}
+                }])
+            );
+            assert_eq!(
+                result["pending"],
+                json!([{
+                    "id": "another-job", "source": "external_or_untracked", "node_progress": null
+                }])
+            );
+            assert_eq!(result["truncated"], true);
+            assert!(!result.to_string().contains("fixture-secret"));
+        }
 
         #[test]
         fn diagnostics_allowlist_keeps_counts_and_drops_private_fields() {

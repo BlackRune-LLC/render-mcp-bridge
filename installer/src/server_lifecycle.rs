@@ -199,7 +199,7 @@ pub(crate) fn stop_if_idle(
     process.stop().map_err(|_| "Could not stop ComfyUI.".into())
 }
 
-fn comfy_command(settings: &Settings) -> Result<Command, String> {
+pub(crate) fn comfy_command(settings: &Settings) -> Result<Command, String> {
     const UNSUPPORTED: &str = "Render Bridge could not find a launchable ComfyUI checkout and Python environment. Start the selected build using its own launcher.";
     let root = Path::new(&settings.comfy_root);
     let script = root.join("main.py");

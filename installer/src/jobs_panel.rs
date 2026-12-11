@@ -126,6 +126,13 @@ impl QueueView {
     }
 
     #[cfg(windows)]
+    pub(crate) fn progress_reader(
+        &self,
+    ) -> Option<impl Fn(&str) -> Option<crate::job_progress::Progress> + Send + use<>> {
+        self.progress.as_ref().map(Observer::reader)
+    }
+
+    #[cfg(windows)]
     pub fn has_active_work(&self) -> bool {
         self.state.lock().is_ok_and(
             |state| matches!(state.snapshot.as_deref(), Some(Ok(queue)) if !queue.is_idle()),

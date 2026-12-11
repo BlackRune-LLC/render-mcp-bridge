@@ -45,9 +45,28 @@ pub fn check(url: &str) -> Result<QueueStatus, String> {
 }
 
 fn fetch_queue(agent: &ureq::Agent, origin: &str) -> Result<QueueStatus, String> {
+    fetch_queue_with_limit(agent, origin, VISIBLE_PENDING_JOBS)
+}
+
+#[cfg(windows)]
+pub(crate) fn check_for_agent(url: &str) -> Result<QueueStatus, String> {
+    let origin = validate_comfy_url(url)?;
+    let mut queue = fetch_queue_with_limit(&loopback_agent(Duration::from_secs(2)), &origin, 100)?;
+    queue.running_ids.truncate(100);
+    Ok(queue)
+}
+
+fn fetch_queue_with_limit(
+    agent: &ureq::Agent,
+    origin: &str,
+    pending_limit: usize,
+) -> Result<QueueStatus, String> {
     fetch_json(agent, origin, ACTIVE_JOBS)
-        .and_then(|response| from_jobs(&response))
-        .or_else(|| fetch_json(agent, origin, "/queue").and_then(|response| from_queue(&response)))
+        .and_then(|response| from_jobs(&response, pending_limit))
+        .or_else(|| {
+            fetch_json(agent, origin, "/queue")
+                .and_then(|response| from_queue(&response, pending_limit))
+        })
         .ok_or_else(|| CHECK_ERROR.into())
 }
 
@@ -104,7 +123,7 @@ pub fn valid_prompt_id(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-fn from_jobs(response: &Value) -> Option<QueueStatus> {
+fn from_jobs(response: &Value, pending_limit: usize) -> Option<QueueStatus> {
     let jobs = response.get("jobs")?.as_array()?;
     let pagination = response.get("pagination")?;
     // Both counts must describe the same snapshot. A partial page can omit a
@@ -134,6 +153,7 @@ fn from_jobs(response: &Value) -> Option<QueueStatus> {
                 push_pending_id(
                     &mut status.pending_ids,
                     job.get("id").and_then(Value::as_str),
+                    pending_limit,
                 );
             }
             _ => return None,
@@ -142,7 +162,7 @@ fn from_jobs(response: &Value) -> Option<QueueStatus> {
     Some(status)
 }
 
-fn from_queue(response: &Value) -> Option<QueueStatus> {
+fn from_queue(response: &Value, pending_limit: usize) -> Option<QueueStatus> {
     let running = response.get("queue_running")?.as_array()?;
     let pending = response.get("queue_pending")?.as_array()?;
     let mut running_ids = Vec::with_capacity(running.len());
@@ -153,7 +173,11 @@ fn from_queue(response: &Value) -> Option<QueueStatus> {
     let mut pending_ids = Vec::new();
     for item in pending {
         item.get(0)?.as_f64()?;
-        push_pending_id(&mut pending_ids, Some(item.get(1)?.as_str()?));
+        push_pending_id(
+            &mut pending_ids,
+            Some(item.get(1)?.as_str()?),
+            pending_limit,
+        );
     }
     Some(QueueStatus {
         running: running.len(),
@@ -163,9 +187,9 @@ fn from_queue(response: &Value) -> Option<QueueStatus> {
     })
 }
 
-fn push_pending_id(ids: &mut Vec<String>, id: Option<&str>) {
+fn push_pending_id(ids: &mut Vec<String>, id: Option<&str>, limit: usize) {
     if let Some(id) = id
-        && ids.len() < VISIBLE_PENDING_JOBS
+        && ids.len() < limit
         && valid_prompt_id(id)
         && !ids.iter().any(|entry| entry == id)
     {
@@ -278,12 +302,15 @@ mod tests {
     #[test]
     fn malformed_or_partial_snapshots_cannot_claim_idle() {
         assert!(
-            from_jobs(&json!({
-                "jobs": [], "pagination": {"offset": 0, "total": 1, "has_more": true},
-            }))
+            from_jobs(
+                &json!({
+                    "jobs": [], "pagination": {"offset": 0, "total": 1, "has_more": true},
+                }),
+                VISIBLE_PENDING_JOBS
+            )
             .is_none()
         );
-        assert!(from_queue(&json!({"queue_running":[]})).is_none());
+        assert!(from_queue(&json!({"queue_running":[]}), VISIBLE_PENDING_JOBS).is_none());
         with_fixture(
             &[
                 (ACTIVE_JOBS, "200 OK", r#"{"jobs":[]}"#),
@@ -299,10 +326,13 @@ mod tests {
 
     #[test]
     fn counts_legacy_entries_without_using_prompt_contents() {
-        let status = from_queue(&json!({
-            "queue_running": [[0, "running prompt", {"discarded": "workflow"}, {}, []]],
-            "queue_pending": [[1, "pending-prompt", {}, {}, []]]
-        }))
+        let status = from_queue(
+            &json!({
+                "queue_running": [[0, "running prompt", {"discarded": "workflow"}, {}, []]],
+                "queue_pending": [[1, "pending-prompt", {}, {}, []]]
+            }),
+            VISIBLE_PENDING_JOBS,
+        )
         .unwrap();
         assert_eq!(
             status,
@@ -317,16 +347,19 @@ mod tests {
 
     #[test]
     fn pending_rows_are_bounded_without_changing_queue_counts() {
-        let result = from_jobs(&json!({
-            "jobs": [
-                {"id":"not a job id", "status":"pending"},
-                {"id":"pending-a", "status":"pending"},
-                {"id":"pending-a", "status":"pending"},
-                {"id":"pending-b", "status":"pending"},
-                {"id":"pending-c", "status":"pending"},
-            ],
-            "pagination": {"offset":0,"total":5,"has_more":false},
-        }))
+        let result = from_jobs(
+            &json!({
+                "jobs": [
+                    {"id":"not a job id", "status":"pending"},
+                    {"id":"pending-a", "status":"pending"},
+                    {"id":"pending-a", "status":"pending"},
+                    {"id":"pending-b", "status":"pending"},
+                    {"id":"pending-c", "status":"pending"},
+                ],
+                "pagination": {"offset":0,"total":5,"has_more":false},
+            }),
+            VISIBLE_PENDING_JOBS,
+        )
         .unwrap();
         assert_eq!(result.queued, 5);
         assert_eq!(result.pending_ids, ["pending-a", "pending-b"]);

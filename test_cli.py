@@ -46,10 +46,13 @@ class CliTests(unittest.TestCase):
     def start_server(self, listener):
         app = bridge.mcp.streamable_http_app(stateless_http=True, host="127.0.0.1")
 
-        def desktop_reply(_action, body=b""):
+        def desktop_reply(_action, body=b"", **_options):
             if _action == b"S":
                 return {"comfyui": "starting"}
-            return {"fixture": json.loads(body[2:])}
+            request = json.loads(body[2:])
+            if "theme" in request and isinstance(request["theme"], dict):
+                request["theme"] = dict(sorted(request["theme"].items()))
+            return {"fixture": request}
 
         self.enterContext(patch.object(bridge, "_app_request", AsyncMock(side_effect=desktop_reply)))
         self.enterContext(patch.object(bridge, "comfy_up", AsyncMock(return_value=True)))
@@ -120,6 +123,18 @@ class CliTests(unittest.TestCase):
         for name, arguments in (
             ("get_appearance", {}),
             ("get_app_diagnostics", {}),
+            ("check_prerequisites", {}),
+            ("get_server_options", {}),
+            ("get_network_state", {}),
+            ("inspect_comfy_queue", {}),
+            ("list_installed_models", {"offset": 1}),
+            ("verify_model_pack", {"name": "Z-Image Turbo"}),
+            ("export_setup_config", {}),
+            ("get_custom_theme", {}),
+            ("apply_custom_theme", {"theme": {"version": 1, "name": "Fixture"}}),
+            ("import_custom_theme", {"theme": {"version": 1, "name": "Fixture"}}),
+            ("export_custom_theme", {}),
+            ("reset_custom_theme", {}),
             ("export_pipeline", {"name": "fixture workflow with \"quotes\""}),
         ):
             with self.subTest(name=name):
@@ -132,8 +147,10 @@ class CliTests(unittest.TestCase):
     def test_missing_and_wrong_token_fail_without_stdout(self):
         self.token_path.write_text("incorrect_" * 4, encoding="ascii")
         self.failure(self.cli("list"), "rejected the private token")
+        self.failure(self.cli("call", "reset_custom_theme"), "rejected the private token")
         self.token_path.unlink()
         self.failure(self.cli("list"), "missing or unreadable")
+        self.failure(self.cli("call", "export_setup_config"), "missing or unreadable")
         self.assertFalse(self.token_path.exists())
 
     def test_wake_waits_for_comfyui_through_the_authenticated_mcp_tool(self):
@@ -146,6 +163,8 @@ class CliTests(unittest.TestCase):
         self.failure(self.cli("call", "get_appearance", "[]"), "JSON object")
         self.failure(self.cli("describe", "missing_tool"), "No MCP tool")
         self.failure(self.cli("call", "missing_tool"), "reported an error")
+        self.failure(self.cli("call", "list_installed_models", '{"offset":-1}'), "reported an error")
+        self.failure(self.cli("call", "import_custom_theme", '{"theme":"../theme.json"}'), "reported an error")
 
     @unittest.skipUnless(os.name == "nt", "Windows shell capture")
     def test_windows_shells_capture_json_and_exit_code(self):

@@ -89,7 +89,16 @@ impl Observer {
     }
 
     pub fn latest_for(&self, prompt_id: &str) -> Option<Progress> {
-        self.latest
+        Self::sample(&self.latest, prompt_id)
+    }
+
+    pub fn reader(&self) -> impl Fn(&str) -> Option<Progress> + Send + use<> {
+        let latest = self.latest.clone();
+        move |id| Self::sample(&latest, id)
+    }
+
+    fn sample(latest: &Mutex<Option<NodeProgress>>, prompt_id: &str) -> Option<Progress> {
+        latest
             .lock()
             .ok()?
             .as_ref()

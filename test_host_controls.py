@@ -242,6 +242,24 @@ class HostControlsTests(unittest.IsolatedAsyncioTestCase):
                         await tool()
                 app.assert_not_awaited()
 
+    async def test_readiness_and_inventory_tools_do_not_wake_comfyui(self):
+        with patch.object(bridge, "ensure_comfy", AsyncMock()) as wake, \
+                patch.object(bridge, "_app_request", AsyncMock(return_value={})) as panel, \
+                patch.object(bridge, "NETWORK_ADDRESS", "100.64.1.2"), \
+                patch.dict(bridge.os.environ, {"PUBLIC_URLS": "network=https://fixture-secret.invalid"}):
+            await bridge.check_prerequisites()
+            await bridge.get_network_state()
+            await bridge.inspect_comfy_queue()
+            await bridge.list_installed_models()
+            await bridge.verify_model_pack("Z-Image Turbo")
+            wake.assert_not_awaited()
+            action, body = panel.await_args_list[1].args
+            self.assertEqual(action, b"P")
+            self.assertEqual(json.loads(body[2:]), {
+                "operation": "get_network_state", "active_address": "100.64.1.2",
+                "network_listening": False, "public_urls_overridden": True,
+            })
+
     async def test_authenticated_mcp_dispatch_checks_inflight_requests(self):
         app = bridge.mcp.streamable_http_app(stateless_http=True, host="127.0.0.1")
         release = asyncio.Event()
