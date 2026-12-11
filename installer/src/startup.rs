@@ -45,6 +45,15 @@ pub(crate) fn matches_existing_link(
         .map_err(|_| "An existing Render Bridge app-menu shortcut could not be verified. Your shortcut was kept.".into())
 }
 
+pub(crate) fn open_owned_link_for_move(
+    path: &Path,
+    executable: &Path,
+    arguments: &[OsString],
+) -> Result<Option<File>, String> {
+    owned_entry(path, executable, arguments, true)
+        .map_err(|_| format!("Could not verify the shortcut at {}.", path.display()))
+}
+
 pub(crate) fn remove_matching_link(
     path: &Path,
     executable: &Path,
@@ -136,7 +145,7 @@ fn owned_entry(
     let mut file = match OpenOptions::new()
         .read(true)
         .access_mode(access)
-        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+        .share_mode(FILE_SHARE_READ.0 | if for_removal { 0 } else { FILE_SHARE_DELETE.0 })
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(path)
     {
@@ -170,15 +179,11 @@ fn matches_link(
     };
     // Check the path itself, so an unrelated link to another copy or alias is
     // never claimed. Windows Shell Link can normalize the casing of its path.
-    let target = target.to_str();
-    let executable = executable.to_str();
-    let same_target = matches!((target, executable), (Some(target), Some(executable))
-        if target.replace('/', "\\").eq_ignore_ascii_case(&executable.replace('/', "\\")));
-    Ok(same_target && arguments.as_deref() == Some(expected_args))
+    Ok(same_program(&target, executable) && arguments.as_deref() == Some(expected_args))
 }
 
 /// A shortcut's stored target and its parsed arguments.
-type LinkContents = (PathBuf, Option<Vec<OsString>>);
+pub(crate) type LinkContents = (PathBuf, Option<Vec<OsString>>);
 
 /// The stored target and parsed arguments of a shortcut's bytes.
 fn read_link(data: &[u8]) -> Result<Option<LinkContents>, String> {
@@ -205,6 +210,71 @@ fn read_link(data: &[u8]) -> Result<Option<LinkContents>, String> {
         PathBuf::from(decode_field(&target)),
         parse_arguments(&decode_field(&arguments)),
     )))
+}
+
+pub(crate) fn targets_program(path: &Path, executable: &Path) -> bool {
+    let Some((target, _)) = link_contents(path) else {
+        return false;
+    };
+    same_program(&target, executable)
+}
+
+/// What a file in a shortcut folder holds, read without following or running it.
+pub(crate) enum Entry {
+    Missing,
+    Link(LinkContents),
+    /// A file that is not a readable shell link, or not a regular file.
+    Other,
+}
+
+impl Entry {
+    pub(crate) fn is(&self, executable: &Path, arguments: &[OsString]) -> bool {
+        matches!(self, Self::Link((target, parsed))
+            if same_program(target, executable) && parsed.as_deref() == Some(arguments))
+    }
+
+    pub(crate) fn targets(&self, executable: &Path) -> bool {
+        matches!(self, Self::Link((target, _)) if same_program(target, executable))
+    }
+}
+
+/// Read the shortcut at `path`. A file that cannot be opened or read is an
+/// error, never a missing or unrelated entry, so a caller cannot mistake a
+/// locked shortcut for one that does not point at a program.
+pub(crate) fn read_entry(path: &Path) -> Result<Entry, String> {
+    let unreadable = || format!("Could not read the shortcut at {}.", path.display());
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Entry::Missing),
+        Err(_) => return Err(unreadable()),
+    };
+    let metadata = file.metadata().map_err(|_| unreadable())?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Ok(Entry::Other);
+    }
+    let mut data = Vec::new();
+    (&mut file)
+        .take(MAX_LINK_BYTES + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| unreadable())?;
+    if data.len() as u64 > MAX_LINK_BYTES {
+        return Ok(Entry::Other);
+    }
+    match read_link(&data) {
+        Ok(Some(contents)) => Ok(Entry::Link(contents)),
+        Ok(None) => Ok(Entry::Other),
+        Err(_) => Err(unreadable()),
+    }
+}
+
+pub(crate) fn same_program(target: &Path, executable: &Path) -> bool {
+    matches!((target.to_str(), executable.to_str()), (Some(target), Some(executable))
+        if target.replace('/', "\\").eq_ignore_ascii_case(&executable.replace('/', "\\")))
 }
 
 /// Whether the shortcut at `path` starts a program in `folder` or passes a
@@ -270,6 +340,16 @@ pub(crate) fn linked_installation(path: &Path) -> Option<PathBuf> {
         return None;
     }
     let arguments = arguments?;
+    if let [flag, root] = arguments.as_slice()
+        && flag == "--start-attached-if-enabled"
+    {
+        let folder = PathBuf::from(root);
+        let monitor = crate::shortcuts::existing_monitor_executable(&folder).ok()?;
+        return matches_existing_link(path, &monitor, &arguments)
+            .ok()
+            .filter(|matches| *matches)
+            .map(|_| folder);
+    }
     let position = arguments
         .iter()
         .position(|argument| argument == "--data-dir")?;

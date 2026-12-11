@@ -69,8 +69,17 @@ impl UpdateRequest {
     }
 
     pub fn wait_for_previous(&self) -> Result<(), String> {
-        let previous = installed_or_legacy_app(&self.data_dir)?;
-        wait_for_image(self.previous_pid, &previous, PROCESS_WAIT_MS)
+        let images: Vec<_> = [
+            crate::app_image::installed(&self.data_dir).ok(),
+            crate::shortcuts::existing_monitor_executable(&self.data_dir).ok(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if images.is_empty() {
+            return Err(INVALID.into());
+        }
+        wait_for_images(self.previous_pid, &images, PROCESS_WAIT_MS)
     }
 }
 
@@ -128,7 +137,10 @@ impl FinishRequest {
             )
         })
         .err();
+        let (start_entry, monitor_removed) = crate::windows_migration::completion(&self.data_dir);
         crate::update_ui::Completion {
+            start_entry,
+            monitor_removed,
             download_removed: matches!(executable.try_exists(), Ok(false)),
             cleanup_warning,
         }
@@ -141,12 +153,9 @@ pub fn is_installed_monitor(data: &Path) -> bool {
     })
 }
 
-pub fn replace_monitor(installed: &Installed) -> Result<(), String> {
+pub fn replace_monitor(installed: &Installed) -> Result<Vec<String>, String> {
     let executable = install_current_app(&installed.data_dir)?;
-    // The Installed apps entry only adds a way to uninstall. A failure to
-    // record it must not undo a verified installation.
-    let _ = crate::app_registration::register(&installed.data_dir, &executable);
-    Ok(())
+    crate::windows_migration::apply(installed, &executable)
 }
 
 pub fn launch_installed_monitor(data: &Path, cleanup_stage: &Path) -> Result<(), String> {
@@ -331,6 +340,10 @@ impl Drop for Process {
 }
 
 fn wait_for_image(pid: u32, expected: &Path, wait_ms: u32) -> Result<(), String> {
+    wait_for_images(pid, &[expected.to_path_buf()], wait_ms)
+}
+
+fn wait_for_images(pid: u32, expected: &[PathBuf], wait_ms: u32) -> Result<(), String> {
     let process = match open_process(pid) {
         Ok(process) => process,
         Err(error) if error.code() == ERROR_INVALID_PARAMETER.to_hresult() => return Ok(()),
@@ -339,7 +352,7 @@ fn wait_for_image(pid: u32, expected: &Path, wait_ms: u32) -> Result<(), String>
     if process.exited() {
         return Ok(());
     }
-    let matches = process.image_matches(expected);
+    let matches = expected.iter().any(|image| process.image_matches(image));
     if process.exited() {
         return Ok(());
     }

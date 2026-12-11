@@ -211,7 +211,7 @@ pub(crate) fn belongs_to(data: &Path, executable: &Path) -> bool {
 
 // The source handle holds DELETE access and denies delete/write sharing.
 // Windows moves this specific opened file and only into an unoccupied name.
-fn rename_without_replacing(file: &File, path: &Path) -> io::Result<()> {
+pub(crate) fn rename_without_replacing(file: &File, path: &Path) -> io::Result<()> {
     let name: Vec<u16> = path.as_os_str().encode_wide().collect();
     let offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
     let length = std::mem::size_of_val(name.as_slice());

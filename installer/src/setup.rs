@@ -280,10 +280,18 @@ pub(crate) fn relocate_legacy_install(data: &Path, mut report: impl FnMut(&str))
     // Only an app that was already listed understands --uninstall: one from
     // before 0.3.0 stays unlisted until the update installs the new app.
     let monitor = crate::shortcuts::monitor_executable(&current);
-    if crate::app_registration::is_registered(&legacy) && monitor.is_file() {
-        let _ = crate::app_registration::register(&current, &monitor);
+    if crate::app_registration::is_registered(&legacy)
+        && monitor.is_file()
+        && let Err(error) = crate::app_registration::register(&current, &monitor)
+    {
+        report(&error);
     }
-    let _ = crate::app_registration::unregister(&legacy);
+    // The old folder has moved, so an entry for it would name a missing
+    // program. Without the new entry the app is unlisted until setup or the
+    // update registers it.
+    if let Err(error) = crate::app_registration::unregister(&legacy) {
+        report(&error);
+    }
     current
 }
 
@@ -1237,7 +1245,8 @@ pub(crate) fn mcp_token_path(data_dir: &Path) -> Result<PathBuf, String> {
             // A relative override used to resolve inside the legacy app.
             data_dir.join("app").join(path)
         };
-        resolve_path(&path).map_err(|_| "The configured MCP token path could not be resolved.".into())
+        resolve_path(&path)
+            .map_err(|_| "The configured MCP token path could not be resolved.".into())
     } else {
         Ok(data_dir.join("token.txt"))
     }
@@ -1639,9 +1648,14 @@ pub fn install(
         }
         save_mcp_port(&data_dir, port)?;
         #[cfg(windows)]
-        activate_windows_runtime(&data_dir, staging, &settings, || {
-            crate::update_handoff::replace_monitor(&installed)
-        })?;
+        {
+            let mut migration_warnings = Vec::new();
+            activate_windows_runtime(&data_dir, staging, &settings, || {
+                migration_warnings = crate::update_handoff::replace_monitor(&installed)?;
+                Ok(())
+            })?;
+            installed.warnings.extend(migration_warnings);
+        }
         #[cfg(not(windows))]
         activate_runtime(&data_dir, staging, &settings)
             .map_err(|_| "Could not activate the verified runtime. Retry setup.")?;
@@ -1744,6 +1758,9 @@ pub fn upgrade_existing(
 
 #[cfg(all(test, windows))]
 mod upgrade_fixtures;
+
+#[cfg(all(test, windows))]
+mod migration_faults;
 
 #[cfg(test)]
 mod tests {
