@@ -690,6 +690,48 @@ fn remaining_links_in_subfolders_and_taskbar_pins_defer_retirement() {
     assert!(fixture.monitor.exists());
     drop(locked);
 
+    // A shortcut file that is not a plain shell link might still start it:
+    // one that does not parse, one too large to be a link, and, where this
+    // account may create symbolic links, a linked shortcut and a linked
+    // Programs folder holding one. Each is checked alone, since the first
+    // one found defers retirement.
+    let defers = |path: &Path| {
+        let warnings = fixture.migrate(&app, false, || Ok(())).unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains(path.to_str().unwrap())),
+            "{}: {warnings:?}",
+            path.display()
+        );
+        assert!(fixture.monitor.exists(), "{}", path.display());
+    };
+    let corrupt = fixture.link_path("Desktop", "Corrupt.lnk");
+    fs::write(&corrupt, b"not a shell link").unwrap();
+    defers(&corrupt);
+    fs::remove_file(&corrupt).unwrap();
+    let oversized = fixture.link_path("Startup", "Oversized.lnk");
+    fs::write(&oversized, vec![0; 256 * 1024]).unwrap();
+    defers(&oversized);
+    fs::remove_file(&oversized).unwrap();
+    let elsewhere = fixture.link_path("Elsewhere", "Render Bridge.lnk");
+    fixture.write_link(&elsewhere, &fixture.open_args());
+    let linked = fixture.link_path("Desktop", "Linked.lnk");
+    match std::os::windows::fs::symlink_file(&elsewhere, &linked) {
+        Ok(()) => {
+            defers(&linked);
+            fs::remove_file(&linked).unwrap();
+            let folder = fixture
+                .link_path("Programs", "placeholder")
+                .with_file_name("Linked folder");
+            std::os::windows::fs::symlink_dir(elsewhere.parent().unwrap(), &folder).unwrap();
+            defers(&folder);
+            fs::remove_dir(&folder).unwrap();
+        }
+        Err(error) => eprintln!("Skipped the linked shortcut cases: {error}"),
+    }
+    assert!(elsewhere.exists());
+
     assert!(fixture.migrate(&app, false, || Ok(())).unwrap().is_empty());
     assert!(!fixture.monitor.exists());
     assert!(unrelated.exists());

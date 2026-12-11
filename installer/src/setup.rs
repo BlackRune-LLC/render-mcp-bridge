@@ -280,15 +280,17 @@ pub(crate) fn relocate_legacy_install(data: &Path, mut report: impl FnMut(&str))
     // Only an app that was already listed understands --uninstall: one from
     // before 0.3.0 stays unlisted until the update installs the new app.
     let monitor = crate::shortcuts::monitor_executable(&current);
-    if crate::app_registration::is_registered(&legacy) && monitor.is_file() {
-        match crate::app_registration::register(&current, &monitor) {
-            Ok(()) => {
-                if let Err(error) = crate::app_registration::unregister(&legacy) {
-                    report(&error);
-                }
-            }
-            Err(error) => report(&error),
-        }
+    if crate::app_registration::is_registered(&legacy)
+        && monitor.is_file()
+        && let Err(error) = crate::app_registration::register(&current, &monitor)
+    {
+        report(&error);
+    }
+    // The old folder has moved, so an entry for it would name a missing
+    // program. Without the new entry the app is unlisted until setup or the
+    // update registers it.
+    if let Err(error) = crate::app_registration::unregister(&legacy) {
+        report(&error);
     }
     current
 }

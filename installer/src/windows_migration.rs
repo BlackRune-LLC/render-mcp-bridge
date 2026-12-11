@@ -13,15 +13,16 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStringExt;
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{ERROR_DIR_NOT_EMPTY, GENERIC_READ, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
-    GETFINALPATHNAMEBYHANDLE_FLAGS, GetFinalPathNameByHandleW,
+    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, GETFINALPATHNAMEBYHANDLE_FLAGS,
+    GetFinalPathNameByHandleW,
 };
 
 use crate::startup::{self, Entry};
@@ -927,8 +928,9 @@ fn after_commit(
     warnings
 }
 
-/// A shortcut that still starts the old executable. One that cannot be read
-/// is an error, so the caller keeps the executable.
+/// A shortcut that still starts the old executable. One that cannot be read,
+/// or that is not a plain shell link file, is an error, so the caller keeps
+/// the executable: it might still start it.
 fn remaining_link(shell: &ShellFolders, legacy: &Path) -> Result<Option<PathBuf>, String> {
     let mut folders = vec![
         (shell.programs.as_path(), PROGRAMS_DEPTH),
@@ -950,12 +952,23 @@ fn link_in(folder: &Path, depth: usize, legacy: &Path) -> Result<Option<PathBuf>
     for entry in fs::read_dir(folder).map_err(|_| unreadable())? {
         let entry = entry.map_err(|_| unreadable())?;
         let path = entry.path();
-        let kind = entry.file_type().map_err(|_| unreadable())?;
-        // A junction or link to a folder reports neither a folder nor a file.
-        if kind.is_dir() {
-            if depth > 0
-                && let Some(link) = link_in(&path, depth - 1, legacy)?
-            {
+        // The entry itself, without following a link or junction.
+        let attributes = entry
+            .metadata()
+            .map_err(|_| unreadable())?
+            .file_attributes();
+        if attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 {
+            if depth == 0 {
+                continue;
+            }
+            // A linked folder's shortcuts cannot be checked without following it.
+            if attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                return Err(format!(
+                    "Could not check the shortcuts in {}.",
+                    path.display()
+                ));
+            }
+            if let Some(link) = link_in(&path, depth - 1, legacy)? {
                 return Ok(Some(link));
             }
             continue;
@@ -967,8 +980,19 @@ fn link_in(folder: &Path, depth: usize, legacy: &Path) -> Result<Option<PathBuf>
             continue;
         }
         fault("read a remaining shortcut")?;
-        if startup::read_entry(&path)?.targets(legacy) {
-            return Ok(Some(path));
+        match startup::read_entry(&path)? {
+            Entry::Link(contents) if startup::same_program(&contents.0, legacy) => {
+                return Ok(Some(path));
+            }
+            Entry::Link(_) | Entry::Missing => {}
+            // A linked, oversized or unparsable shortcut file, such as one a
+            // cloud folder has not downloaded, might still start it.
+            Entry::Other => {
+                return Err(format!(
+                    "Could not read the shortcut at {}.",
+                    path.display()
+                ));
+            }
         }
     }
     Ok(None)
