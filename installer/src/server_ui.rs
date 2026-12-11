@@ -123,7 +123,10 @@ impl ServerEditor {
 
     /// The options as typed, or why they cannot be saved.
     pub(crate) fn edited(&self) -> Result<ServerOptions, String> {
-        let mut options = ServerOptions::default();
+        let mut options = ServerOptions {
+            idle_stop_min: self.options.idle_stop_min,
+            ..ServerOptions::default()
+        };
         for (index, (name, ..)) in LIMITS.iter().enumerate() {
             let text = self.numbers[index].trim();
             if text.is_empty() {

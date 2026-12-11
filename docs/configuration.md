@@ -93,4 +93,10 @@ Set other environment variables on the render host before starting Render Bridge
 
 On Windows, **Settings → Server** saves the network address, the idle unload, job time, queue wait, upload size, and download link options, the memory safety net, and the local LLM unload in the installation's `server.json`. The server reads that file at every start, from the app or the terminal command setup shows. A limit variable from the table, or `PUBLIC_URLS`, set in the environment that starts it still wins over the file; Settings → Server says so when one of them is set in your Windows environment. The app's launches and the terminal command clear `MCP_HOST` and `MCP_ALLOW_REMOTE`, so `server.json` decides where the server listens. Fields left empty use the defaults above. A `server.json` with an unknown setting, a value out of range, or a network address that is not a private IPv4 address stops the server with a message saying which.
 
-Use `server_status` after a restart to check the backend, queue, and idle timeout. Verify a remote connection on the device where the client runs. [Remote connections](connections.md#connect-from-another-device)
+Use `server_status` after a restart to check the backend, queue, and idle unload timeout. Verify a remote connection on the device where the client runs. [Remote connections](connections.md#connect-from-another-device)
+
+### Managed engine idle timeout
+
+Add `"idle_stop_min": 10` to the installation's `server.json` to set how long the desktop app keeps its ComfyUI process running without work. The default is 10 minutes. Values from 0 to 1440 are valid, and 0 disables automatic stop. The app reads the setting when it launches or recovers the engine. It preserves the value when you save other server options.
+
+The timeout starts when the desktop app verifies that ComfyUI's queue and the Bridge are idle. It restarts when work appears or queue verification fails. This timeout controls the engine process and is separate from `idle_unload_min`, which controls cached models. A build you started from its own launcher continues running. The app also keeps its engine running for a separately launched Bridge, since that Bridge cannot wake it.

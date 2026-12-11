@@ -32,6 +32,9 @@ pub(crate) fn is_memory_option(name: &str) -> bool {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ServerOptions {
+    /// Desktop-only timeout, configured in server.json.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_stop_min: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_unload_min: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,6 +91,12 @@ impl ServerOptions {
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
+        if self
+            .idle_stop_min
+            .is_some_and(|value| !(0.0..=1440.0).contains(&value))
+        {
+            return Err("idle_stop_min must be a number from 0 to 1440.".into());
+        }
         for (name, _, _, low, high) in LIMITS {
             if let Some(value) = self.value(name)
                 && !(value.is_finite() && (low..=high).contains(&value))

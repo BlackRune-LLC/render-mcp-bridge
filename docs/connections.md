@@ -38,6 +38,7 @@ executable and capture its output.
 $tools = & $bridge cli list | ConvertFrom-Json
 $tool = & $bridge cli describe server_status | ConvertFrom-Json
 $status = & $bridge cli call server_status | ConvertFrom-Json
+$awake = & $bridge cli wake | ConvertFrom-Json
 $pipeline = '{"name":"My workflow"}' | & $bridge cli call export_pipeline --stdin | ConvertFrom-Json
 ```
 
@@ -282,11 +283,13 @@ These tools use the same bearer-authenticated `/mcp` endpoint as the render tool
 | --- | --- |
 | `get_gpu_mode` | Read `images`, `local-llm`, or `gaming`. |
 | `set_gpu_mode(mode)` | Use the same state as the app's mode switches. Local LLM and Gaming modes pause new image work and let running and queued ComfyUI work finish before models unload. Images mode allows new renders and asks configured local LLM servers to unload if that option is enabled. |
-| `start_comfyui` | Launch the saved local build and return `starting`, or return `already_running` if its configured port is occupied. Use `server_status` to confirm readiness after launch. |
+| `start_comfyui` | Wait for the configured engine API. Returns `running` after a successful launch or `already_running` when the engine is already available. The local `cli wake` command calls this tool. |
 | `stop_comfyui` | Stop ComfyUI if the app owns it and both the Bridge and ComfyUI are idle. An already stopped build returns `stopped`. |
 | `restart_comfyui` | Apply the stop safeguards, then launch the saved build. An already stopped build can be launched directly. |
 
 Start, stop and restart require a Bridge launched by the desktop app. A terminal or attached Bridge can read and set its own GPU mode. Use the original launcher for an externally started ComfyUI. Stop and restart refuse while a queue check is unavailable or work is active. Direct clients of ComfyUI can submit independently of Render Bridge, so coordinate with anyone using ComfyUI directly before changing its lifecycle.
+
+With the desktop app and its Bridge running, a render job or tool that needs ComfyUI wakes an idle engine automatically. `server_status` returns `comfyui_state` set to `"idle_stopped"` after an automatic stop, so checking status leaves it asleep. Switch to Images mode before requesting a wake.
 
 ## Desktop catalog tools
 

@@ -130,6 +130,13 @@ class SignedDownloadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(messages[0]["status"], 403)
         self.assertTrue(all(kind == "downstream" for kind, _ in events))
 
+    async def test_valid_download_does_not_enter_during_a_stop_or_restart(self):
+        events = []
+        async with bridge._host_lifecycle_lock:
+            messages = await self.download(FixtureStream(events, [b"fixture"]))
+        self.assertEqual(messages[0]["status"], 503)
+        self.assertTrue(all(kind == "downstream" for kind, _ in events))
+
     async def test_missing_file_closes_upstream_without_reading_error_body(self):
         events = []
         messages = await self.download(FixtureStream(events, [b"unused upstream error"]), status=404)

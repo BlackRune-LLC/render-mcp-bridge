@@ -22,6 +22,7 @@ import random
 import re
 import secrets
 import socket
+import subprocess
 import shutil
 import stat
 import time
@@ -61,6 +62,7 @@ SERVER_OPTIONS_FILE = DATA_DIR / "server.json"
 # Options the desktop app saves for its server: name -> (variable, default, minimum, maximum).
 # A variable set in the environment that starts the server wins over the file.
 SERVER_OPTION_LIMITS = {
+    "idle_stop_min": ("", 10, 0, 1440),
     "idle_unload_min": ("IDLE_UNLOAD_MIN", 10, 0, 1440),
     "job_timeout_min": ("JOB_TIMEOUT_MIN", 15, 1, 1440),
     "queue_wait_max_min": ("QUEUE_WAIT_MAX_MIN", 240, 1, 10080),
@@ -557,6 +559,8 @@ _state: dict[str, Any] = {
 # Background job tasks and full results live in memory. A private journal retains status and file references.
 _jobs: dict[str, dict[str, Any]] = {}
 _current_job: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("current_job", default=None)
+_wake_task: asyncio.Task[str] | None = None
+_active_downloads = 0
 JOB_RETENTION_S = 24 * 3600
 JOB_HISTORY_LIMIT = 256
 JOB_OUTPUT_LIMIT = 512
@@ -625,6 +629,9 @@ async def ensure_comfy() -> None:
     """Wait for a reachable ComfyUI backend while gaming mode is off."""
     if PAUSE_FLAG.exists():
         raise ToolError(paused_message())
+    if os.environ.get("RENDER_BRIDGE_APP_CONTROL"):
+        await _wake_managed_comfy()
+        return
     if await comfy_up():
         return
     if await comfy_listening():
@@ -643,6 +650,34 @@ async def ensure_comfy() -> None:
         if PAUSE_FLAG.exists():
             raise ToolError(paused_message())
     raise ToolError("ComfyUI is unavailable. Start it separately and check COMFY_URL.")
+
+
+async def _start_and_wait() -> str:
+    try:
+        launch = await _app_lifecycle(b"S")
+    except _AppControlUnavailable:
+        # A detached Bridge can still use a live backend while the app is closed.
+        if await comfy_up():
+            return "already_running"
+        raise
+    deadline = time.monotonic() + COMFY_BUSY_WAIT_S
+    while True:
+        if PAUSE_FLAG.exists():
+            raise ToolError(paused_message())
+        if await comfy_up(timeout=2):
+            return "running" if launch["comfyui"] == "starting" else "already_running"
+        if not time.monotonic() < deadline:
+            raise ToolError(f"ComfyUI did not become ready within {COMFY_BUSY_WAIT_S:g} s. Check the selected build and its logs.")
+        await asyncio.sleep(0.25)
+
+
+async def _wake_managed_comfy() -> str:
+    global _wake_task
+    if _wake_task is None or _wake_task.done():
+        _wake_task = asyncio.create_task(_start_and_wait())
+        # Consume an error even if every caller disconnected.
+        _wake_task.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+    return await asyncio.shield(_wake_task)
 
 
 def mark_activity() -> None:
@@ -3303,6 +3338,15 @@ async def server_status() -> str:
     else:
         out["models_loaded"] = False
         out["note"] = "ComfyUI is unavailable. Start the backend separately."
+        if os.environ.get("RENDER_BRIDGE_APP_CONTROL"):
+            try:
+                app_status = await _app_lifecycle(b"Q")
+            except ToolError:
+                pass
+            else:
+                if app_status["comfyui"] == "idle_stopped":
+                    out["comfyui_state"] = "idle_stopped"
+                    out["note"] = "ComfyUI stopped after being idle. The next engine request will wake it."
     if out["gaming_mode"]:
         out["note"] = paused_message()
     return json.dumps(out, indent=2)
@@ -3376,6 +3420,8 @@ async def add_pipeline(name: str, workflow: dict[str, Any]) -> dict[str, Any]:
     if _pipeline_import_lock.locked():
         raise ToolError("Render Bridge is checking another pipeline. Try again in a moment.")
     async with _pipeline_import_lock:
+        if os.environ.get("RENDER_BRIDGE_APP_CONTROL"):
+            await ensure_comfy()
         try:
             process = await asyncio.create_subprocess_exec(
                 str(monitor),
@@ -4685,6 +4731,7 @@ def _log_upload(project: str, rel: str, sha: str, size: int, requested: str) -> 
 # HTTP app: signed downloads + bearer-token auth
 # ---------------------------------------------------------------------------
 async def serve_signed_file(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    global _active_downloads
     filename = unquote(scope["path"][len("/files/"):])
     q = parse_qs((scope.get("query_string") or b"").decode())
     subfolder, ftype, sig = q.get("subfolder", [""])[0], q.get("type", ["output"])[0], q.get("sig", [""])[0]
@@ -4695,6 +4742,24 @@ async def serve_signed_file(scope: dict[str, Any], receive: Any, send: Any) -> N
     if exp < time.time() or not hmac.compare_digest(sig, _link_sig(filename, subfolder, ftype, exp)):
         await PlainTextResponse("Download link is invalid or expired.", status_code=403)(scope, receive, send)
         return
+    if _host_lifecycle_lock.locked():
+        await PlainTextResponse("ComfyUI lifecycle operation in progress", status_code=503)(scope, receive, send)
+        return
+    _active_downloads += 1
+    try:
+        if os.environ.get("RENDER_BRIDGE_APP_CONTROL") and not PAUSE_FLAG.exists():
+            try:
+                await _wake_managed_comfy()
+            except ToolError:
+                await PlainTextResponse("ComfyUI is unavailable.", status_code=503)(scope, receive, send)
+                return
+        await _stream_signed_file(scope, receive, send, filename, subfolder, ftype)
+    finally:
+        _active_downloads -= 1
+
+
+async def _stream_signed_file(scope: dict[str, Any], receive: Any, send: Any,
+                              filename: str, subfolder: str, ftype: str) -> None:
     method = scope["method"]
     request = _http.build_request(
         method, comfy_view_url({"filename": filename, "subfolder": subfolder, "type": ftype}),
@@ -4846,7 +4911,7 @@ class BearerAuth:
                 body = {"mcp": "ok", "comfyui": status}
                 client = scope.get("client")
                 if client and is_loopback(client[0]):
-                    body["jobs_active"] = bool(self.active_posts) or any(
+                    body["jobs_active"] = bool(self.active_posts or _active_downloads) or any(
                         job["status"] in JOB_ACTIVE for job in _jobs.values()
                     )
                 if managed_id := os.environ.get("RENDER_BRIDGE_MANAGED_ID"):
@@ -5080,6 +5145,10 @@ async def set_gpu_mode(mode: Literal["images", "local-llm", "gaming"]) -> dict[s
             raise ToolError("Could not complete the GPU mode change. Check the current GPU mode.") from None
 
 
+class _AppControlUnavailable(ToolError):
+    pass
+
+
 async def _app_request(action: bytes, body: bytes = b"") -> dict[str, Any]:
     try:
         port, key = os.environ.get("RENDER_BRIDGE_APP_CONTROL", "").split(":")
@@ -5089,8 +5158,11 @@ async def _app_request(action: bytes, body: bytes = b"") -> dict[str, Any]:
     except ValueError:
         raise ToolError("This operation requires a Bridge started by the desktop app.") from None
     try:
-        async with asyncio.timeout(10):
-            reader, writer = await asyncio.open_connection("127.0.0.1", int(port), limit=4 * 1024 * 1024)
+        async with asyncio.timeout(0.5 if action == b"Q" else 10):
+            try:
+                reader, writer = await asyncio.open_connection("127.0.0.1", int(port), limit=4 * 1024 * 1024)
+            except ConnectionRefusedError:
+                raise _AppControlUnavailable("Open the Render Bridge desktop app to control ComfyUI.") from None
             try:
                 nonce = await reader.readexactly(16)
                 writer.write(action + hmac.digest(secret, nonce + action + body, "sha256") + body)
@@ -5111,7 +5183,7 @@ async def _app_request(action: bytes, body: bytes = b"") -> dict[str, Any]:
 
 async def _app_lifecycle(action: bytes) -> dict[str, str]:
     reply = await _app_request(action)
-    if reply.get("comfyui") not in ("starting", "already_running", "stopped"):
+    if reply.get("comfyui") not in ("starting", "already_running", "stopped", "idle_stopped"):
         raise ToolError("The desktop app returned an invalid ComfyUI status.")
     return reply
 
@@ -5121,6 +5193,8 @@ async def _control_comfyui(action: bytes) -> dict[str, str]:
         auth = _request_auth.get()
         if action != b"S" and (
             (auth is not None and auth.active_posts > 1)
+            or _active_downloads
+            or (_wake_task is not None and not _wake_task.done())
             or any(job["status"] in JOB_ACTIVE for job in _jobs.values())
         ):
             raise ToolError("Render Bridge has running or queued work. Wait for it to finish before stopping ComfyUI.")
@@ -5135,8 +5209,10 @@ async def _control_comfyui(action: bytes) -> dict[str, str]:
 
 @mcp.tool(structured_output=False)
 async def start_comfyui() -> dict[str, str]:
-    """Ask the desktop app to start its configured local ComfyUI build."""
-    return await _control_comfyui(b"S")
+    """Wake the desktop app's configured ComfyUI build and wait until its API is ready."""
+    if PAUSE_FLAG.exists():
+        raise ToolError(paused_message())
+    return {"comfyui": await _wake_managed_comfy()}
 
 
 @mcp.tool(structured_output=False)
@@ -5159,6 +5235,8 @@ async def _app_json_request(action: bytes, operation: str, **arguments: Any) -> 
 
 
 async def _catalog_request(operation: str, **arguments: Any) -> dict[str, Any]:
+    if operation in {"list_nodes", "download_model_pack", "repair_model_pack"}:
+        await ensure_comfy()
     return await _app_json_request(b"C", operation, **arguments)
 
 

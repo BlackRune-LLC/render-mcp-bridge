@@ -19,6 +19,7 @@ pub(crate) enum Action {
     Start,
     Stop,
     Restart,
+    Status,
     Catalog(crate::catalog_control::Operation),
     Preferences(crate::app_preferences::Operation),
 }
@@ -194,6 +195,7 @@ fn authenticate(stream: &mut TcpStream, key: &hmac::Key) -> io::Result<Action> {
         b'S' => Ok(Action::Start),
         b'T' => Ok(Action::Stop),
         b'R' => Ok(Action::Restart),
+        b'Q' => Ok(Action::Status),
         _ => Err(io::ErrorKind::InvalidData.into()),
     }
 }
@@ -365,7 +367,12 @@ mod tests {
             .unwrap()
             .dispatch(|action, reply| {
                 use crate::app_preferences::{Operation, Theme};
-                assert_eq!(action, Action::Preferences(Operation::SetAppearance { theme: Theme::System }));
+                assert_eq!(
+                    action,
+                    Action::Preferences(Operation::SetAppearance {
+                        theme: Theme::System
+                    })
+                );
                 reply.send(Ok(json!({"theme": "system"})));
             });
         assert_eq!(
