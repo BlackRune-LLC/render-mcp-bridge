@@ -1,8 +1,8 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod app_preferences;
 #[cfg(windows)]
 mod app_registration;
-mod app_preferences;
 mod artwork;
 mod asset_folders;
 mod asset_ui;
@@ -1452,6 +1452,61 @@ struct TrackedServer {
     mcp_url: String,
 }
 
+#[cfg(windows)]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RecoverableServer {
+    identity: server_lifecycle::JobKeeper,
+    backend: String,
+    mcp_url: String,
+}
+
+#[cfg(windows)]
+impl RecoverableServer {
+    fn capture(server: &TrackedServer) -> Option<Self> {
+        Some(Self {
+            identity: server.process.identity()?,
+            backend: server.backend.clone(),
+            mcp_url: server.mcp_url.clone(),
+        })
+    }
+
+    fn reopen(self) -> Option<TrackedServer> {
+        Some(TrackedServer {
+            process: server_lifecycle::OwnedProcess::recover(self.identity)?,
+            backend: self.backend,
+            mcp_url: self.mcp_url,
+        })
+    }
+}
+
+#[cfg(windows)]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DetachedServers {
+    comfy: Option<RecoverableServer>,
+    attached: Option<RecoverableServer>,
+    bridge: Option<connection::RecoverableBridge>,
+}
+
+#[cfg(windows)]
+impl DetachedServers {
+    const FILE: &str = "detached-servers.dat";
+
+    fn load(directory: &Path) -> Option<Self> {
+        use std::io::Read;
+        let file = std::fs::File::open(directory.join(Self::FILE)).ok()?;
+        let mut bytes = Vec::new();
+        file.take(64 * 1024).read_to_end(&mut bytes).ok()?;
+        let record = server_lifecycle::protect_recovery(directory, &bytes, false).ok()?;
+        serde_json::from_slice(&record).ok()
+    }
+
+    fn save(&self, directory: &Path) -> std::io::Result<()> {
+        let bytes =
+            server_lifecycle::protect_recovery(directory, &serde_json::to_vec(self)?, true)?;
+        setup::atomic_write(&directory.join(Self::FILE), &bytes)
+    }
+}
+
 impl Installer {
     fn new(ctx: &egui::Context, mode: LaunchMode) -> Self {
         let data_dir = match &mode {
@@ -1588,6 +1643,10 @@ impl Installer {
                     }
                     MonitorTarget::Missing => (None, None),
                 };
+                #[cfg(windows)]
+                if let Some(data) = &data_dir {
+                    installer.restore_servers(ctx, data);
+                }
                 installer.step = Step::Connect;
                 installer.controls = Some(ControlsState {
                     data_dir,
@@ -1608,6 +1667,15 @@ impl Installer {
             }
         }
         installer
+    }
+
+    #[cfg(windows)]
+    fn restore_servers(&mut self, ctx: &egui::Context, directory: &Path) {
+        if let Some(detached) = DetachedServers::load(directory) {
+            self.comfy_process = detached.comfy.and_then(RecoverableServer::reopen);
+            self.attached_process = detached.attached.and_then(RecoverableServer::reopen);
+            self.running = detached.bridge.and_then(|bridge| bridge.reopen(ctx));
+        }
     }
 
     fn change_step(&mut self, step: Step) {
@@ -3944,6 +4012,13 @@ impl Installer {
     }
 
     fn launch_comfy(&mut self, settings: setup::Settings, mcp_url: String) -> Result<bool, String> {
+        if self
+            .comfy_process
+            .as_mut()
+            .is_some_and(|server| server.process.is_running())
+        {
+            return Ok(true);
+        }
         self.comfy_process =
             server_lifecycle::start_comfy(&settings)?.map(|process| TrackedServer {
                 process,
@@ -4030,7 +4105,9 @@ impl Installer {
         reply: host_control::Reply,
     ) {
         if self.worker.is_some() || self.update_in_progress() {
-            reply.send(Err("The desktop app is busy. Try again after it finishes.".into()));
+            reply.send(Err(
+                "The desktop app is busy. Try again after it finishes.".into()
+            ));
             return;
         }
         match self.active_control_installation() {
@@ -4055,7 +4132,9 @@ impl Installer {
             .as_ref()
             .is_some_and(|bridge| bridge.matches_installation(&installed, &settings))
         {
-            return Err("The desktop setup changed. Reconnect its Bridge before continuing.".into());
+            return Err(
+                "The desktop setup changed. Reconnect its Bridge before continuing.".into(),
+            );
         }
         Ok((installed, settings))
     }
@@ -4753,6 +4832,39 @@ impl eframe::App for Installer {
             }
             Ok(true)
         });
+        #[cfg(windows)]
+        if let Some(directory) = self
+            .controls
+            .as_ref()
+            .and_then(|controls| controls.data_dir.as_deref())
+            .or(self.installation_dir.as_deref())
+            .or(self
+                .installed
+                .as_ref()
+                .map(|installed| installed.data_dir.as_path()))
+        {
+            let detached = DetachedServers {
+                comfy: self
+                    .comfy_process
+                    .as_ref()
+                    .and_then(RecoverableServer::capture),
+                attached: self
+                    .attached_process
+                    .as_ref()
+                    .and_then(RecoverableServer::capture),
+                bridge: self.running.as_ref().and_then(RunningBridge::recovery),
+            };
+            // Setup exits without claiming the monitor's record. Only a
+            // monitor that recovered a detached job can clear that record.
+            if detached.comfy.is_some() || detached.attached.is_some() || detached.bridge.is_some()
+            {
+                if matches!(outcome, QuitOutcome::Stopped) {
+                    let _ = std::fs::remove_file(directory.join(DetachedServers::FILE));
+                } else if detached.save(directory).is_err() {
+                    diagnostics::server_lifecycle("quit_save_server_ownership_failed");
+                }
+            }
+        }
         match outcome {
             QuitOutcome::Stopped => {}
             QuitOutcome::Busy => diagnostics::server_lifecycle("quit_left_servers_running_busy"),
@@ -6403,6 +6515,13 @@ fn main() -> std::process::ExitCode {
     }
     #[cfg(windows)]
     {
+        if command.as_deref() == Some(std::ffi::OsStr::new(server_lifecycle::HOLD_JOB)) {
+            return if server_lifecycle::hold_detached_job().is_ok() {
+                std::process::ExitCode::SUCCESS
+            } else {
+                std::process::ExitCode::FAILURE
+            };
+        }
         if command.as_deref() == Some(std::ffi::OsStr::new("--uninstall")) {
             return uninstall_ui::run_from_installed_apps(args);
         }

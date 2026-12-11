@@ -8,9 +8,11 @@ use std::time::Duration;
 #[cfg(windows)]
 #[path = "server_process_windows.rs"]
 mod windows_process;
+#[cfg(windows)]
+pub(crate) use windows_process::{HOLD_JOB, JobKeeper, hold_detached_job, protect_recovery};
 
 pub(crate) struct OwnedProcess {
-    pub(crate) child: Child,
+    pub(crate) child: Option<Child>,
     #[cfg(windows)]
     job: windows_process::Job,
     owned: bool,
@@ -30,9 +32,23 @@ impl OwnedProcess {
             command.process_group(0).spawn()?
         };
         Ok(Self {
-            child,
+            child: Some(child),
             #[cfg(windows)]
             job,
+            owned: true,
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn identity(&self) -> Option<JobKeeper> {
+        self.job.identity()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn recover(identity: JobKeeper) -> Option<Self> {
+        Some(Self {
+            child: None,
+            job: windows_process::Job::reopen(identity)?,
             owned: true,
         })
     }
@@ -46,7 +62,7 @@ impl OwnedProcess {
         {
             // Hold the unreaped leader until shutdown so its process-group ID
             // cannot be recycled while this app still owns it.
-            unsafe { libc::kill(-(self.child.id() as i32), 0) == 0 }
+            unsafe { libc::kill(-(self.child.as_ref().unwrap().id() as i32), 0) == 0 }
         }
     }
 
@@ -56,7 +72,7 @@ impl OwnedProcess {
             self.job.terminate()?;
             #[cfg(unix)]
             unsafe {
-                if libc::kill(-(self.child.id() as i32), libc::SIGKILL) == -1 {
+                if libc::kill(-(self.child.as_ref().unwrap().id() as i32), libc::SIGKILL) == -1 {
                     let error = io::Error::last_os_error();
                     if error.raw_os_error() != Some(libc::ESRCH) {
                         return Err(error);
@@ -64,7 +80,9 @@ impl OwnedProcess {
                 }
             }
         }
-        let _ = self.child.wait()?;
+        if let Some(child) = &mut self.child {
+            let _ = child.wait()?;
+        }
         self.owned = false;
         Ok(())
     }
@@ -72,12 +90,13 @@ impl OwnedProcess {
     fn leave_running(&mut self) -> io::Result<()> {
         self.owned = false;
         #[cfg(windows)]
-        self.job.detach(&self.child)?;
-        #[cfg(unix)]
-        if let Some(stdin) = self.child.stdin.as_mut() {
+        let retained = self.job.retain();
+        if let Some(stdin) = self.child.as_mut().and_then(|child| child.stdin.as_mut()) {
             use std::io::Write;
             stdin.write_all(b"detach\n")?;
         }
+        #[cfg(windows)]
+        retained?;
         Ok(())
     }
 }

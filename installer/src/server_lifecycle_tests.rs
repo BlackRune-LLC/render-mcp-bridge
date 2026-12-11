@@ -137,7 +137,7 @@ fn busy_quit_preserves_the_managed_server_after_dropping_its_handle() {
         .stdout(Stdio::piped())
         .env("RB_FIXTURE_STDIN", "1");
     let mut owned = OwnedProcess::spawn(&mut command).unwrap();
-    let mut output = std::io::BufReader::new(owned.child.stdout.take().unwrap());
+    let mut output = std::io::BufReader::new(owned.child.as_mut().unwrap().stdout.take().unwrap());
     let port = read_fixture_port(&mut output);
     assert_eq!(
         finish_servers(&mut [&mut owned], || Ok(false)),
@@ -145,7 +145,7 @@ fn busy_quit_preserves_the_managed_server_after_dropping_its_handle() {
     );
     // Keep a cleanup handle, then drop all real controls and the original pipe writer.
     let address = (Ipv4Addr::LOCALHOST, port);
-    drop(owned.child.stdin.take());
+    drop(owned.child.as_mut().unwrap().stdin.take());
     let mut connection =
         TcpStream::connect_timeout(&address.into(), Duration::from_secs(2)).unwrap();
     connection
@@ -164,9 +164,9 @@ fn idle_quit_stops_a_descendant_after_its_launcher_exits() {
         .stdout(Stdio::piped())
         .env("RB_FIXTURE_LAUNCHER", "1");
     let mut owned = OwnedProcess::spawn(&mut command).unwrap();
-    let mut output = std::io::BufReader::new(owned.child.stdout.take().unwrap());
+    let mut output = std::io::BufReader::new(owned.child.as_mut().unwrap().stdout.take().unwrap());
     let port = read_fixture_port(&mut output);
-    assert!(owned.child.wait().unwrap().success());
+    assert!(owned.child.as_mut().unwrap().wait().unwrap().success());
     let url = url::Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
     assert!(port_answers(&url));
     assert_eq!(
@@ -211,6 +211,11 @@ fn fixture_command() -> Command {
 
 #[test]
 fn process_fixture() {
+    #[cfg(windows)]
+    if std::env::var_os("RB_JOB_KEEPER_FIXTURE").is_some() {
+        hold_detached_job().unwrap();
+        return;
+    }
     if std::env::var_os("RB_LIFECYCLE_FIXTURE").is_some() {
         if std::env::var_os("RB_FIXTURE_LAUNCHER").is_some() {
             fixture_command()
@@ -241,4 +246,95 @@ fn process_fixture() {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn restarted_monitor_retains_detached_process_tree() {
+    let data = tempfile::tempdir().unwrap();
+    let mode = || crate::LaunchMode::Controls {
+        target: crate::MonitorTarget::Installation(data.path().into()),
+        start_hidden: false,
+        start_server: false,
+    };
+    let ctx = eframe::egui::Context::default();
+    let mut first = crate::Installer::new(&ctx, mode());
+    let mut command = fixture_command();
+    command
+        .stdout(Stdio::piped())
+        .env("RB_FIXTURE_LAUNCHER", "1");
+    let mut process = OwnedProcess::spawn(&mut command).unwrap();
+    let port = read_fixture_port(&mut std::io::BufReader::new(
+        process.child.as_mut().unwrap().stdout.take().unwrap(),
+    ));
+    assert!(process.child.as_mut().unwrap().wait().unwrap().success());
+    let backend = format!("http://127.0.0.1:{port}");
+    let url = url::Url::parse(&backend).unwrap();
+    first.comfy_process = Some(crate::TrackedServer {
+        process,
+        backend,
+        mcp_url: String::new(),
+    });
+
+    // The fixture cannot verify the queue, so closing the monitor leaves it alive.
+    eframe::App::on_exit(&mut first, None);
+    drop(first);
+    assert!(port_answers(&url));
+
+    // An unrelated app exit for the same folder has no ownership to clear.
+    let mut unrelated = crate::Installer::new(
+        &ctx,
+        crate::LaunchMode::Controls {
+            target: crate::MonitorTarget::Missing,
+            start_hidden: false,
+            start_server: false,
+        },
+    );
+    unrelated.installation_dir = Some(data.path().into());
+    eframe::App::on_exit(&mut unrelated, None);
+
+    let mut second = crate::Installer::new(&ctx, mode());
+    let recovered = second
+        .comfy_process
+        .as_mut()
+        .expect("monitor lost the process tree");
+    stop_if_idle(&mut recovered.process, || Ok(true)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while port_answers(&url) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!port_answers(&url));
+}
+
+#[cfg(windows)]
+#[test]
+fn detached_managed_server_reopens_only_the_original_job() {
+    let mut command = fixture_command();
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .env("RB_FIXTURE_STDIN", "1");
+    let mut original = OwnedProcess::spawn(&mut command).unwrap();
+    let port = read_fixture_port(&mut std::io::BufReader::new(
+        original.child.as_mut().unwrap().stdout.take().unwrap(),
+    ));
+    assert_eq!(
+        finish_servers(&mut [&mut original], || Ok(false)),
+        QuitOutcome::Busy
+    );
+    let identity = original.identity().unwrap();
+    drop(original);
+
+    let mut changed = serde_json::to_value(identity).unwrap();
+    changed["created"] = 0.into();
+    assert!(OwnedProcess::recover(serde_json::from_value(changed).unwrap()).is_none());
+
+    let mut external = OwnedProcess::spawn(&mut fixture_command()).unwrap();
+    let mut restored = OwnedProcess::recover(identity).expect("managed job should survive");
+    let url = url::Url::parse(&format!("http://127.0.0.1:{port}")).unwrap();
+    assert!(port_answers(&url));
+    restored.stop().unwrap();
+    assert!(OwnedProcess::recover(identity).is_none());
+    assert!(external.is_running());
+    external.stop().unwrap();
 }

@@ -241,6 +241,8 @@ fn run_controller(data_dir: &Path, manifest: &Registration) -> Result<OwnedProce
         .map_err(|_| "Could not start the attached MCP controller.")?;
     let status = process
         .child
+        .as_mut()
+        .expect("the controller was just spawned")
         .wait()
         .map_err(|_| "Could not run the attached MCP controller.")?;
     match status.code() {

@@ -59,6 +59,15 @@ pub(crate) struct Channel {
     address: SocketAddr,
     closed: Arc<AtomicBool>,
     receiver: Receiver<Request>,
+    #[cfg(windows)]
+    credentials: ChannelCredentials,
+}
+
+#[cfg(windows)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ChannelCredentials {
+    port: u16,
+    secret: [u8; 32],
 }
 
 impl Channel {
@@ -72,6 +81,25 @@ impl Channel {
         for byte in secret {
             let _ = write!(config, "{byte:02x}");
         }
+        Ok((Self::listen(ctx, listener, secret)?, config))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn credentials(&self) -> ChannelCredentials {
+        self.credentials.clone()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn restore(ctx: egui::Context, credentials: ChannelCredentials) -> io::Result<Self> {
+        if credentials.port == 0 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, credentials.port))?;
+        Self::listen(ctx, listener, credentials.secret)
+    }
+
+    fn listen(ctx: egui::Context, listener: TcpListener, secret: [u8; 32]) -> io::Result<Self> {
+        let address = listener.local_addr()?;
         let key = hmac::Key::new(hmac::HMAC_SHA256, &secret);
         let closed = Arc::new(AtomicBool::new(false));
         let shutdown = closed.clone();
@@ -106,14 +134,16 @@ impl Channel {
                     }
                 }
             })?;
-        Ok((
-            Self {
-                address,
-                closed,
-                receiver,
+        Ok(Self {
+            address,
+            closed,
+            receiver,
+            #[cfg(windows)]
+            credentials: ChannelCredentials {
+                port: address.port(),
+                secret,
             },
-            config,
-        ))
+        })
     }
 
     pub(crate) fn pending(&self) -> Option<Request> {
@@ -209,6 +239,64 @@ fn write_reply(mut stream: TcpStream, reply: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn restores_the_private_channel_for_an_existing_server() {
+        let ctx = egui::Context::default();
+        let (channel, _) = Channel::open(ctx.clone()).unwrap();
+        let credentials = channel.credentials();
+        let installation = tempfile::tempdir().unwrap();
+        let different_installation = tempfile::tempdir().unwrap();
+        let plain = serde_json::to_vec(&credentials).unwrap();
+        let sealed =
+            crate::server_lifecycle::protect_recovery(installation.path(), &plain, true).unwrap();
+        assert!(
+            crate::server_lifecycle::protect_recovery(
+                different_installation.path(),
+                &sealed,
+                false
+            )
+            .is_err()
+        );
+        assert!(Channel::restore(ctx.clone(), credentials.clone()).is_err());
+        drop(channel);
+
+        let unsealed =
+            crate::server_lifecycle::protect_recovery(installation.path(), &sealed, false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let reopened = loop {
+            match Channel::restore(ctx.clone(), serde_json::from_slice(&unsealed).unwrap()) {
+                Ok(channel) => break channel,
+                Err(error) if Instant::now() >= deadline => panic!("{error}"),
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        };
+        let mut stream = TcpStream::connect(reopened.address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut message = [0; 17];
+        stream.read_exact(&mut message[..16]).unwrap();
+        message[16] = b'T';
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &credentials.secret);
+        stream.write_all(b"T").unwrap();
+        stream
+            .write_all(hmac::sign(&key, &message).as_ref())
+            .unwrap();
+        reopened
+            .receiver
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .dispatch(|action, reply| {
+                assert_eq!(action, Action::Stop);
+                reply.send(Ok(json!({"comfyui":"stopped"})));
+            });
+        assert_eq!(
+            serde_json::from_reader::<_, Value>(stream).unwrap()["comfyui"],
+            "stopped"
+        );
+    }
 
     #[test]
     fn json_proofs_cover_the_payload_and_reject_invalid_operations() {
