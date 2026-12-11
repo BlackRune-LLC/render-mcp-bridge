@@ -1,8 +1,9 @@
+use crate::server_lifecycle::OwnedProcess;
 use crate::setup::{self, Installed};
 use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, TcpListener};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -31,7 +32,8 @@ impl Client {
 }
 
 pub struct RunningBridge {
-    child: Child,
+    pub(crate) process: OwnedProcess,
+    pub(crate) mcp_url: String,
     marker: tempfile::NamedTempFile,
     settings: setup::Settings,
 }
@@ -46,11 +48,11 @@ impl RunningBridge {
             .path()
             .file_name()
             .ok_or("Could not prepare a Bridge session ID.")?;
-        let child = managed_server_command(installed, settings, id, port)
-            .spawn()
+        let process = OwnedProcess::spawn(&mut managed_server_command(installed, settings, id, port))
             .map_err(|_| "Could not start Render Bridge. Run the copied start command in a terminal for details.")?;
         Ok(Self {
-            child,
+            process,
+            mcp_url: installed.mcp_url.clone(),
             marker,
             settings: settings.clone(),
         })
@@ -66,7 +68,7 @@ impl RunningBridge {
     }
 
     pub fn is_running(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        self.process.is_running()
     }
 
     pub fn backend_url(&self) -> &str {
@@ -117,15 +119,15 @@ fn managed_server_command(
 
 impl Drop for RunningBridge {
     fn drop(&mut self) {
-        drop(self.child.stdin.take());
+        if !self.process.owns_shutdown() {
+            return;
+        }
+        drop(self.process.child.stdin.take());
         let deadline = Instant::now() + Duration::from_secs(3);
         while self.is_running() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(40));
         }
-        if self.is_running() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+        let _ = self.process.stop();
     }
 }
 
@@ -163,6 +165,20 @@ pub fn bridge_is_listening(installed: &Installed) -> bool {
                 Some("ok" | "stopped" | "paused")
             )
     })
+}
+
+pub(crate) fn jobs_active(endpoint: &str) -> Result<bool, String> {
+    let origin = endpoint
+        .strip_suffix("/mcp")
+        .ok_or("The Bridge MCP URL is invalid.")?;
+    let origin = setup::validate_comfy_url(origin)?;
+    let agent = setup::loopback_agent(Duration::from_secs(2));
+    let health = setup::fetch_json(&agent, &origin, "/health")
+        .filter(|health| health["mcp"] == "ok")
+        .ok_or("Could not check the Bridge job status.")?;
+    health["jobs_active"]
+        .as_bool()
+        .ok_or_else(|| "The Bridge runtime did not report active job status.".into())
 }
 
 pub fn start_and_verify(

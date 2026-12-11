@@ -28,6 +28,7 @@ mod pipeline_command;
 mod pipeline_ui;
 #[cfg(windows)]
 mod python_install;
+mod server_lifecycle;
 mod server_options;
 #[cfg(windows)]
 mod server_ui;
@@ -138,7 +139,12 @@ enum Event {
     ),
     GamingModeChanged(Result<(), String>),
     #[cfg(windows)]
-    AttachedMcpChanged(VerificationTarget, attached_mcp::Action, Result<(), String>),
+    AttachedMcpChanged(
+        VerificationTarget,
+        attached_mcp::Action,
+        Option<TrackedServer>,
+        Result<(), String>,
+    ),
     TokenRotated(Result<(), String>),
     Progress(String),
     Finished(Result<Installed, String>),
@@ -156,7 +162,6 @@ enum QueueAction {
     StopBridge,
     #[cfg(windows)]
     StopAttached,
-    CloseWindow,
 }
 
 struct QueueDialog {
@@ -1397,6 +1402,9 @@ struct Installer {
     gaming_error: Option<String>,
     shortcut_message: Option<(String, bool)>,
     running: Option<RunningBridge>,
+    comfy_process: Option<TrackedServer>,
+    #[cfg(windows)]
+    attached_process: Option<TrackedServer>,
     verification: Option<Result<serde_json::Value, String>>,
     first_render: first_render::FirstRender,
     #[cfg(windows)]
@@ -1423,6 +1431,12 @@ struct Installer {
     uninstall: uninstall_ui::UninstallDialog,
     #[cfg(windows)]
     update: update_ui::UpdateDialog,
+}
+
+struct TrackedServer {
+    process: server_lifecycle::OwnedProcess,
+    backend: String,
+    mcp_url: String,
 }
 
 impl Installer {
@@ -1483,6 +1497,9 @@ impl Installer {
             gaming_error: None,
             shortcut_message: None,
             running: None,
+            comfy_process: None,
+            #[cfg(windows)]
+            attached_process: None,
             verification: None,
             first_render: first_render::FirstRender::default(),
             #[cfg(windows)]
@@ -1731,7 +1748,7 @@ impl Installer {
                     self.queue_dialog = None;
                     self.control_attached_mcp(ctx, target, attached_mcp::Action::Start);
                 }
-                Ok(target) => {
+                Ok(target) if self.attached_process.is_some() => {
                     let queue_url = target
                         .target
                         .settings
@@ -1744,6 +1761,7 @@ impl Installer {
                         attached: Some(target),
                     });
                 }
+                Ok(_) => {}
                 Err(error) => self.verification = Some(Err(error)),
             }
             return;
@@ -1753,14 +1771,12 @@ impl Installer {
                 self.queue_dialog = None;
                 self.start_panel_server(ctx, matches!(action, ServerAction::StartSilently));
             }
-            action @ (ServerAction::Stop | ServerAction::Exit) => {
+            ServerAction::Stop => {
                 if self.running.as_mut().is_some_and(RunningBridge::is_running) {
-                    self.show_jobs(match action {
-                        ServerAction::Exit => QueueAction::CloseWindow,
-                        _ => QueueAction::StopBridge,
-                    });
+                    self.show_jobs(QueueAction::StopBridge);
                 }
             }
+            ServerAction::Exit => {}
         }
     }
 
@@ -1784,11 +1800,31 @@ impl Installer {
             _ => "Starting Render Bridge…",
         }
         .into();
+        let backend = target
+            .settings
+            .as_ref()
+            .map(|settings| settings.comfy_url.clone());
+        // Keep the current handle while the worker validates the requested action.
+        let existing = std::sync::Arc::new(std::sync::Mutex::new(self.attached_process.take()));
+        let worker_existing = existing.clone();
         if thread::Builder::new()
             .name("render-bridge-attached-mcp".into())
             .spawn(move || {
-                let result =
-                    attached_mcp::control(&installed, action, |current, current_registration| {
+                let previous = worker_existing.lock().unwrap().take();
+                let previous = match previous {
+                    Some(mut server) if server.process.owns_shutdown() => {
+                        server.process.is_running().then_some(server)
+                    }
+                    _ => None,
+                };
+                let saved_backend = previous.as_ref().map(|server| server.backend.clone());
+                let saved_endpoint = previous.as_ref().map(|server| server.mcp_url.clone());
+                let mut owned = previous.map(|server| server.process);
+                let result = attached_mcp::control(
+                    &installed,
+                    action,
+                    &mut owned,
+                    |current, current_registration| {
                         if target == VerificationTarget::capture(current)
                             && &registration == current_registration
                         {
@@ -1799,14 +1835,23 @@ impl Installer {
                                     .into(),
                             )
                         }
+                    },
+                );
+                let running = owned
+                    .filter(|process| process.owns_shutdown())
+                    .map(|process| TrackedServer {
+                        process,
+                        backend: saved_backend.or(backend).unwrap_or_default(),
+                        mcp_url: saved_endpoint.unwrap_or(installed.mcp_url),
                     });
-                let _ = sender.send(Event::AttachedMcpChanged(target, action, result));
+                let _ = sender.send(Event::AttachedMcpChanged(target, action, running, result));
                 ctx.request_repaint();
             })
             .is_ok()
         {
             self.worker = Some(receiver);
         } else {
+            self.attached_process = existing.lock().unwrap().take();
             self.verification = Some(Err("Could not run the Render Bridge server control.".into()));
         }
     }
@@ -1817,7 +1862,6 @@ impl Installer {
             return;
         };
         let action = dialog.action;
-        let exiting_panel = in_panel && action == QueueAction::CloseWindow;
         let response = panel_modal(ctx, "comfyui-jobs").show(ctx, |ui| {
             if in_panel {
                 ui.spacing_mut().item_spacing.y = 6.0;
@@ -1828,7 +1872,6 @@ impl Installer {
                 QueueAction::StopBridge => "Stop Render Bridge?",
                 #[cfg(windows)]
                 QueueAction::StopAttached => "Stop Render Bridge?",
-                QueueAction::CloseWindow => "Stop Render Bridge and exit?",
             };
             ui.heading(RichText::new(title).size(25.0).strong());
             let footer_space = if action == QueueAction::Inspect { 116.0 } else { 164.0 };
@@ -1840,14 +1883,8 @@ impl Installer {
             if action == QueueAction::Inspect {
                 return (secondary(ui, "Close", true).clicked(), false);
             }
-            caption(ui, if exiting_panel {
-                "Exiting stops the server started by this panel. ComfyUI and its queue keep running."
-            } else {
-                "Stopping Render Bridge disconnects agents and can interrupt job tracking. ComfyUI and its queue keep running."
-            });
-            let (stop_label, force_label) = if exiting_panel {
-                ("Stop and exit", "Stop and exit anyway")
-            } else if in_panel {
+            caption(ui, "Stopping Render Bridge disconnects agents and can interrupt job tracking. ComfyUI and its queue keep running.");
+            let (stop_label, force_label) = if in_panel {
                 ("Stop server", "Stop server anyway")
             } else {
                 ("Stop Bridge", "Stop Bridge anyway")
@@ -1862,8 +1899,7 @@ impl Installer {
                     secondary(ui, "Keep Bridge running", true)
                 }.clicked();
                 let label_text = label.unwrap_or(stop_label);
-                let can_stop = label.is_some()
-                    && !(action == QueueAction::CloseWindow && self.model_manager.downloading());
+                let can_stop = label.is_some();
                 stop = if in_panel {
                     monitor_button(ui, label_text, can_stop, ERROR)
                 } else {
@@ -1893,13 +1929,6 @@ impl Installer {
                 controls.bridge_online = false;
                 controls.bridge_probe.reset();
                 controls.next_load = Instant::now();
-            }
-            if action == QueueAction::CloseWindow {
-                #[cfg(windows)]
-                if let Some(tray) = &mut self.tray_panel {
-                    tray.exiting = true;
-                }
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
     }
@@ -2415,8 +2444,9 @@ impl Installer {
                     self.verification = Some(result);
                 }
                 #[cfg(windows)]
-                Ok(Event::AttachedMcpChanged(target, action, result)) => {
+                Ok(Event::AttachedMcpChanged(target, action, running, result)) => {
                     self.worker = None;
+                    self.attached_process = running;
                     if !target.is_current() {
                         self.verification = Some(Err(
                             "The selected Render Bridge endpoint changed. Check it again.".into(),
@@ -3828,6 +3858,14 @@ impl Installer {
         let Some(controls) = &mut self.controls else {
             return;
         };
+        if self
+            .comfy_process
+            .as_mut()
+            .is_some_and(|server| !server.process.is_running())
+        {
+            self.comfy_process = None;
+            diagnostics::server_lifecycle("comfy_process_exited");
+        }
         let installed = controls
             .data_dir
             .as_deref()
@@ -3934,10 +3972,6 @@ impl Installer {
             self.model_manager.cancel();
             return;
         }
-        if self.running.as_mut().is_some_and(RunningBridge::is_running) {
-            self.show_jobs(QueueAction::CloseWindow);
-            return;
-        }
         if self.worker.is_none() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -3987,7 +4021,7 @@ impl Installer {
                         ui,
                         online,
                         owned,
-                        owned || (online && attached),
+                        owned || (online && self.attached_process.is_some()),
                         idle,
                         compact,
                     );
@@ -4425,8 +4459,7 @@ impl eframe::App for Installer {
                 }
                 let guard_exit = self.worker.is_some()
                     || self.model_manager.downloading()
-                    || self.update.blocks_controls()
-                    || self.running.as_mut().is_some_and(RunningBridge::is_running);
+                    || self.update.blocks_controls();
                 let hidden = self
                     .tray_panel
                     .as_mut()
@@ -4456,9 +4489,6 @@ impl eframe::App for Installer {
                     || self.update.blocks_controls()
                 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                } else if self.running.as_mut().is_some_and(RunningBridge::is_running) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    self.show_jobs(QueueAction::CloseWindow);
                 }
             }
             self.controls_screen(ctx);
@@ -4478,18 +4508,6 @@ impl eframe::App for Installer {
                 cancel.store(true, Ordering::Relaxed);
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        } else if close_requested
-            && !self.model_manager.downloading()
-            && self.running.as_mut().is_some_and(RunningBridge::is_running)
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            if self
-                .queue_dialog
-                .as_ref()
-                .is_none_or(|dialog| dialog.action != QueueAction::CloseWindow)
-            {
-                self.show_jobs(QueueAction::CloseWindow);
-            }
         }
         self.setup_titlebar(ctx);
         self.rail(ctx);
@@ -4524,9 +4542,65 @@ impl eframe::App for Installer {
         self.uninstall.show(ctx);
     }
 
-    #[cfg(windows)]
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let mut servers = Vec::new();
+        let mut backends = std::collections::BTreeSet::new();
+        let mut mcp_endpoints = std::collections::BTreeSet::new();
+        if let Some(bridge) = &mut self.running
+            && bridge.is_running()
+        {
+            backends.insert(bridge.backend_url().to_owned());
+            mcp_endpoints.insert(bridge.mcp_url.clone());
+            servers.push(&mut bridge.process);
+        }
+        #[cfg(windows)]
+        if let Some(attached) = &mut self.attached_process
+            && attached.process.is_running()
+        {
+            backends.insert(attached.backend.clone());
+            mcp_endpoints.insert(attached.mcp_url.clone());
+            servers.push(&mut attached.process);
+        }
+        if let Some(comfy) = &mut self.comfy_process
+            && comfy.process.is_running()
+        {
+            backends.insert(comfy.backend.clone());
+            if comfy
+                .mcp_url
+                .strip_suffix("/mcp")
+                .and_then(|origin| url::Url::parse(origin).ok())
+                .as_ref()
+                .is_some_and(server_lifecycle::port_answers)
+            {
+                mcp_endpoints.insert(comfy.mcp_url.clone());
+            }
+            servers.push(&mut comfy.process);
+        }
+        use server_lifecycle::QuitOutcome;
+        let outcome = server_lifecycle::finish_servers(&mut servers, || {
+            for endpoint in mcp_endpoints {
+                if connection::jobs_active(&endpoint)? {
+                    return Ok(false);
+                }
+            }
+            for backend in backends {
+                if !jobs::check(&backend)?.is_idle() {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        });
+        match outcome {
+            QuitOutcome::Stopped => {}
+            QuitOutcome::Busy => diagnostics::server_lifecycle("quit_left_servers_running_busy"),
+            QuitOutcome::QueueUnverified => {
+                diagnostics::server_lifecycle("quit_left_servers_running_queue_unverified");
+            }
+            QuitOutcome::DetachFailed => diagnostics::server_lifecycle("quit_detach_failed"),
+            QuitOutcome::StopFailed => diagnostics::server_lifecycle("quit_stop_failed"),
+        }
         // A running app only brings its panel forward, so this never opens a second copy.
+        #[cfg(windows)]
         if let Some(installed) = self.app_to_open_on_exit() {
             let _ = shortcuts::open_monitor(installed);
         }
@@ -5581,21 +5655,6 @@ fn tray_key(mode: &LaunchMode) -> Option<String> {
     Some(format!("{:016x}", hash.finish()))
 }
 
-/// At sign-in, the tray app also starts a registered attached server, so one startup entry does both. It honors
-/// an explicit Stop from the tray, like `--start-attached-if-enabled`.
-#[cfg(windows)]
-fn start_attached_at_sign_in(data: &Path) {
-    let Some(installed) = setup::existing_install_at(data).filter(attached_mcp::configured) else {
-        return;
-    };
-    let _ = thread::Builder::new()
-        .name("render-bridge-sign-in-start".into())
-        .spawn(move || {
-            let _ =
-                attached_mcp::control(&installed, attached_mcp::Action::AutoStart, |_, _| Ok(()));
-        });
-}
-
 #[cfg(windows)]
 fn startup_setting(mode: &LaunchMode) -> Option<StartupSetting> {
     use std::ffi::OsString;
@@ -6184,21 +6243,6 @@ fn main() -> std::process::ExitCode {
         if command.as_deref() == Some(std::ffi::OsStr::new("--uninstall")) {
             return uninstall_ui::run_from_installed_apps(args);
         }
-        if command.as_deref() == Some(std::ffi::OsStr::new("--start-attached-if-enabled")) {
-            let installed = args
-                .next()
-                .map(PathBuf::from)
-                .filter(|_| args.next().is_none())
-                .and_then(|path| setup::existing_install_at(&path));
-            return if installed.as_ref().is_some_and(|installed| {
-                attached_mcp::control(installed, attached_mcp::Action::AutoStart, |_, _| Ok(()))
-                    .is_ok()
-            }) {
-                std::process::ExitCode::SUCCESS
-            } else {
-                std::process::ExitCode::FAILURE
-            };
-        }
     }
     if open_app().is_ok() {
         std::process::ExitCode::SUCCESS
@@ -6223,6 +6267,23 @@ fn open_app() -> eframe::Result {
             }
         }
         match args.peek().and_then(|value| value.to_str()) {
+            Some("--start-attached-if-enabled") => {
+                args.next();
+                let target = args
+                    .next()
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute() && args.next().is_none())
+                    .and_then(|path| setup::existing_install_at(&path))
+                    .filter(attached_mcp::configured)
+                    .map_or(MonitorTarget::Missing, |installed| {
+                        MonitorTarget::Installation(installed.data_dir)
+                    });
+                LaunchMode::Controls {
+                    target,
+                    start_hidden: true,
+                    start_server: false,
+                }
+            }
             Some("--apply-update") => {
                 args.next();
                 return update_ui::apply(update_handoff::UpdateRequest::parse(args));
@@ -6294,7 +6355,24 @@ fn open_app() -> eframe::Result {
         title,
         options,
         Box::new(move |creation| {
-            let installer = Installer::new(&creation.egui_ctx, mode);
+            let mut installer = Installer::new(&creation.egui_ctx, mode);
+            if installer.controls.is_some() {
+                installer.load_controls(&creation.egui_ctx);
+                if let Some(installed) = &installer.installed
+                    && let Ok(settings) = setup::saved_install_settings(installed)
+                {
+                    match server_lifecycle::start_comfy(&settings) {
+                        Ok(process) => {
+                            installer.comfy_process = process.map(|process| TrackedServer {
+                                process,
+                                backend: settings.comfy_url,
+                                mcp_url: installed.mcp_url.clone(),
+                            })
+                        }
+                        Err(_) => diagnostics::server_lifecycle("comfy_start_unavailable"),
+                    }
+                }
+            }
             #[cfg(windows)]
             let installer = {
                 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -6350,15 +6428,19 @@ fn open_app() -> eframe::Result {
                     }
                 }
                 if start_server {
-                    installer.load_controls(&creation.egui_ctx);
                     installer.start_panel_server(&creation.egui_ctx, true);
                 } else if start_hidden
-                    && let Some(data) = installer
-                        .controls
+                    && let Some(target) = installer
+                        .installed
                         .as_ref()
-                        .and_then(|controls| controls.data_dir.clone())
+                        .cloned()
+                        .and_then(|installed| AttachedTarget::capture(installed).ok())
                 {
-                    start_attached_at_sign_in(&data);
+                    installer.control_attached_mcp(
+                        &creation.egui_ctx,
+                        target,
+                        attached_mcp::Action::AutoStart,
+                    );
                 }
                 installer
             };

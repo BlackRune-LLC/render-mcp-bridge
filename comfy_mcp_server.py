@@ -4832,12 +4832,18 @@ class BearerAuth:
         self.app = app
         self.installation_key = token.encode()
         self.expected = f"Bearer {token}".encode()
+        self.active_posts = 0
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] == "http":
             if scope.get("path") == "/health":
                 status = "paused" if PAUSE_FLAG.exists() else "ok" if await comfy_up() else "stopped"
                 body = {"mcp": "ok", "comfyui": status}
+                client = scope.get("client")
+                if client and is_loopback(client[0]):
+                    body["jobs_active"] = bool(self.active_posts) or any(
+                        job["status"] in JOB_ACTIVE for job in _jobs.values()
+                    )
                 if managed_id := os.environ.get("RENDER_BRIDGE_MANAGED_ID"):
                     body["wizard_session"] = managed_id
                 challenge = dict(scope.get("headers") or []).get(b"x-render-bridge-challenge", b"")
@@ -4862,6 +4868,13 @@ class BearerAuth:
             supplied = dict(scope.get("headers") or []).get(b"authorization", b"")
             if not hmac.compare_digest(supplied, self.expected):
                 await PlainTextResponse("Unauthorized", status_code=401)(scope, receive, send)
+                return
+            if scope["method"] == "POST" and scope["path"].rstrip("/") == "/mcp":
+                self.active_posts += 1
+                try:
+                    await self.app(scope, receive, send)
+                finally:
+                    self.active_posts -= 1
                 return
         await self.app(scope, receive, send)
 
@@ -5041,8 +5054,9 @@ async def amain() -> None:
     log(f"Render Bridge listening on {', '.join(h for h in MCP_HOSTS if h != NETWORK_ADDRESS)} at port {MCP_PORT}.")
     # Signed upload and download URLs include their own credentials in query strings.
     managed = bool(os.environ.get("RENDER_BRIDGE_MANAGED_ID"))
+    authenticated_app = BearerAuth(app, token)
     server = uvicorn.Server(uvicorn.Config(
-        BearerAuth(app, token), host=MCP_HOSTS[0], port=MCP_PORT, log_level="info", access_log=False,
+        authenticated_app, host=MCP_HOSTS[0], port=MCP_PORT, log_level="info", access_log=False,
         timeout_graceful_shutdown=1 if managed else None,
     ))
     if managed:
@@ -5052,12 +5066,12 @@ async def amain() -> None:
         import threading
 
         def stop_on_wizard_exit() -> None:
-            sys.stdin.read()
-            server.should_exit = True
+            if sys.stdin.readline() != "detach\n":
+                server.should_exit = True
 
         threading.Thread(target=stop_on_wizard_exit, daemon=True).start()
     watcher = asyncio.create_task(idle_watcher())
-    network = (asyncio.create_task(serve_network_address(BearerAuth(app, token), MCP_PORT, server))
+    network = (asyncio.create_task(serve_network_address(authenticated_app, MCP_PORT, server))
                if NETWORK_ADDRESS else None)
     try:
         await server.serve(sockets=sockets)

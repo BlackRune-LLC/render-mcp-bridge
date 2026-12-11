@@ -7,6 +7,7 @@ use base64::Engine;
 use serde::Deserialize;
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
+use crate::server_lifecycle::OwnedProcess;
 use crate::setup::{Installed, lock_install, quiet_command, validate_comfy_url};
 use crate::uninstall::pin_local_directories;
 
@@ -133,6 +134,7 @@ fn stopped_marker(data: &Path, port: u16) -> PathBuf {
 pub(crate) fn control(
     installed: &Installed,
     action: Action,
+    owned: &mut Option<OwnedProcess>,
     preflight: impl FnOnce(&Installed, &Registration) -> Result<(), String>,
 ) -> Result<(), String> {
     let _data_pins = pin_local_directories(&installed.data_dir)?;
@@ -147,7 +149,20 @@ pub(crate) fn control(
     let _launcher_pins = pin_local_directories(root)?;
     preflight(&current, &manifest)?;
     with_stop_setting(&installed.data_dir, manifest.port, action, || {
-        run_controller(&installed.data_dir, &manifest, action)
+        if matches!(action, Action::Stop) {
+            if let Some(process) = owned.as_mut() {
+                process
+                    .stop()
+                    .map_err(|_| "Could not stop the MCP process tree.")?;
+                *owned = None;
+            } else {
+                return Err("This panel can only stop an MCP server that it started.".into());
+            }
+        } else if !owned.as_mut().is_some_and(OwnedProcess::is_running) {
+            let mut process = run_controller(&installed.data_dir, &manifest)?;
+            *owned = process.is_running().then_some(process);
+        }
+        Ok(())
     })
 }
 
@@ -212,27 +227,26 @@ fn powershell(script: &str) -> Result<std::process::Command, String> {
     Ok(command)
 }
 
-fn run_controller(data_dir: &Path, manifest: &Registration, action: Action) -> Result<(), String> {
-    let operation = match action {
-        Action::Start | Action::AutoStart => "start",
-        Action::Stop => "stop",
-    };
+fn run_controller(data_dir: &Path, manifest: &Registration) -> Result<OwnedProcess, String> {
     let system =
         crate::python_install::system_dir().ok_or("Could not run the attached MCP controller.")?;
-    let status = powershell(SCRIPT)?
+    let mut command = powershell(SCRIPT)?;
+    command
         .env("RB_SYSTEM_DIR", system)
         .env("RB_ATTACHED_PORT", manifest.port.to_string())
         .env("RB_ATTACHED_LAUNCHER", &manifest.launcher)
-        .env("RB_ATTACHED_OPERATION", operation)
         .env("RB_ATTACHED_WAIT_SECONDS", START_WAIT_SECONDS.to_string())
-        .env("RENDER_BRIDGE_PIPELINE_DATA_DIR", data_dir)
-        .status()
+        .env("RENDER_BRIDGE_PIPELINE_DATA_DIR", data_dir);
+    let mut process = OwnedProcess::spawn(&mut command)
+        .map_err(|_| "Could not start the attached MCP controller.")?;
+    let status = process
+        .child
+        .wait()
         .map_err(|_| "Could not run the attached MCP controller.")?;
     match status.code() {
-        Some(0) => Ok(()),
+        Some(0) => Ok(process),
         Some(2) => Err("The configured MCP port is occupied by an unverified process.".into()),
         Some(3) => Err("The configured MCP launcher did not start its listener.".into()),
-        Some(4) => Err("The verified MCP listener could not be stopped safely.".into()),
         _ => Err("Could not verify or control the attached MCP server.".into()),
     }
 }
