@@ -46,10 +46,13 @@ class CliTests(unittest.TestCase):
     def start_server(self, listener):
         app = bridge.mcp.streamable_http_app(stateless_http=True, host="127.0.0.1")
 
-        def desktop_reply(_action, body):
+        def desktop_reply(_action, body=b""):
+            if _action == b"S":
+                return {"comfyui": "starting"}
             return {"fixture": json.loads(body[2:])}
 
         self.enterContext(patch.object(bridge, "_app_request", AsyncMock(side_effect=desktop_reply)))
+        self.enterContext(patch.object(bridge, "comfy_up", AsyncMock(return_value=True)))
         # Keep all requests within the MCP app and the mock. No app or backend
         # process is started, even if the host already has an installation.
         server = uvicorn.Server(uvicorn.Config(
@@ -132,6 +135,12 @@ class CliTests(unittest.TestCase):
         self.token_path.unlink()
         self.failure(self.cli("list"), "missing or unreadable")
         self.assertFalse(self.token_path.exists())
+
+    def test_wake_waits_for_comfyui_through_the_authenticated_mcp_tool(self):
+        result = self.success(self.cli("wake"))
+        self.assertEqual(json.loads(result["content"][0]["text"]), {"comfyui": "running"})
+        self.token_path.unlink()
+        self.failure(self.cli("wake"), "missing or unreadable")
 
     def test_invalid_json_and_tool_fail_without_stdout(self):
         self.failure(self.cli("call", "get_appearance", "[]"), "JSON object")

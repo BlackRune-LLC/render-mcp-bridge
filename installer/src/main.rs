@@ -13,6 +13,7 @@ mod cli;
 mod connection;
 mod diagnostics;
 mod discovery;
+mod engine_idle;
 mod first_render;
 mod host_control;
 mod icons;
@@ -1415,6 +1416,8 @@ struct Installer {
     shortcut_message: Option<(String, bool)>,
     running: Option<RunningBridge>,
     comfy_process: Option<TrackedServer>,
+    comfy_idle_watch: Option<engine_idle::Watch>,
+    comfy_idle_stopped: Option<String>,
     #[cfg(windows)]
     attached_process: Option<TrackedServer>,
     verification: Option<Result<serde_json::Value, String>>,
@@ -1567,6 +1570,8 @@ impl Installer {
             shortcut_message: None,
             running: None,
             comfy_process: None,
+            comfy_idle_watch: None,
+            comfy_idle_stopped: None,
             #[cfg(windows)]
             attached_process: None,
             verification: None,
@@ -3949,14 +3954,6 @@ impl Installer {
         let Some(controls) = &mut self.controls else {
             return;
         };
-        if self
-            .comfy_process
-            .as_mut()
-            .is_some_and(|server| !server.process.is_running())
-        {
-            self.comfy_process = None;
-            diagnostics::server_lifecycle("comfy_process_exited");
-        }
         let installed = controls
             .data_dir
             .as_deref()
@@ -4012,7 +4009,12 @@ impl Installer {
         ctx.request_repaint_after(Duration::from_secs(2));
     }
 
-    fn launch_comfy(&mut self, settings: setup::Settings, mcp_url: String) -> Result<bool, String> {
+    fn launch_comfy(
+        &mut self,
+        installed: &Installed,
+        settings: setup::Settings,
+        ctx: &egui::Context,
+    ) -> Result<bool, String> {
         if self
             .comfy_process
             .as_mut()
@@ -4020,20 +4022,89 @@ impl Installer {
         {
             return Ok(true);
         }
+        self.comfy_idle_watch = None;
+        self.comfy_idle_stopped = None;
         self.comfy_process =
             server_lifecycle::start_comfy(&settings)?.map(|process| TrackedServer {
                 process,
                 backend: settings.comfy_url,
-                mcp_url,
+                mcp_url: installed.mcp_url.clone(),
             });
+        self.start_engine_idle_watch(&installed.data_dir, ctx);
         Ok(self.comfy_process.is_some())
+    }
+
+    fn start_engine_idle_watch(&mut self, data_dir: &Path, ctx: &egui::Context) {
+        let Some(server) = self.comfy_process.as_ref() else {
+            return;
+        };
+        let Ok(options) = server_options::load(data_dir) else {
+            return;
+        };
+        let minutes = options.idle_stop_min.unwrap_or(10.0);
+        if minutes > 0.0 {
+            self.comfy_idle_watch = engine_idle::Watch::start(
+                server.backend.clone(),
+                server.mcp_url.clone(),
+                Duration::from_secs_f64(minutes * 60.0),
+                ctx.clone(),
+            )
+            .ok();
+        }
+    }
+
+    fn check_engine_idle(&mut self) {
+        let busy =
+            self.worker.is_some() || self.update_in_progress() || self.pipelines.submitting_test();
+        let Some(server) = self.comfy_process.as_mut() else {
+            return;
+        };
+        if !server.process.is_running() {
+            self.comfy_process = None;
+            self.comfy_idle_watch = None;
+            diagnostics::server_lifecycle("comfy_process_exited");
+            return;
+        }
+        let Some(watch) = self.comfy_idle_watch.as_mut() else {
+            return;
+        };
+        if busy {
+            watch.note_demand();
+        } else if let Some(history) = watch.history_if_due() {
+            // Check the queue again immediately before terminating our process.
+            let stopped = server_lifecycle::stop_if_idle(&mut server.process, || {
+                engine_idle::confirm_idle(&server.backend, &server.mcp_url, &history)
+            });
+            if stopped.is_ok() {
+                self.comfy_idle_stopped = Some(server.backend.clone());
+                self.comfy_process = None;
+                self.comfy_idle_watch = None;
+                diagnostics::server_lifecycle("comfy_stopped_after_idle");
+            } else {
+                watch.note_demand();
+            }
+        }
     }
 
     fn handle_host_control(
         &mut self,
         action: host_control::Action,
+        ctx: &egui::Context,
     ) -> Result<&'static str, String> {
         use host_control::Action;
+        if action == Action::Status {
+            return Ok(
+                if self.comfy_idle_stopped.as_deref().is_some_and(|backend| {
+                    self.running
+                        .as_ref()
+                        .is_some_and(|bridge| bridge.backend_url() == backend)
+                }) {
+                    "idle_stopped"
+                } else {
+                    "stopped"
+                },
+            );
+        }
         if self.worker.is_some() || self.update_in_progress() {
             return Err("The desktop app is busy. Try again after it finishes.".into());
         }
@@ -4051,6 +4122,9 @@ impl Installer {
             .filter(Installed::may_manage_server)
             .ok_or("The desktop app has no active managed installation.")?;
         let settings = setup::saved_install_settings(&installed)?;
+        if action != Action::Stop && gpu_mode(&installed) != Some(GpuMode::Images) {
+            return Err("Switch Render Bridge to Images mode before starting ComfyUI.".into());
+        }
         if !self.running.as_ref().is_some_and(|bridge| {
             bridge.mcp_url == installed.mcp_url && bridge.matches_settings(&settings)
         }) {
@@ -4065,18 +4139,23 @@ impl Installer {
             .is_some_and(|server| !server.process.is_running())
         {
             self.comfy_process = None;
+            self.comfy_idle_watch = None;
         }
         if let Some(server) = self.comfy_process.as_mut() {
             if server.backend != settings.comfy_url || server.mcp_url != installed.mcp_url {
                 return Err("The app's tracked ComfyUI belongs to a different setup.".into());
             }
             if action == Action::Start {
+                if let Some(watch) = self.comfy_idle_watch.as_mut() {
+                    watch.note_demand();
+                }
                 return Ok("already_running");
             }
             server_lifecycle::stop_if_idle(&mut server.process, || {
                 jobs::check(&server.backend).map(|queue| queue.is_idle())
             })?;
             self.comfy_process = None;
+            self.comfy_idle_watch = None;
         } else if action != Action::Start {
             let url = url::Url::parse(&settings.comfy_url)
                 .map_err(|_| "The saved ComfyUI address is invalid.")?;
@@ -4088,9 +4167,10 @@ impl Installer {
             }
         }
         if action == Action::Stop {
+            self.comfy_idle_stopped = None;
             return Ok("stopped");
         }
-        if self.launch_comfy(settings, installed.mcp_url)? {
+        if self.launch_comfy(&installed, settings, ctx)? {
             Ok("starting")
         } else if action == Action::Start {
             Ok("already_running")
@@ -4424,7 +4504,11 @@ impl Installer {
                         }
                         return;
                     }
-                    if let Some(queue) = self.controls.as_mut().and_then(|controls| controls.queue.as_mut()) {
+                    if self.comfy_idle_stopped.as_ref().is_some_and(|backend| {
+                        self.controls.as_ref().and_then(|controls| controls.backend_url.as_ref()) == Some(backend)
+                    }) {
+                        status(ui, "ComfyUI stopped after idle", "An agent job or the wake command will start it again.", MUTED);
+                    } else if let Some(queue) = self.controls.as_mut().and_then(|controls| controls.queue.as_mut()) {
                         queue.show_card(ui);
                     } else {
                         status(ui, "Queue status unavailable",
@@ -4648,11 +4732,12 @@ impl eframe::App for Installer {
                     "Desktop app preferences are available on Windows.".into(),
                 )),
                 lifecycle => reply.send(
-                    self.handle_host_control(lifecycle)
+                    self.handle_host_control(lifecycle, ctx)
                         .map(|status| serde_json::json!({"comfyui": status})),
                 ),
             });
         }
+        self.check_engine_idle();
         #[cfg(windows)]
         if self.finish_requested && self.worker.is_none() {
             self.finish_requested = false;
@@ -6644,11 +6729,21 @@ fn open_app() -> eframe::Result {
             let mut installer = Installer::new(&creation.egui_ctx, mode);
             if installer.controls.is_some() {
                 installer.load_controls(&creation.egui_ctx);
-                if let Some(installed) = installer.installed.clone()
-                    && let Ok(settings) = setup::saved_install_settings(&installed)
-                    && installer.launch_comfy(settings, installed.mcp_url).is_err()
+                if let Some(installed) = installer
+                    .installed
+                    .clone()
+                    .filter(Installed::may_manage_server)
                 {
-                    diagnostics::server_lifecycle("comfy_start_unavailable");
+                    if installer.comfy_process.is_some() {
+                        installer.start_engine_idle_watch(&installed.data_dir, &creation.egui_ctx);
+                    } else if gpu_mode(&installed) == Some(GpuMode::Images)
+                        && let Ok(settings) = setup::saved_install_settings(&installed)
+                        && installer
+                            .launch_comfy(&installed, settings, &creation.egui_ctx)
+                            .is_err()
+                    {
+                        diagnostics::server_lifecycle("comfy_start_unavailable");
+                    }
                 }
             }
             #[cfg(windows)]

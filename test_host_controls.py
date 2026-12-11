@@ -15,6 +15,49 @@ import comfy_mcp_server as bridge
 
 
 class HostControlsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_engine_demand_shares_wake_and_waits_for_readiness(self):
+        checked = asyncio.Event()
+        ready = asyncio.Event()
+
+        async def stats(*, timeout=3):
+            checked.set()
+            return ready.is_set()
+
+        with patch.dict(bridge.os.environ, {"RENDER_BRIDGE_APP_CONTROL": "fixture"}), \
+                patch.object(bridge, "comfy_up", stats), \
+                patch.object(bridge, "_app_request", AsyncMock(return_value={"comfyui": "starting"})) as panel:
+            first = asyncio.create_task(bridge.ensure_comfy())
+            second = asyncio.create_task(bridge.ensure_comfy())
+            try:
+                await asyncio.wait_for(checked.wait(), 2)
+                panel.assert_awaited_once_with(b"S")
+                self.assertFalse(first.done())
+                self.assertFalse(second.done())
+            finally:
+                ready.set()
+                await asyncio.gather(first, second)
+
+    async def test_failed_wake_can_be_retried(self):
+        with patch.dict(bridge.os.environ, {"RENDER_BRIDGE_APP_CONTROL": "fixture"}), \
+                patch.object(bridge, "comfy_up", AsyncMock(return_value=True)), \
+                patch.object(bridge, "_app_request", AsyncMock(side_effect=[
+                    bridge.ToolError("Could not start the selected ComfyUI build."),
+                    {"comfyui": "starting"},
+                ])) as panel:
+            with self.assertRaisesRegex(bridge.ToolError, "Could not start"):
+                await bridge.ensure_comfy()
+            await bridge.ensure_comfy()
+            self.assertEqual(panel.await_count, 2)
+
+    async def test_server_status_reports_idle_stop_without_waking(self):
+        with patch.dict(bridge.os.environ, {"RENDER_BRIDGE_APP_CONTROL": "fixture"}), \
+                patch.object(bridge, "comfy_up", AsyncMock(return_value=False)), \
+                patch.object(bridge, "_app_request", AsyncMock(return_value={"comfyui": "idle_stopped"})) as panel:
+            status = json.loads(await bridge.server_status())
+            self.assertFalse(status["comfyui_running"])
+            self.assertEqual(status["comfyui_state"], "idle_stopped")
+            panel.assert_awaited_once_with(b"Q")
+
     async def test_app_preferences_require_auth_and_validate_before_contacting_app(self):
         calls = {
             "get_app_diagnostics": {},
@@ -70,6 +113,11 @@ class HostControlsTests(unittest.IsolatedAsyncioTestCase):
                 writer.write(nonce)
                 await writer.drain()
                 header = await reader.readexactly(33)
+                if header[:1] == b"S":
+                    self.assertEqual(header[1:], hmac.digest(key, nonce + b"S", "sha256"))
+                    writer.write(b'{"comfyui":"already_running"}\n')
+                    await writer.drain()
+                    return
                 length = await reader.readexactly(2)
                 body = await reader.readexactly(int.from_bytes(length, "big"))
                 self.assertEqual(header[:1], b"C")
@@ -92,7 +140,8 @@ class HostControlsTests(unittest.IsolatedAsyncioTestCase):
                     headers={"Accept": "application/json, text/event-stream"},
                 ) as client:
             port = server.sockets[0].getsockname()[1]
-            with patch.dict(bridge.os.environ, {"RENDER_BRIDGE_APP_CONTROL": f"{port}:{key.hex()}"}):
+            with patch.dict(bridge.os.environ, {"RENDER_BRIDGE_APP_CONTROL": f"{port}:{key.hex()}"}), \
+                    patch.object(bridge, "comfy_up", AsyncMock(return_value=True)):
                 for name, arguments in {
                     "list_nodes": {}, "list_node_packs": {}, "list_model_packs": {},
                     "download_model_pack": {"name": "Z-Image Turbo"},
@@ -145,8 +194,9 @@ class HostControlsTests(unittest.IsolatedAsyncioTestCase):
 
         async with await asyncio.start_server(panel, "127.0.0.1", 0) as server:
             port = server.sockets[0].getsockname()[1]
-            with patch.dict(bridge.os.environ, {"RENDER_BRIDGE_APP_CONTROL": f"{port}:{key.hex()}"}):
-                self.assertEqual(await bridge.start_comfyui(), {"comfyui": "starting"})
+            with patch.dict(bridge.os.environ, {"RENDER_BRIDGE_APP_CONTROL": f"{port}:{key.hex()}"}), \
+                    patch.object(bridge, "comfy_up", AsyncMock(return_value=True)):
+                self.assertEqual(await bridge.start_comfyui(), {"comfyui": "running"})
                 self.assertEqual(await bridge.stop_comfyui(), {"comfyui": "stopped"})
                 self.assertEqual(await bridge.restart_comfyui(), {"comfyui": "starting"})
             self.assertEqual(seen, [b"S", b"T", b"R"])

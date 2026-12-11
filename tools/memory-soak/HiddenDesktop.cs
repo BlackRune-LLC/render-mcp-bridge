@@ -7,7 +7,7 @@ using System.Text;
 public sealed class HiddenDesktop : IDisposable
 {
     IntPtr desktopHandle;
-    public int ProcessId { get; }
+    public int ProcessId { get; private set; }
 
     HiddenDesktop(IntPtr desktopHandle, int processId)
     {

@@ -21,3 +21,13 @@ Pass the path to a Windows virtual environment's `Scripts\python.exe` to record 
 `summary.csv` reports private memory, working set, and private-memory growth from the first sample at or after five minutes through the end of the run. Short runs use a shorter warm-up. `soak.csv` has every sample, including process handles, threads, and CPU time. Module lists and private allocation maps help explain startup differences. Graphics drivers and other software on the host affect these measurements, so compare repeated runs and private allocation profiles before attributing a difference to code.
 
 After the comparison exits, remove its output directory, including the disposable credentials, and the scratch binaries when you are done with them.
+
+## Managed engine smoke test
+
+Run `managed_idle.py` with the scratch virtual environment that has the pinned dependencies. Pass a separate app-role build and an existing scratch directory.
+
+```powershell
+& <scratch-venv-python> -B tools/memory-soak/managed_idle.py <app-binary> <scratch-directory>
+```
+
+The test launches a disposable installation on a private Windows desktop and uses a loopback engine stand-in. It checks that work and unknown queues prevent idle stop, that MCP and CLI requests wake a single ready engine, and that startup failures can be retried. It also checks an externally launched process and samples the private memory and working set of the entire app process tree while the engine is stopped. The test removes its disposable profile after it exits.

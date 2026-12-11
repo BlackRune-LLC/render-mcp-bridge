@@ -8,8 +8,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
 
-const USAGE: &str =
-    "Usage: Render Bridge cli [--data-dir PATH] list | describe TOOL | call TOOL [JSON | --stdin]";
+const USAGE: &str = "Usage: Render Bridge cli [--data-dir PATH] wake | list | describe TOOL | call TOOL [JSON | --stdin]";
 const PROTOCOL: &str = "2025-11-25";
 const TOKEN_LIMIT: u64 = 4096;
 const MESSAGE_LIMIT: u64 = 64 * 1024 * 1024;
@@ -73,6 +72,7 @@ fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), String> {
         .collect::<Result<_, _>>()?;
     let action = match (command.to_str(), args.as_slice()) {
         (Some("list"), []) => Action::List,
+        (Some("wake"), []) => Action::Call("start_comfyui", json!({})),
         (Some("describe"), [name]) if !name.is_empty() => Action::Describe(name),
         (Some("call"), [name]) if !name.is_empty() => Action::Call(name, json!({})),
         (Some("call"), [name, input]) if !name.is_empty() => {
