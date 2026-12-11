@@ -64,7 +64,7 @@ impl Watch {
             .spawn(move || {
                 let agent = setup::loopback_agent(INTERVAL);
                 loop {
-                    let history = idle_history(&agent, &backend, &mcp_url);
+                    let history = idle_history(&agent, &backend, &mcp_url, true);
                     let now = Instant::now();
                     let mut result = samples.lock().unwrap();
                     result.observe(now, history);
@@ -101,15 +101,28 @@ impl Watch {
     }
 }
 
-pub(crate) fn confirm_idle(backend: &str, mcp_url: &str, history: &str) -> Result<bool, String> {
+pub(crate) fn confirm_idle(
+    backend: &str,
+    mcp_url: &str,
+    history: &str,
+    bridge_can_wake: bool,
+) -> Result<bool, String> {
     let agent = setup::loopback_agent(INTERVAL);
-    Ok(idle_history(&agent, backend, mcp_url).as_deref() == Some(history))
+    Ok(idle_history(&agent, backend, mcp_url, bridge_can_wake).as_deref() == Some(history))
 }
 
-fn idle_history(agent: &ureq::Agent, backend: &str, mcp_url: &str) -> Option<String> {
+fn idle_history(
+    agent: &ureq::Agent,
+    backend: &str,
+    mcp_url: &str,
+    bridge_can_wake: bool,
+) -> Option<String> {
     let origin = mcp_url.strip_suffix("/mcp")?;
     let origin = url::Url::parse(&setup::validate_comfy_url(origin).ok()?).ok()?;
-    if server_lifecycle::port_answers(&origin) && connection::jobs_active(mcp_url) != Ok(false) {
+    // A separately launched Bridge can report work but cannot wake our engine.
+    if server_lifecycle::port_answers(&origin)
+        && (!bridge_can_wake || connection::jobs_active(mcp_url) != Ok(false))
+    {
         return None;
     }
     let history = setup::fetch_json(agent, backend, "/history?max_items=1")?;

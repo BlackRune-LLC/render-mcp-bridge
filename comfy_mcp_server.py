@@ -22,6 +22,7 @@ import random
 import re
 import secrets
 import socket
+import subprocess
 import shutil
 import stat
 import time
@@ -3419,6 +3420,8 @@ async def add_pipeline(name: str, workflow: dict[str, Any]) -> dict[str, Any]:
     if _pipeline_import_lock.locked():
         raise ToolError("Render Bridge is checking another pipeline. Try again in a moment.")
     async with _pipeline_import_lock:
+        if os.environ.get("RENDER_BRIDGE_APP_CONTROL"):
+            await ensure_comfy()
         try:
             process = await asyncio.create_subprocess_exec(
                 str(monitor),
@@ -4739,6 +4742,9 @@ async def serve_signed_file(scope: dict[str, Any], receive: Any, send: Any) -> N
     if exp < time.time() or not hmac.compare_digest(sig, _link_sig(filename, subfolder, ftype, exp)):
         await PlainTextResponse("Download link is invalid or expired.", status_code=403)(scope, receive, send)
         return
+    if _host_lifecycle_lock.locked():
+        await PlainTextResponse("ComfyUI lifecycle operation in progress", status_code=503)(scope, receive, send)
+        return
     _active_downloads += 1
     try:
         if os.environ.get("RENDER_BRIDGE_APP_CONTROL") and not PAUSE_FLAG.exists():
@@ -5229,6 +5235,8 @@ async def _app_json_request(action: bytes, operation: str, **arguments: Any) -> 
 
 
 async def _catalog_request(operation: str, **arguments: Any) -> dict[str, Any]:
+    if operation in {"list_nodes", "download_model_pack", "repair_model_pack"}:
+        await ensure_comfy()
     return await _app_json_request(b"C", operation, **arguments)
 
 
@@ -5283,7 +5291,6 @@ async def list_nodes(offset: int = 0) -> dict[str, Any]:
     """List loaded ComfyUI nodes. Use next_offset to request the next page."""
     if not 0 <= offset <= 8192:
         raise ToolError("Node inventory offset must be between 0 and 8192.")
-    await ensure_comfy()
     return await _catalog_request("list_nodes", offset=offset)
 
 

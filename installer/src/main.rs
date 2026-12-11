@@ -4054,8 +4054,10 @@ impl Installer {
     }
 
     fn check_engine_idle(&mut self) {
-        let busy =
-            self.worker.is_some() || self.update_in_progress() || self.pipelines.submitting_test();
+        let busy = self.worker.is_some()
+            || self.update_in_progress()
+            || self.model_manager.downloading()
+            || self.pipelines.submitting_test();
         let Some(server) = self.comfy_process.as_mut() else {
             return;
         };
@@ -4071,9 +4073,14 @@ impl Installer {
         if busy {
             watch.note_demand();
         } else if let Some(history) = watch.history_if_due() {
+            let can_wake = self.running.as_ref().is_some_and(|bridge| {
+                bridge.control.is_some()
+                    && bridge.backend_url() == server.backend
+                    && bridge.mcp_url == server.mcp_url
+            });
             // Check the queue again immediately before terminating our process.
             let stopped = server_lifecycle::stop_if_idle(&mut server.process, || {
-                engine_idle::confirm_idle(&server.backend, &server.mcp_url, &history)
+                engine_idle::confirm_idle(&server.backend, &server.mcp_url, &history, can_wake)
             });
             if stopped.is_ok() {
                 self.comfy_idle_stopped = Some(server.backend.clone());

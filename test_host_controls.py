@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import tempfile
+from types import SimpleNamespace
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -57,6 +58,37 @@ class HostControlsTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(status["comfyui_running"])
             self.assertEqual(status["comfyui_state"], "idle_stopped")
             panel.assert_awaited_once_with(b"Q")
+
+    async def test_managed_pipeline_import_propagates_a_start_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            monitor = Path(directory) / "monitor" / "RenderBridgeMonitor.exe"
+            monitor.parent.mkdir()
+            monitor.touch()
+            env = {"RENDER_BRIDGE_PIPELINE_DATA_DIR": directory, "RENDER_BRIDGE_APP_CONTROL": "fixture"}
+            process = SimpleNamespace(returncode=0, communicate=AsyncMock(return_value=(
+                b'{"id":"fixture","name":"Fixture"}', b"",
+            )))
+            with patch.dict(bridge.os.environ, env), \
+                    patch.object(bridge, "_app_request", AsyncMock(side_effect=bridge.ToolError("Engine failed"))), \
+                    patch.object(bridge.asyncio, "create_subprocess_exec", AsyncMock(return_value=process)) as importer:
+                with self.assertRaisesRegex(bridge.ToolError, "Engine failed"):
+                    await bridge.add_pipeline("Fixture", {"1": {"class_type": "Fixture", "inputs": {}}})
+                importer.assert_not_awaited()
+                with patch.object(bridge, "_app_request", AsyncMock(return_value={"comfyui": "starting"})) as panel, \
+                        patch.object(bridge, "comfy_up", AsyncMock(return_value=True)):
+                    self.assertEqual((await bridge.add_pipeline("Fixture", {}))["id"], "fixture")
+                    panel.assert_awaited_once_with(b"S")
+                    importer.assert_awaited_once()
+
+    async def test_catalog_operations_that_read_the_engine_wait_for_it(self):
+        with patch.object(bridge, "ensure_comfy", AsyncMock(side_effect=bridge.ToolError("Engine failed"))) as ready, \
+                patch.object(bridge, "_app_request", AsyncMock(return_value={})) as panel:
+            for fn, args in [(bridge.list_nodes, ()), (bridge.download_model_pack, ("Fixture",)),
+                             (bridge.repair_model_pack, ("Fixture",))]:
+                with self.assertRaisesRegex(bridge.ToolError, "Engine failed"):
+                    await fn(*args)
+            self.assertEqual(ready.await_count, 3)
+            panel.assert_not_awaited()
 
     async def test_app_preferences_require_auth_and_validate_before_contacting_app(self):
         calls = {
