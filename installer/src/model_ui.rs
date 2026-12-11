@@ -51,7 +51,7 @@ enum ModelTab {
 
 #[derive(Default)]
 pub struct ModelManager {
-    catalog: crate::catalog_control::Catalog,
+    pub(crate) catalog: crate::catalog_control::Catalog,
     connection: Option<Connection>,
     selected: Option<PathBuf>,
     destination_changed: bool,
@@ -81,6 +81,10 @@ impl ModelManager {
         if let Some(transfer) = &self.transfer {
             transfer.cancel.store(true, Ordering::Relaxed);
         }
+    }
+
+    pub(crate) fn desktop_transfer_active(&self) -> bool {
+        self.transfer.is_some()
     }
 
     pub(crate) fn handle_catalog(

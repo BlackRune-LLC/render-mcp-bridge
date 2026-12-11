@@ -46,6 +46,7 @@ import httpx
 import uvicorn
 from mcp.server._otel import OpenTelemetryMiddleware
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.context import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types import CallToolResult, ImageContent, TextContent, ToolAnnotations
@@ -5152,6 +5153,18 @@ class _AppControlUnavailable(ToolError):
     pass
 
 
+# Allow the desktop's five-minute deadline plus transport overhead.
+_CONFIRMATION_REPLY_TIMEOUT = 310
+
+
+def _agent_name(ctx: Context) -> dict[str, str]:
+    if ctx is None:
+        return {}
+    client = ctx.request_context.session.client_params
+    name = client.client_info.name if client else None
+    return {"_agent_name": name} if name and len(name.encode()) <= 160 else {}
+
+
 async def _app_request(action: bytes, body: bytes = b"", *, timeout: float | None = None) -> dict[str, Any]:
     try:
         port, key = os.environ.get("RENDER_BRIDGE_APP_CONTROL", "").split(":")
@@ -5159,19 +5172,22 @@ async def _app_request(action: bytes, body: bytes = b"", *, timeout: float | Non
         if len(secret) != 32 or not 1 <= int(port) <= 65535:
             raise ValueError
     except ValueError:
-        raise ToolError("This operation requires a Bridge started by the desktop app.") from None
+        raise _AppControlUnavailable("The desktop app is unavailable. Open Render Bridge and connect its Bridge.") from None
     try:
         async with asyncio.timeout(timeout if timeout is not None else (0.5 if action == b"Q" else 10)):
             try:
                 reader, writer = await asyncio.open_connection("127.0.0.1", int(port), limit=4 * 1024 * 1024)
             except ConnectionRefusedError:
-                raise _AppControlUnavailable("Open the Render Bridge desktop app to control ComfyUI.") from None
+                raise _AppControlUnavailable("The desktop app is unavailable. Open Render Bridge and try again.") from None
             try:
                 nonce = await reader.readexactly(16)
                 writer.write(action + hmac.digest(secret, nonce + action + body, "sha256") + body)
                 await writer.drain()
                 # The app sends one bounded line followed by EOF.
-                reply = json.loads(await reader.readline())
+                line = await reader.readline()
+                if not line and timeout == _CONFIRMATION_REPLY_TIMEOUT:
+                    raise _AppControlUnavailable("The desktop app closed before confirming the operation.")
+                reply = json.loads(line)
             finally:
                 writer.close()
                 await writer.wait_closed()
@@ -5230,11 +5246,23 @@ async def restart_comfyui() -> dict[str, str]:
     return await _control_comfyui(b"R")
 
 
+def _encode_app_operation(operation: str, arguments: dict[str, Any]) -> bytes:
+    name = arguments.pop("_agent_name", None)
+    request = {"operation": operation, **arguments}
+    if name:
+        request = {"agent_name": name, "request": request}
+    return json.dumps(request, ensure_ascii=False).encode()
+
+
 async def _app_json_request(action: bytes, operation: str, **arguments: Any) -> dict[str, Any]:
-    encoded = json.dumps({"operation": operation, **arguments}, ensure_ascii=False).encode()
+    encoded = _encode_app_operation(operation, arguments)
     if len(encoded) > (20 * 1024 if action == b"P" else 1024):
         raise ToolError("Desktop app request exceeds the size limit.")
     body = len(encoded).to_bytes(2, "big") + encoded
+    if operation in {"download_model_pack", "repair_model_pack", "download_model"} or (
+        operation == "set_start_at_sign_in" and arguments.get("enabled") is True
+    ):
+        return await _app_request(action, body, timeout=_CONFIRMATION_REPLY_TIMEOUT)
     if operation == "check_prerequisites":
         return await _app_request(action, body, timeout=90)
     if operation in {"get_network_state", "list_installed_models"}:
@@ -5243,16 +5271,17 @@ async def _app_json_request(action: bytes, operation: str, **arguments: Any) -> 
 
 
 async def _catalog_request(operation: str, **arguments: Any) -> dict[str, Any]:
-    if operation in {"list_nodes", "download_model_pack", "repair_model_pack"}:
+    if operation == "list_nodes":
         await ensure_comfy()
     return await _app_json_request(b"C", operation, **arguments)
 
 
 async def _desktop_action(operation: str, **arguments: Any) -> dict[str, Any]:
-    encoded = json.dumps({"operation": operation, **arguments}, ensure_ascii=False).encode()
+    encoded = _encode_app_operation(operation, arguments)
     if len(encoded) > 2 * 1024 * 1024 + 8192:
         raise ToolError("Desktop app request exceeds the size limit.")
-    return await _app_request(b"G", len(encoded).to_bytes(4, "big") + encoded, timeout=30)
+    timeout = _CONFIRMATION_REPLY_TIMEOUT if operation == "resume_model_pack" else 30
+    return await _app_request(b"G", len(encoded).to_bytes(4, "big") + encoded, timeout=timeout)
 
 
 @mcp.tool(structured_output=False)
@@ -5274,9 +5303,9 @@ async def pause_model_pack(transfer_id: StrictInt) -> dict[str, Any]:
 
 
 @mcp.tool(structured_output=False)
-async def resume_model_pack(transfer_id: StrictInt) -> dict[str, Any]:
+async def resume_model_pack(transfer_id: StrictInt, ctx: Context = None) -> dict[str, Any]:
     """Resume the same paused transfer after its worker has stopped."""
-    return await _desktop_action("resume_model_pack", transfer_id=transfer_id)
+    return await _desktop_action("resume_model_pack", transfer_id=transfer_id, **_agent_name(ctx))
 
 
 @mcp.tool(structured_output=False)
@@ -5374,9 +5403,9 @@ async def get_start_at_sign_in() -> dict[str, Any]:
 
 
 @mcp.tool(structured_output=False)
-async def set_start_at_sign_in(enabled: StrictBool) -> dict[str, Any]:
+async def set_start_at_sign_in(enabled: StrictBool, ctx: Context = None) -> dict[str, Any]:
     """Enable or disable this installation's desktop app at Windows sign-in."""
-    return await _preferences_request("set_start_at_sign_in", enabled=enabled)
+    return await _preferences_request("set_start_at_sign_in", enabled=enabled, **_agent_name(ctx))
 
 
 @mcp.tool(structured_output=False)
@@ -5495,15 +5524,28 @@ async def verify_model_pack(name: str) -> dict[str, Any]:
 
 
 @mcp.tool(structured_output=False)
-async def download_model_pack(name: str) -> dict[str, Any]:
-    """Start downloading missing files for an exact catalog pack name. Poll model_pack_status."""
-    return await _catalog_request("download_model_pack", name=name)
+async def download_model(repository: str, revision: str, filename: str, category: str, ctx: Context = None) -> dict[str, Any]:
+    """Ask the app to download one public Hugging Face .safetensors file.
+
+    Use owner/repository, a full commit ID, a root-level filename and a ComfyUI
+    model category. After approval, follow the transfer with model_pack_status.
+    """
+    return await _catalog_request(
+        "download_model", repository=repository, revision=revision, filename=filename,
+        category=category, **_agent_name(ctx),
+    )
 
 
 @mcp.tool(structured_output=False)
-async def repair_model_pack(name: str) -> dict[str, Any]:
+async def download_model_pack(name: str, ctx: Context = None) -> dict[str, Any]:
+    """Start downloading missing files for an exact catalog pack name. Poll model_pack_status."""
+    return await _catalog_request("download_model_pack", name=name, **_agent_name(ctx))
+
+
+@mcp.tool(structured_output=False)
+async def repair_model_pack(name: str, ctx: Context = None) -> dict[str, Any]:
     """Verify installed pack files and replace mismatches while keeping backups. Poll model_pack_status."""
-    return await _catalog_request("repair_model_pack", name=name)
+    return await _catalog_request("repair_model_pack", name=name, **_agent_name(ctx))
 
 
 @mcp.tool(structured_output=False)

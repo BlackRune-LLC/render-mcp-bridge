@@ -10,11 +10,13 @@ mod asset_ui;
 mod attached_mcp;
 mod catalog_control;
 mod cli;
+mod confirmation;
 mod connection;
 mod desktop_actions;
 mod diagnostics;
 mod discovery;
 mod engine_idle;
+mod external_model;
 mod first_render;
 mod host_control;
 mod icons;
@@ -1378,6 +1380,7 @@ struct Installer {
     #[cfg(windows)]
     server_editor: server_ui::ServerEditor,
     install_assets: asset_ui::AssetEditor,
+    confirmations: confirmation::Queue,
     model_manager: model_ui::ModelManager,
     workspace_tab: WorkspaceTab,
     compact_window_size: Option<Vec2>,
@@ -1533,6 +1536,7 @@ impl Installer {
             #[cfg(windows)]
             server_editor: server_ui::ServerEditor::default(),
             install_assets: asset_ui::AssetEditor::default(),
+            confirmations: confirmation::Queue::default(),
             model_manager: model_ui::ModelManager::default(),
             workspace_tab: WorkspaceTab::Jobs,
             compact_window_size: None,
@@ -4204,11 +4208,41 @@ impl Installer {
             ));
             return;
         }
-        match self.active_control_installation() {
-            Ok((installed, settings)) => self
+        let (installed, settings) = match self.active_control_installation() {
+            Ok(active) => active,
+            Err(error) => return reply.send(Err(error)),
+        };
+        use catalog_control::Operation::*;
+        match operation {
+            DownloadModelPack { .. }
+            | RepairModelPack { .. }
+            | ResumeModelPack { .. }
+            | DownloadModel { .. } => {
+                let wake =
+                    !matches!(operation, ResumeModelPack { .. }) && installed.may_manage_server();
+                let prepare = match self
+                    .model_manager
+                    .catalog
+                    .confirmation(operation, installed, settings, wake)
+                {
+                    Ok(prepare) => prepare,
+                    Err(error) => return reply.send(Err(error)),
+                };
+                if !self.confirmations.has_capacity() {
+                    return reply.send(Err(
+                        "The confirmation queue is full. Try again later.".into()
+                    ));
+                }
+                if wake
+                    && let Err(error) = self.handle_host_control(host_control::Action::Start, ctx)
+                {
+                    return reply.send(Err(error));
+                }
+                self.confirmations.submit(ctx, reply, prepare);
+            }
+            _ => self
                 .model_manager
                 .handle_catalog(operation, installed, settings, ctx, reply),
-            Err(message) => reply.send(Err(message)),
         }
     }
 
@@ -4239,8 +4273,7 @@ impl Installer {
                 } else {
                     catalog_control::Operation::ResumeModelPack { transfer_id }
                 };
-                self.model_manager
-                    .handle_catalog(control, installed, settings, ctx, reply);
+                self.handle_catalog_control(control, ctx, reply);
             }
             InspectStagedNodePack {} | DiscardStagedNodePack { .. } => {
                 let discard = match &operation {
@@ -4876,11 +4909,21 @@ impl eframe::App for Installer {
                     tray.server_action.take()
                 });
                 if let Some(action) = action {
+                    if matches!(action, ServerAction::Exit) {
+                        self.confirmations.dismiss("The desktop app is closing.");
+                    }
                     if matches!(action, ServerAction::Start | ServerAction::Stop) {
                         self.load_controls(ctx);
                         self.select_workspace(ctx, WorkspaceTab::Jobs);
                     }
                     self.request_server_action(ctx, action);
+                }
+                if self.tray_panel.as_ref().is_some_and(|tray| tray.exiting) {
+                    self.confirmations.dismiss("The desktop app is closing.");
+                } else if ctx.input(|input| input.viewport().close_requested()) {
+                    self.confirmations.dismiss("Denied by the user.");
+                } else {
+                    confirmation::Queue::update(self, ctx, hidden);
                 }
                 if hidden {
                     return;
@@ -4900,6 +4943,11 @@ impl eframe::App for Installer {
             return;
         }
         let close_requested = ctx.input(|input| input.viewport().close_requested());
+        if close_requested {
+            self.confirmations.dismiss("Denied by the user.");
+        } else {
+            confirmation::Queue::update(self, ctx, false);
+        }
         #[cfg(windows)]
         if close_requested && self.uninstall.is_running() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -4947,6 +4995,7 @@ impl eframe::App for Installer {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.confirmations.dismiss("The desktop app is closing.");
         let mut servers = Vec::new();
         let mut backends = std::collections::BTreeSet::new();
         let mut mcp_endpoints = std::collections::BTreeSet::new();

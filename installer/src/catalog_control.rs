@@ -28,6 +28,12 @@ pub(crate) enum Operation {
     },
     ListNodePacks,
     ListModelPacks,
+    DownloadModel {
+        repository: String,
+        revision: String,
+        filename: String,
+        category: String,
+    },
     DownloadModelPack {
         name: String,
     },
@@ -70,7 +76,9 @@ pub(crate) struct Catalog {
 struct Transfer {
     id: u64,
     data_dir: PathBuf,
-    pack: &'static str,
+    pack: String,
+    catalog_pack: Option<&'static Pipeline>,
+    license: String,
     cancel: Arc<AtomicBool>,
     progress: Arc<Mutex<Progress>>,
     result: Receiver<Result<Value, String>>,
@@ -111,6 +119,70 @@ fn pack(name: &str) -> Result<&'static Pipeline, String> {
 }
 
 impl Catalog {
+    pub(crate) fn confirmation(
+        &mut self,
+        operation: Operation,
+        installed: Installed,
+        settings: Settings,
+        wake: bool,
+    ) -> Result<
+        impl FnOnce(&AtomicBool) -> Result<crate::confirmation::Prompt, String> + Send + 'static,
+        String,
+    > {
+        use Operation::*;
+        self.update();
+        let selected = model_library::load_destination(&installed.data_dir);
+        let request = match operation {
+            ResumeModelPack { transfer_id } => {
+                let transfer = self.transfer.as_ref().filter(|transfer| {
+                    transfer.id == transfer_id && transfer.data_dir == installed.data_dir
+                        && transfer.pause
+                        && matches!(&transfer.outcome, Some(Err(error)) if error == model_download::ABORTED)
+                        && transfer.destination == selected
+                        && transfer.backend == settings.comfy_url
+                        && transfer.model_root == Path::new(&settings.comfy_root).join("models")
+                }).ok_or("No matching paused model transfer for the current destination.")?;
+                let plan = transfer
+                    .resumable
+                    .lock()
+                    .map_err(|_| "The paused transfer plan is unavailable.")?;
+                ModelRequest::Resume {
+                    id: transfer_id,
+                    name: transfer.pack.clone(),
+                    license: transfer.license.clone(),
+                    targets: plan
+                        .targets
+                        .clone()
+                        .ok_or("The paused transfer has no approved file targets.")?,
+                    repair: transfer.action == PackAction::Repair,
+                }
+            }
+            DownloadModelPack { ref name } | RepairModelPack { ref name } => {
+                let action = if matches!(operation, RepairModelPack { .. }) {
+                    PackAction::Repair
+                } else {
+                    PackAction::Download
+                };
+                ModelRequest::Pack(pack(name)?, action)
+            }
+            DownloadModel {
+                repository,
+                revision,
+                filename,
+                category,
+            } => ModelRequest::External(crate::external_model::Request::validate(
+                repository, revision, filename, category,
+            )?),
+            _ => return Err("Unknown model confirmation action.".into()),
+        };
+        Ok(move |cancel: &AtomicBool| {
+            if wake {
+                wait_for_comfy(&installed, &settings, cancel)?;
+            }
+            request.prepare(installed, settings, selected, cancel)
+        })
+    }
+
     pub(crate) fn downloading(&self) -> bool {
         self.transfer
             .as_ref()
@@ -171,12 +243,13 @@ impl Catalog {
                 self.status(&installed.data_dir, Some(transfer_id), true)
             }
             PauseModelPack { transfer_id } => self.pause(&installed.data_dir, transfer_id),
-            ResumeModelPack { transfer_id } => {
-                self.resume(transfer_id, installed, settings, desktop_transfer, ctx)
+            ResumeModelPack { .. }
+            | DownloadModelPack { .. }
+            | RepairModelPack { .. }
+            | DownloadModel { .. } => {
+                Err("This action requires an answer in the desktop app.".into())
             }
-            DownloadModelPack { ref name }
-            | RepairModelPack { ref name }
-            | VerifyModelPack { ref name } => pack(name).and_then(|pack| {
+            VerifyModelPack { ref name } => pack(name).and_then(|pack| {
                 if desktop_transfer
                     || self.downloading()
                     || self
@@ -187,15 +260,15 @@ impl Catalog {
                     return Err("A model transfer is already in progress.".into());
                 }
                 self.start(
-                    pack,
-                    match operation {
-                        RepairModelPack { .. } => PackAction::Repair,
-                        VerifyModelPack { .. } => PackAction::Verify,
-                        _ => PackAction::Download,
-                    },
-                    installed,
+                    Some(pack),
+                    pack.name.into(),
+                    pack.license.into(),
+                    PackAction::Verify,
+                    installed.clone(),
                     settings,
                     ctx,
+                    None,
+                    model_library::load_destination(&installed.data_dir),
                 )
             }),
             read => {
@@ -268,7 +341,7 @@ impl Catalog {
         {
             return Err("The active model destination or ComfyUI build changed.".into());
         }
-        transfer.spawn(pack(transfer.pack)?, settings, ctx)?;
+        transfer.spawn(settings, ctx)?;
         Ok(transfer.snapshot())
     }
 
@@ -290,11 +363,15 @@ impl Catalog {
 
     fn start(
         &mut self,
-        pack: &'static Pipeline,
+        pack: Option<&'static Pipeline>,
+        name: String,
+        license: String,
         action: PackAction,
         installed: Installed,
         settings: Settings,
         ctx: &egui::Context,
+        prepared: Option<TransferPlan>,
+        destination: Option<PathBuf>,
     ) -> Result<Value, String> {
         let (_sender, result) = mpsc::channel();
         let mut transfer = Transfer {
@@ -303,7 +380,9 @@ impl Catalog {
                 .checked_add(1)
                 .ok_or("No model transfer IDs remain.")?,
             data_dir: installed.data_dir.clone(),
-            pack: pack.name,
+            pack: name,
+            catalog_pack: pack,
+            license,
             cancel: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(Mutex::new(Progress {
                 phase: "scanning",
@@ -314,12 +393,12 @@ impl Catalog {
             outcome: None,
             action,
             pause: false,
-            resumable: Arc::default(),
+            resumable: Arc::new(Mutex::new(prepared.unwrap_or_default())),
             backend: settings.comfy_url.clone(),
             model_root: Path::new(&settings.comfy_root).join("models"),
-            destination: model_library::load_destination(&installed.data_dir),
+            destination,
         };
-        transfer.spawn(pack, settings, ctx)?;
+        transfer.spawn(settings, ctx)?;
         let reply = transfer.snapshot();
         self.next_id = transfer.id;
         self.transfer = Some(transfer);
@@ -328,12 +407,7 @@ impl Catalog {
 }
 
 impl Transfer {
-    fn spawn(
-        &mut self,
-        pack: &'static Pipeline,
-        settings: Settings,
-        ctx: &egui::Context,
-    ) -> Result<(), String> {
+    fn spawn(&mut self, settings: Settings, ctx: &egui::Context) -> Result<(), String> {
         let (sender, result) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
@@ -342,6 +416,7 @@ impl Transfer {
         let resumable = self.resumable.clone();
         let destination = self.destination.clone();
         let action = self.action;
+        let pack = self.catalog_pack;
         let ctx = ctx.clone();
         thread::Builder::new()
             .name("agent-model-transfer".into())
@@ -392,8 +467,242 @@ impl Transfer {
     }
 }
 
-fn transfer_pack(
+fn wait_for_comfy(
+    installed: &Installed,
+    settings: &Settings,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    use std::time::{Duration, Instant};
+
+    let origin = crate::setup::validate_comfy_url(&settings.comfy_url)?;
+    let agent = crate::setup::loopback_agent(Duration::from_secs(2));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(model_download::ABORTED.into());
+        }
+        if installed.pause_flag.exists() {
+            return Err(
+                "Switch Render Bridge to Images mode before preparing a model transfer.".into(),
+            );
+        }
+        if crate::setup::fetch_json(&agent, &origin, "/system_stats").is_some() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(
+                "ComfyUI did not become ready. Check the selected build and try again.".into(),
+            );
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+}
+
+enum ModelRequest {
+    Pack(&'static Pipeline, PackAction),
+    External(crate::external_model::Request),
+    Resume {
+        id: u64,
+        name: String,
+        license: String,
+        targets: Vec<ModelTarget>,
+        repair: bool,
+    },
+}
+
+impl ModelRequest {
+    fn prepare(
+        self,
+        installed: Installed,
+        settings: Settings,
+        selected: Option<PathBuf>,
+        cancel: &AtomicBool,
+    ) -> Result<crate::confirmation::Prompt, String> {
+        let (name, license, pack, action, resume, targets, verified) = match self {
+            Self::Pack(pack, action) => {
+                let (targets, _) = resolve_targets(
+                    pack,
+                    action,
+                    &installed.data_dir,
+                    &settings,
+                    selected.as_deref(),
+                    cancel,
+                )?;
+                let (targets, verified) = if action == PackAction::Repair {
+                    let report = model_download::verify(&targets, cancel, |_, _| {})?;
+                    (report.repair, report.verified)
+                } else {
+                    (targets, 0)
+                };
+                (
+                    pack.name.into(),
+                    pack.license.into(),
+                    Some(pack),
+                    action,
+                    None,
+                    targets,
+                    verified,
+                )
+            }
+            Self::External(request) => {
+                let (name, license, target) = request.resolve(&settings, selected.as_deref())?;
+                (
+                    name,
+                    license,
+                    None,
+                    PackAction::Download,
+                    None,
+                    vec![target],
+                    0,
+                )
+            }
+            Self::Resume {
+                id,
+                name,
+                license,
+                targets,
+                repair,
+            } => {
+                let action = if repair {
+                    PackAction::Repair
+                } else {
+                    PackAction::Download
+                };
+                (name, license, None, action, Some(id), targets, 0)
+            }
+        };
+        let (title, button) = if resume.is_some() {
+            ("Resume a model transfer?", "Resume")
+        } else if action == PackAction::Repair {
+            ("Repair a model pack?", "Repair")
+        } else {
+            ("Download a model?", "Download")
+        };
+        let mut facts = vec![
+            ("Model".into(), name.clone()),
+            ("Licence".into(), license.clone()),
+        ];
+        if let Some(id) = resume {
+            facts.push(("Transfer".into(), id.to_string()));
+        }
+        if targets.is_empty() {
+            facts.push(("Files".into(), "No files need to be transferred.".into()));
+        }
+        for target in &targets {
+            facts.push(target.confirmation_facts()?);
+        }
+        Ok(crate::confirmation::Prompt {
+            title,
+            button,
+            facts,
+            warning: (action == PackAction::Repair)
+                .then_some("Mismatched files will be replaced. Render Bridge keeps backups."),
+            run: Box::new(move |app, ctx| {
+                let (active, current) = app.active_control_installation()?;
+                if app.worker.is_some()
+                    || app.update_in_progress()
+                    || active.data_dir != installed.data_dir
+                    || current.comfy_url != settings.comfy_url
+                    || current.comfy_root != settings.comfy_root
+                    || model_library::load_destination(&active.data_dir) != selected
+                {
+                    return Err(
+                        "The desktop installation or model destination changed. Ask again.".into(),
+                    );
+                }
+                let desktop_transfer = app.model_manager.desktop_transfer_active();
+                let catalog = &mut app.model_manager.catalog;
+                let mut reply = if let Some(id) = resume {
+                    catalog.resume(id, installed, settings, desktop_transfer, ctx)?
+                } else {
+                    if desktop_transfer
+                        || catalog.downloading()
+                        || catalog
+                            .transfer
+                            .as_ref()
+                            .is_some_and(|transfer| transfer.pause)
+                    {
+                        return Err("A model transfer is already in progress.".into());
+                    }
+                    let plan = TransferPlan {
+                        targets: Some(targets),
+                        verified,
+                        ..TransferPlan::default()
+                    };
+                    catalog.start(
+                        pack,
+                        name,
+                        license,
+                        action,
+                        installed,
+                        settings,
+                        ctx,
+                        Some(plan),
+                        selected,
+                    )?
+                };
+                reply["confirmation"] = json!("allowed");
+                Ok(reply)
+            }),
+        })
+    }
+}
+
+fn resolve_targets(
     pack: &Pipeline,
+    action: PackAction,
+    data_dir: &Path,
+    settings: &Settings,
+    selected: Option<&Path>,
+    cancel: &AtomicBool,
+) -> Result<(Vec<ModelTarget>, Vec<&'static str>), String> {
+    let inspected = model_library::inspect(&settings.comfy_url);
+    if cancel.load(Ordering::Relaxed) {
+        return Err(model_download::ABORTED.into());
+    }
+    let mut library = inspected?;
+    library.require_registered_folders()?;
+    if model_library::load_destination(data_dir).as_deref() != selected {
+        return Err("The configured model destination changed.".into());
+    }
+    let root = Path::new(&settings.comfy_root).join("models");
+    let mut targets = Vec::new();
+    let mut missing = Vec::new();
+    for file in pack.files {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(model_download::ABORTED.into());
+        }
+        if !library.reports_category(file) {
+            return Err(format!(
+                "ComfyUI did not report the model category for {}.",
+                file.filename
+            ));
+        }
+        let path = if action != PackAction::Download {
+            if !library.has(file) {
+                missing.push(file.filename);
+                continue;
+            }
+            library
+                .installed_path(selected, &root, file)?
+                .ok_or_else(|| {
+                    format!("Could not locate {} in a registered folder.", file.filename)
+                })?
+        } else {
+            if library.has(file) {
+                continue;
+            }
+            library
+                .destination(selected, &root, file)?
+                .join(file.filename)
+        };
+        targets.push(ModelTarget::new(file.clone(), path));
+    }
+    Ok((targets, missing))
+}
+
+fn transfer_pack(
+    pack: Option<&Pipeline>,
     action: PackAction,
     data_dir: &Path,
     settings: &Settings,
@@ -409,63 +718,26 @@ fn transfer_pack(
             total,
         };
     };
-    if plan.targets.is_none() {
-        let inspected = model_library::inspect(&settings.comfy_url);
-        if cancel.load(Ordering::Relaxed) {
-            return Err(model_download::ABORTED.into());
-        }
-        let mut library = inspected?;
-        library.require_registered_folders()?;
-        if model_library::load_destination(data_dir).as_deref() != selected {
-            return Err("The configured model destination changed.".into());
-        }
-        let root = Path::new(&settings.comfy_root).join("models");
-        let mut targets = Vec::new();
-        let mut missing = Vec::new();
-        for file in pack.files {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(model_download::ABORTED.into());
-            }
-            if !library.reports_category(file) {
-                return Err(format!(
-                    "ComfyUI did not report the model category for {}.",
-                    file.filename
-                ));
-            }
-            let path = if action != PackAction::Download {
-                if !library.has(file) {
-                    missing.push(file.filename);
-                    continue;
-                }
-                library
-                    .installed_path(selected, &root, file)?
-                    .ok_or_else(|| {
-                        format!("Could not locate {} in a registered folder.", file.filename)
-                    })?
-            } else {
-                if library.has(file) {
-                    continue;
-                }
-                library
-                    .destination(selected, &root, file)?
-                    .join(file.filename)
-            };
-            targets.push(ModelTarget::new(file.clone(), path));
-        }
-        if action != PackAction::Download {
-            let report = model_download::verify(&targets, cancel, |done, total| {
-                update("verifying", done, total)
-            })?;
-            if action == PackAction::Verify {
-                return Ok(verification_summary(report, &missing));
-            }
-            plan.verified = report.verified;
-            targets = report.repair;
-        }
-        plan.targets = Some(targets);
+    if action == PackAction::Verify {
+        let (targets, missing) = resolve_targets(
+            pack.ok_or("The model verification plan is missing.")?,
+            action,
+            data_dir,
+            settings,
+            selected,
+            cancel,
+        )?;
+        let report = model_download::verify(&targets, cancel, |done, total| {
+            update("verifying", done, total)
+        })?;
+        return Ok(verification_summary(report, &missing));
     }
+    let targets = plan
+        .targets
+        .as_deref()
+        .ok_or("The approved model transfer plan is missing.")?;
     model_download::install_into(
-        plan.targets.as_deref().unwrap(),
+        targets,
         cancel,
         |done, total| update("downloading", done, total),
         &mut plan.installed,
@@ -562,6 +834,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn model_confirmation_preparation_waits_for_managed_backend_readiness() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fixture = thread::spawn({
+            let listener = listener.try_clone().unwrap();
+            move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut request = String::new();
+                reader.read_line(&mut request).unwrap();
+                assert!(request.starts_with("GET /system_stats "));
+                loop {
+                    request.clear();
+                    if reader.read_line(&mut request).unwrap() == 0 || request == "\r\n" {
+                        break;
+                    }
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                )
+                .unwrap();
+            }
+        });
+        let settings = Settings {
+            comfy_url: format!("http://{}", listener.local_addr().unwrap()),
+            ..Settings::default()
+        };
+        let installed = Installed {
+            data_dir: dir.path().into(),
+            app_dir: dir.path().join("app"),
+            token_path: dir.path().join("unused-fixture-credential"),
+            pause_flag: dir.path().join("pause"),
+            attach_only: false,
+            mcp_url: "http://127.0.0.1:8191/mcp".into(),
+            start_command: String::new(),
+            warnings: Vec::new(),
+        };
+        wait_for_comfy(&installed, &settings, &AtomicBool::new(false)).unwrap();
+        fixture.join().unwrap();
+        std::fs::write(&installed.pause_flag, "fixture").unwrap();
+        let error = wait_for_comfy(&installed, &settings, &AtomicBool::new(false)).unwrap_err();
+        assert!(error.contains("Images mode"));
+    }
+
+    #[test]
+    fn a_transfer_without_the_captured_target_plan_cannot_write() {
+        let data = tempfile::tempdir().unwrap();
+        let progress = Mutex::new(Progress {
+            phase: "scanning",
+            bytes: 0,
+            total: 0,
+        });
+        let error = transfer_pack(
+            Some(pack("Z-Image Turbo").unwrap()),
+            PackAction::Download,
+            data.path(),
+            &Settings::default(),
+            None,
+            &AtomicBool::new(false),
+            &progress,
+            &mut TransferPlan::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error, "The approved model transfer plan is missing.");
+        assert!(std::fs::read_dir(data.path()).unwrap().next().is_none());
+    }
+
+    #[test]
     fn verify_only_reports_missing_and_mismatched_without_writing() {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
@@ -628,7 +972,7 @@ mod tests {
             total: 0,
         });
         let result = transfer_pack(
-            pack,
+            Some(pack),
             PackAction::Verify,
             data.path(),
             &Settings {
@@ -696,7 +1040,9 @@ mod tests {
             transfer: Some(Transfer {
                 id: 1,
                 data_dir: data_dir.clone(),
-                pack: "Z-Image Turbo",
+                pack: "Z-Image Turbo".into(),
+                catalog_pack: Some(pack("Z-Image Turbo").unwrap()),
+                license: String::new(),
                 cancel: Arc::new(AtomicBool::new(false)),
                 progress: Arc::new(Mutex::new(Progress {
                     phase: "downloading",
@@ -758,7 +1104,9 @@ mod tests {
             transfer: Some(Transfer {
                 id: 1,
                 data_dir: installed.data_dir.clone(),
-                pack: "Z-Image Turbo",
+                pack: "Z-Image Turbo".into(),
+                catalog_pack: Some(pack("Z-Image Turbo").unwrap()),
+                license: String::new(),
                 cancel: Arc::default(),
                 progress: Arc::new(Mutex::new(Progress {
                     phase: "downloading",

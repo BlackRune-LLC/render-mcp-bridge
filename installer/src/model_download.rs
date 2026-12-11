@@ -28,18 +28,74 @@ const CHANGED: &str = "The original model changed. Verify the file again before 
 
 #[derive(Clone)]
 pub struct Target {
-    file: ModelFile,
+    file: DownloadFile,
     pub path: PathBuf,
     original: Option<[u8; 32]>,
 }
 
+#[derive(Clone)]
+struct DownloadFile {
+    filename: String,
+    folder: String,
+    download: String,
+    size: u64,
+    sha256: String,
+}
+
 impl Target {
     pub fn new(file: ModelFile, path: PathBuf) -> Self {
+        Self::from_download(
+            file.filename.into(),
+            file.folder.into(),
+            file.download.into(),
+            file.size,
+            file.sha256.into(),
+            path,
+        )
+    }
+
+    pub(crate) fn from_download(
+        filename: String,
+        folder: String,
+        download: String,
+        size: u64,
+        sha256: String,
+        path: PathBuf,
+    ) -> Self {
         Self {
-            file,
+            file: DownloadFile {
+                filename,
+                folder,
+                download,
+                size,
+                sha256,
+            },
             path,
             original: None,
         }
+    }
+
+    pub(crate) fn confirmation_facts(&self) -> Result<(String, String), String> {
+        let parent = self.check()?;
+        let (_, free) = storage_at(parent)?;
+        let url = catalog_url(&self.file.download).ok_or(BAD_CATALOG)?;
+        Ok((
+            self.file.filename.clone(),
+            format!(
+                "{}{}
+{} bytes · {} bytes free
+{} · {}",
+                url.host_str().ok_or(BAD_CATALOG)?,
+                url.path(),
+                self.file.size,
+                free,
+                self.file
+                    .folder
+                    .trim_start_matches("models/")
+                    .trim_end_matches('/'),
+                parent.display(),
+            ),
+        ))
     }
 
     pub fn bytes(&self) -> u64 {
@@ -109,7 +165,7 @@ pub fn verify(
             .as_ref()
             .try_into()
             .map_err(|_| BAD_FILE)?;
-        if size == target.file.size && Some(digest) == checksum(target.file.sha256) {
+        if size == target.file.size && Some(digest) == checksum(&target.file.sha256) {
             report.verified += 1;
         } else {
             let mut repair = target.clone();
@@ -253,8 +309,8 @@ struct Pending<'a> {
 impl<'a> Pending<'a> {
     fn new(target: &'a Target) -> Result<Self, &'static str> {
         let file = &target.file;
-        let url = catalog_url(file.download).ok_or(BAD_CATALOG)?;
-        let digest = checksum(file.sha256).ok_or(BAD_CATALOG)?;
+        let url = catalog_url(&file.download).ok_or(BAD_CATALOG)?;
+        let digest = checksum(&file.sha256).ok_or(BAD_CATALOG)?;
         if file.size == 0 {
             return Err(BAD_CATALOG);
         }
@@ -279,13 +335,20 @@ impl<'a> Pending<'a> {
     }
 }
 
-fn validate_catalog_file(file: &ModelFile) -> Result<(), &'static str> {
+fn validate_catalog_file(file: &DownloadFile) -> Result<(), &'static str> {
     let category = file
         .folder
         .strip_prefix("models/")
         .and_then(|name| name.strip_suffix('/'))
         .ok_or(BAD_CATALOG)?;
-    if !matches!(
+    if !supported_category(category) || !supported_filename(&file.filename) {
+        return Err(BAD_CATALOG);
+    }
+    Ok(())
+}
+
+pub(crate) fn supported_category(category: &str) -> bool {
+    matches!(
         category,
         "checkpoints"
             | "diffusion_models"
@@ -297,16 +360,16 @@ fn validate_catalog_file(file: &ModelFile) -> Result<(), &'static str> {
             | "loras"
             | "upscale_models"
             | "controlnet"
-    ) || !file.filename.ends_with(".safetensors")
-        || file.filename.starts_with('.')
-        || !file
-            .filename
+    )
+}
+
+pub(crate) fn supported_filename(filename: &str) -> bool {
+    filename.len() <= 160
+        && filename.ends_with(".safetensors")
+        && !filename.starts_with('.')
+        && filename
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-    {
-        return Err(BAD_CATALOG);
-    }
-    Ok(())
 }
 
 fn check_root(path: &Path) -> Result<(), &'static str> {
@@ -1013,7 +1076,7 @@ mod tests {
 
     #[test]
     fn uses_only_catalog_categories_and_plain_model_file_names() {
-        assert!(validate_catalog_file(&FIXTURE).is_ok());
+        assert!(validate_catalog_file(&Target::new(FIXTURE, PathBuf::new()).file).is_ok());
         for file in [
             ModelFile {
                 filename: "../fixture.safetensors",
@@ -1032,7 +1095,7 @@ mod tests {
                 ..FIXTURE
             },
         ] {
-            assert!(validate_catalog_file(&file).is_err());
+            assert!(validate_catalog_file(&Target::new(file, PathBuf::new()).file).is_err());
         }
     }
 
@@ -1203,8 +1266,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let first = target(&temp);
         let mut second = first.clone();
-        second.file.filename = "other.safetensors";
-        second.path.set_file_name(second.file.filename);
+        second.file.filename = "other.safetensors".into();
+        second.path.set_file_name(&second.file.filename);
         let first = Pending::new(&first).unwrap();
         let second = Pending::new(&second).unwrap();
         let error = preflight(&[first, second], |_| Ok((1, 5))).unwrap_err();
