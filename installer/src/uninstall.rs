@@ -108,7 +108,9 @@ fn pin_directories(path: &Path, allow_writes: bool) -> Result<Vec<File>, String>
     ancestors.reverse();
     ancestors
         .into_iter()
-        .map(|path| open_regular_entry(path, true, false, allow_writes).map_err(|_| UNSAFE_FOLDER.into()))
+        .map(|path| {
+            open_regular_entry(path, true, false, allow_writes).map_err(|_| UNSAFE_FOLDER.into())
+        })
         .collect()
 }
 
@@ -224,6 +226,7 @@ struct Installation {
     runtimes: Vec<Runtime>,
     legacy_monitor: Option<Monitor>,
     app: Option<PathBuf>,
+    rollback: bool,
 }
 
 struct Monitor {
@@ -361,18 +364,26 @@ fn installation(data: &Path) -> Result<Installation, String> {
         runtimes,
         legacy_monitor,
         app: crate::app_image::installed(data).ok(),
+        rollback: crate::app_image::has_owned_rollback(data)?,
     })
 }
 
 impl Installation {
     fn check_content(&self) -> Result<(), String> {
-        if self.runtimes.is_empty() && self.legacy_monitor.is_none() && self.app.is_none() {
+        if self.runtimes.is_empty()
+            && self.legacy_monitor.is_none()
+            && self.app.is_none()
+            && !self.rollback
+        {
             return Err("There are no verified Render Bridge program files in this folder.".into());
         }
         Ok(())
     }
 
     fn remove_files(&self) -> Result<(), String> {
+        if self.rollback {
+            crate::app_image::retire_rollback(&self.data)?;
+        }
         for runtime in &self.runtimes {
             // Remove the interpreter before any supporting files. Windows
             // rejects deletion of an executable that started after the check.
@@ -525,6 +536,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn uninstall_removes_a_verified_rollback_even_without_the_current_image() {
+        let fixture = tempfile::tempdir().unwrap();
+        let data = fixture.path().join("installed");
+        fs::create_dir(&data).unwrap();
+        mark_install(&data).unwrap();
+        let source = fixture.path().join("setup.exe");
+        fs::write(&source, b"fixture installer").unwrap();
+        let installed = crate::app_image::install(&data, &source).unwrap();
+        let rollback = data.join("render-bridge-app.rollback");
+        fs::rename(installed, &rollback).unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&rollback)
+            .unwrap();
+        let Err(message) = installation(&data) else {
+            panic!("uninstall accepted an exclusively locked rollback");
+        };
+        assert!(message.contains(rollback.to_str().unwrap()));
+        drop(lock);
+        let plan = installation(&data).unwrap();
+        plan.check_content().unwrap();
+        plan.remove_files().unwrap();
+        assert!(!rollback.exists());
+    }
+
+    #[test]
     fn removes_current_runtime_and_leaves_unrelated_and_retained_data() {
         let fixture = tempfile::tempdir().unwrap();
         let data = fixture.path().join("Render Bridge");
@@ -547,10 +585,7 @@ mod tests {
         fs::write(&monitor_user_file, "another user file").unwrap();
         let _parents = pin_local_directories(&data).unwrap();
         let plan = installation(&data).unwrap();
-        assert_eq!(
-            plan.app.as_deref(),
-            Some(monitor.as_path())
-        );
+        assert_eq!(plan.app.as_deref(), Some(monitor.as_path()));
         plan.remove_files().unwrap();
         assert!(!monitor.exists());
         assert_eq!(

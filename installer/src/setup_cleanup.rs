@@ -183,7 +183,7 @@ pub(crate) fn finish(args: impl Iterator<Item = OsString>) -> Result<Option<Path
     let exited = process.wait();
     drop(process);
     let cleanup = exited.and_then(|()| {
-        retry_image_removal(|| remove_exact(&source, &held)).map_err(|error| error.to_string())
+        retry_image_operation(|| remove_exact(&source, &held)).map_err(|error| error.to_string())
     });
     if let Err(error) = cleanup {
         let message = format!("{} {error}", retained(&source));
@@ -227,7 +227,7 @@ fn remove_exact(path: &Path, held: &File) -> io::Result<()> {
 }
 
 pub(crate) fn delete_staged_image(file: &File) -> io::Result<()> {
-    retry_image_removal(|| mark_image_for_deletion(file))
+    retry_image_operation(|| mark_image_for_deletion(file))
 }
 
 fn mark_image_for_deletion(file: &File) -> io::Result<()> {
@@ -245,7 +245,7 @@ fn mark_image_for_deletion(file: &File) -> io::Result<()> {
     })
 }
 
-fn retry_image_removal(mut remove: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+pub(crate) fn retry_image_operation<T>(mut remove: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     let deadline = Instant::now() + IMAGE_RELEASE_WAIT;
     loop {
         let result = remove();

@@ -389,17 +389,19 @@ fn clean_stage(
             .share_mode(FILE_SHARE_READ.0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | flags)
             .open(path)
-            .map_err(|_| CLEANUP_ERROR)
     };
     // Holding the directory without delete sharing prevents it being renamed
     // while we open the exact two files. No recursive cleanup is performed.
-    let directory = open(&stage, FILE_FLAG_BACKUP_SEMANTICS.0)?;
+    let directory =
+        setup_cleanup::retry_image_operation(|| open(&stage, FILE_FLAG_BACKUP_SEMANTICS.0))
+            .map_err(|_| CLEANUP_ERROR)?;
     let metadata = directory.metadata().map_err(|_| CLEANUP_ERROR)?;
     if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
         return Err(INVALID.into());
     }
-    let marker = open(&stage.join(HANDOFF_MARKER), 0)?;
-    let executable = open(&stage.join(INSTALLER_NAME), 0)?;
+    let marker = open(&stage.join(HANDOFF_MARKER), 0).map_err(|_| CLEANUP_ERROR)?;
+    let executable = setup_cleanup::retry_image_operation(|| open(&stage.join(INSTALLER_NAME), 0))
+        .map_err(|_| CLEANUP_ERROR)?;
     if !owned_marker(&marker, data, pid, identity)
         || Identity::read(&executable).ok().as_ref() != Some(identity)
         || !verify_image(&executable)

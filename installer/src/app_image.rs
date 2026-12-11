@@ -150,6 +150,45 @@ fn verify_contents(data: &Path, file: &File) -> Result<(), String> {
     }
 }
 
+fn rollback_message(path: &Path) -> String {
+    format!(
+        "The previous Render Bridge image was kept at {}.",
+        path.display()
+    )
+}
+
+pub(crate) fn has_owned_rollback(data: &Path) -> Result<bool, String> {
+    let path = data.join(ROLLBACK);
+    let file = match open_image(&path, FILE_SHARE_READ.0) {
+        Ok(file) => file,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(_) => return Err(rollback_message(&path)),
+    };
+    let known = match ownership(data) {
+        Ok(known) => known,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(rollback_message(&path)),
+    };
+    let actual = fingerprint(&file).map_err(|_| rollback_message(&path))?;
+    Ok(contains_digest(&known, &actual))
+}
+
+pub(crate) fn retire_rollback(data: &Path) -> Result<(), String> {
+    let path = data.join(ROLLBACK);
+    let retained = || rollback_message(&path);
+    let backup = open_for_move(&path).map_err(|_| retained())?;
+    crate::setup_cleanup::Identity::read(&backup).map_err(|_| retained())?;
+    verify_contents(data, &backup).map_err(|_| retained())?;
+    crate::setup_cleanup::delete_staged_image(&backup).map_err(|_| retained())
+}
+
 pub(crate) fn delete_owned(data: &Path) -> Result<(), String> {
     let file = open_file(
         &data.join(NAME),
