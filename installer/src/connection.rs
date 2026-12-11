@@ -44,8 +44,6 @@ pub struct RunningBridge {
     app_dir: PathBuf,
     settings: setup::Settings,
     pub(crate) control: Option<host_control::Channel>,
-    #[cfg(windows)]
-    saved_control: Option<host_control::ChannelCredentials>,
 }
 
 impl RunningBridge {
@@ -81,29 +79,11 @@ impl RunningBridge {
             app_dir: installed.app_dir.clone(),
             settings: settings.clone(),
             control,
-            #[cfg(windows)]
-            saved_control: None,
         })
     }
 
     pub fn id(&self) -> String {
         self.id.clone()
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn recovery(&self) -> Option<RecoverableBridge> {
-        Some(RecoverableBridge {
-            identity: self.process.identity()?,
-            mcp_url: self.mcp_url.clone(),
-            app_dir: self.app_dir.clone(),
-            settings: self.settings.clone(),
-            id: self.id.clone(),
-            control: self
-                .control
-                .as_ref()
-                .map(host_control::Channel::credentials)
-                .or_else(|| self.saved_control.clone()),
-        })
     }
 
     pub fn is_running(&mut self) -> bool {
@@ -156,7 +136,6 @@ impl RecoverableBridge {
             app_dir: self.app_dir,
             settings: self.settings,
             control,
-            saved_control: self.control,
         })
     }
 }

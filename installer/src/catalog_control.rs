@@ -81,6 +81,7 @@ struct Transfer {
     license: String,
     cancel: Arc<AtomicBool>,
     progress: Arc<Mutex<Progress>>,
+    file_progress: Arc<model_download::FileProgress>,
     result: Receiver<Result<Value, String>>,
     outcome: Option<Result<Value, String>>,
     action: PackAction,
@@ -189,9 +190,39 @@ impl Catalog {
             .is_some_and(|transfer| transfer.outcome.is_none())
     }
 
+    #[cfg(windows)]
+    pub(crate) fn quit_progress(&self) -> Option<(String, u64, u64)> {
+        let transfer = self.transfer.as_ref()?;
+        if let Some(file) = transfer
+            .file_progress
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+        {
+            return Some(file);
+        }
+        let progress = transfer
+            .progress
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        Some((transfer.pack.clone(), progress.bytes, progress.total))
+    }
+
     pub(crate) fn cancel(&self) {
         if let Some(transfer) = &self.transfer {
             transfer.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn pause_for_quit(&mut self) {
+        self.update();
+        if let Some(transfer) = &mut self.transfer {
+            if transfer.action == PackAction::Verify {
+                transfer.cancel.store(true, Ordering::Relaxed);
+            } else {
+                let _ = transfer.pause();
+            }
         }
     }
 
@@ -299,17 +330,7 @@ impl Catalog {
             .as_mut()
             .filter(|transfer| transfer.data_dir == data_dir && transfer.id == id)
             .ok_or("Unknown model transfer ID.")?;
-        if transfer.pause {
-            return Ok(transfer.snapshot());
-        }
-        if transfer.action == PackAction::Verify
-            || transfer.outcome.is_some()
-            || transfer.cancel.load(Ordering::Relaxed)
-        {
-            return Err("Only an active model download or repair can be paused.".into());
-        }
-        transfer.pause = true;
-        transfer.cancel.store(true, Ordering::Relaxed);
+        transfer.pause()?;
         Ok(transfer.snapshot())
     }
 
@@ -389,6 +410,7 @@ impl Catalog {
                 bytes: 0,
                 total: 0,
             })),
+            file_progress: Arc::default(),
             result,
             outcome: None,
             action,
@@ -407,11 +429,28 @@ impl Catalog {
 }
 
 impl Transfer {
+    fn pause(&mut self) -> Result<(), String> {
+        if self.pause {
+            return Ok(());
+        }
+        if self.action == PackAction::Verify
+            || self.outcome.is_some()
+            || self.cancel.load(Ordering::Relaxed)
+        {
+            return Err("Only an active model download or repair can be paused.".into());
+        }
+        self.pause = true;
+        self.cancel.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn spawn(&mut self, settings: Settings, ctx: &egui::Context) -> Result<(), String> {
         let (sender, result) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
         let progress = self.progress.clone();
+        let file_progress = Arc::new(model_download::FileProgress::default());
+        let worker_file = file_progress.clone();
         let data_dir = self.data_dir.clone();
         let resumable = self.resumable.clone();
         let destination = self.destination.clone();
@@ -431,12 +470,14 @@ impl Transfer {
                     &worker_cancel,
                     &progress,
                     &mut plan,
+                    Some(&worker_file),
                 );
                 let _ = sender.send(result);
                 ctx.request_repaint();
             })
             .map_err(|_| "Could not start the model transfer.")?;
         self.cancel = cancel;
+        self.file_progress = file_progress;
         self.result = result;
         self.outcome = None;
         self.pause = false;
@@ -710,6 +751,7 @@ fn transfer_pack(
     cancel: &AtomicBool,
     progress: &Mutex<Progress>,
     plan: &mut TransferPlan,
+    file_progress: Option<&model_download::FileProgress>,
 ) -> Result<Value, String> {
     let update = |phase, bytes, total| {
         *progress.lock().unwrap_or_else(|error| error.into_inner()) = Progress {
@@ -741,6 +783,7 @@ fn transfer_pack(
         cancel,
         |done, total| update("downloading", done, total),
         &mut plan.installed,
+        file_progress,
     )?;
     Ok(
         json!({"files_saved": plan.installed.files, "files_verified": plan.verified, "backups_kept": plan.installed.backups.len()}),
@@ -899,6 +942,7 @@ mod tests {
             &AtomicBool::new(false),
             &progress,
             &mut TransferPlan::default(),
+            None,
         )
         .unwrap_err();
         assert_eq!(error, "The approved model transfer plan is missing.");
@@ -989,6 +1033,7 @@ mod tests {
             &AtomicBool::new(false),
             &progress,
             &mut TransferPlan::default(),
+            None,
         )
         .unwrap();
         fixture.join().unwrap();
@@ -1049,6 +1094,7 @@ mod tests {
                 catalog_pack: Some(pack("Z-Image Turbo").unwrap()),
                 license: String::new(),
                 cancel: Arc::new(AtomicBool::new(false)),
+                file_progress: Arc::default(),
                 progress: Arc::new(Mutex::new(Progress {
                     phase: "downloading",
                     bytes: 5,
@@ -1113,6 +1159,7 @@ mod tests {
                 catalog_pack: Some(pack("Z-Image Turbo").unwrap()),
                 license: String::new(),
                 cancel: Arc::default(),
+                file_progress: Arc::default(),
                 progress: Arc::new(Mutex::new(Progress {
                     phase: "downloading",
                     bytes: 42,
@@ -1135,6 +1182,14 @@ mod tests {
         };
         let ctx = egui::Context::default();
         assert!(catalog.pause(dir.path(), 2).is_err());
+        #[cfg(windows)]
+        {
+            catalog.pause_for_quit();
+            assert_eq!(
+                catalog.status(dir.path(), Some(1), false).unwrap()["status"],
+                "pausing"
+            );
+        }
         assert_eq!(catalog.pause(dir.path(), 1).unwrap()["status"], "pausing");
         assert!(
             catalog

@@ -189,8 +189,19 @@ pub fn install(
     cancelled: &AtomicBool,
     on_progress: impl FnMut(u64, u64),
 ) -> Result<InstallOutcome, String> {
+    install_with_progress(targets, cancelled, on_progress, None)
+}
+
+pub(crate) type FileProgress = std::sync::Mutex<Option<(String, u64, u64)>>;
+
+pub(crate) fn install_with_progress(
+    targets: &[Target],
+    cancelled: &AtomicBool,
+    on_progress: impl FnMut(u64, u64),
+    file_progress: Option<&FileProgress>,
+) -> Result<InstallOutcome, String> {
     let mut outcome = InstallOutcome::default();
-    install_into(targets, cancelled, on_progress, &mut outcome)?;
+    install_into(targets, cancelled, on_progress, &mut outcome, file_progress)?;
     Ok(outcome)
 }
 
@@ -199,6 +210,7 @@ pub(crate) fn install_into(
     cancelled: &AtomicBool,
     mut on_progress: impl FnMut(u64, u64),
     outcome: &mut InstallOutcome,
+    file_progress: Option<&FileProgress>,
 ) -> Result<(), String> {
     check_cancel(cancelled)?;
     let mut pending = Vec::new();
@@ -258,6 +270,13 @@ pub(crate) fn install_into(
             part.try_lock()
                 .map_err(|_| "This model download is open in another Render Bridge window.")?;
             let size = entry.target.file.size;
+            let report_file = |bytes| {
+                if let Some(progress) = file_progress {
+                    let mut progress = progress.lock().unwrap_or_else(|error| error.into_inner());
+                    *progress = Some((entry.target.file.filename.clone(), bytes, size));
+                }
+            };
+            report_file(part.metadata().map_err(|_| BAD_FILE)?.len().min(size));
             let mut state = if part.metadata().map_err(|_| BAD_FILE)?.len() > size {
                 reset_partial(&mut part)?
             } else {
@@ -277,13 +296,22 @@ pub(crate) fn install_into(
                     preflight(std::slice::from_ref(&entry), storage_at)?;
                 }
                 progress(&mut on_progress, &mut next_update, finished + offset, total);
+                report_file(offset);
                 let reader = response
                     .body_mut()
                     .with_config()
                     .limit(size - offset + 1)
                     .reader();
                 write_partial(reader, &mut part, state, &entry, cancelled, |bytes| {
-                    progress(&mut on_progress, &mut next_update, finished + bytes, total);
+                    progress(
+                        &mut |done, total| {
+                            on_progress(done, total);
+                            report_file(bytes);
+                        },
+                        &mut next_update,
+                        finished + bytes,
+                        total,
+                    );
                 })?;
             }
             if let Some(backup) = publish(&entry, &part, cancelled)? {

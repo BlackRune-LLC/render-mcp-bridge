@@ -250,7 +250,7 @@ fn process_fixture() {
 
 #[cfg(windows)]
 #[test]
-fn restarted_monitor_retains_detached_process_tree() {
+fn windows_quit_stops_managed_descendants_and_preserves_external_processes() {
     let data = tempfile::tempdir().unwrap();
     let mode = || crate::LaunchMode::Controls {
         target: crate::MonitorTarget::Installation(data.path().into()),
@@ -276,34 +276,111 @@ fn restarted_monitor_retains_detached_process_tree() {
         mcp_url: String::new(),
     });
 
-    // The fixture cannot verify the queue, so closing the monitor leaves it alive.
+    let mut external_command = fixture_command();
+    external_command.stdout(Stdio::piped());
+    let mut external = OwnedProcess::spawn(&mut external_command).unwrap();
+    let external_port = read_fixture_port(&mut std::io::BufReader::new(
+        external.child.as_mut().unwrap().stdout.take().unwrap(),
+    ));
+    let external_url = url::Url::parse(&format!("http://127.0.0.1:{external_port}")).unwrap();
+    assert!(port_answers(&url));
+    assert!(port_answers(&external_url));
+
+    // Final shutdown always tears down owned processes, even with an
+    // unverified queue or a launcher that already exited.
     eframe::App::on_exit(&mut first, None);
     drop(first);
-    assert!(port_answers(&url));
-
-    // An unrelated app exit for the same folder has no ownership to clear.
-    let mut unrelated = crate::Installer::new(
-        &ctx,
-        crate::LaunchMode::Controls {
-            target: crate::MonitorTarget::Missing,
-            start_hidden: false,
-            start_server: false,
-        },
-    );
-    unrelated.installation_dir = Some(data.path().into());
-    eframe::App::on_exit(&mut unrelated, None);
-
-    let mut second = crate::Installer::new(&ctx, mode());
-    let recovered = second
-        .comfy_process
-        .as_mut()
-        .expect("monitor lost the process tree");
-    stop_if_idle(&mut recovered.process, || Ok(true)).unwrap();
     let deadline = Instant::now() + Duration::from_secs(2);
     while port_answers(&url) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(!port_answers(&url));
+    assert!(port_answers(&external_url));
+}
+
+#[cfg(windows)]
+#[test]
+fn desktop_logic_stops_idle_engine_with_hidden_and_minimized_viewports() {
+    use eframe::egui;
+    use std::io::BufRead;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let backend = format!("http://{}", listener.local_addr().unwrap());
+    let unavailable_mcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mcp_url = format!("http://{}/mcp", unavailable_mcp.local_addr().unwrap());
+    drop(unavailable_mcp);
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let stop_fixture = stop.clone();
+    let fixture = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !stop_fixture.load(Ordering::Relaxed) && Instant::now() < deadline {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let body = if line.starts_with("GET /history?") {
+                "{}"
+            } else {
+                r#"{"jobs":[],"pagination":{"offset":0,"total":0,"has_more":false}}"#
+            };
+            while line != "\r\n" {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+            }
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+
+    // Simulate eframe's logic-only dispatch when it skips painting the root.
+    let states = [(false, true), (true, false)].map(|(minimized, occluded)| {
+        let ctx = egui::Context::default();
+        let mut app = crate::Installer::new(
+            &ctx,
+            crate::LaunchMode::Controls {
+                target: crate::MonitorTarget::Missing,
+                start_hidden: false,
+                start_server: false,
+            },
+        );
+        app.comfy_process = Some(crate::TrackedServer {
+            process: OwnedProcess::spawn(&mut fixture_command()).unwrap(),
+            backend: backend.clone(),
+            mcp_url: mcp_url.clone(),
+        });
+        app.comfy_idle_watch = Some(
+            crate::engine_idle::Watch::start(
+                backend.clone(),
+                mcp_url.clone(),
+                Duration::from_millis(5),
+                ctx.clone(),
+            )
+            .unwrap(),
+        );
+        let mut input = egui::RawInput::default();
+        let viewport = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        viewport.minimized = Some(minimized);
+        viewport.occluded = Some(occluded);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while app.comfy_process.is_some() && Instant::now() < deadline {
+            let _ = ctx.run_ui(input.clone(), |ui| app.desktop_logic(ui.ctx()));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        app.comfy_idle_stopped.as_deref() == Some(&backend)
+    });
+    stop.store(true, Ordering::Relaxed);
+    fixture.join().unwrap();
+    assert_eq!(states, [true, true]);
 }
 
 #[cfg(windows)]

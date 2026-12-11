@@ -30,6 +30,7 @@ struct Transfer {
     cancel: Arc<AtomicBool>,
     bytes: Arc<AtomicU64>,
     total: Arc<AtomicU64>,
+    file_progress: Arc<model_download::FileProgress>,
     name: &'static str,
     verifying: bool,
     resume: Vec<Target>,
@@ -72,12 +73,42 @@ pub struct ModelManager {
 }
 
 impl ModelManager {
+    #[cfg(windows)]
+    pub(crate) fn quit_progress(&self) -> (String, u64, u64) {
+        if let Some(transfer) = &self.transfer {
+            if let Some(file) = transfer
+                .file_progress
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+            {
+                return file;
+            }
+            return (
+                transfer.name.into(),
+                transfer.bytes.load(Ordering::Relaxed),
+                transfer.total.load(Ordering::Relaxed),
+            );
+        }
+        self.catalog
+            .quit_progress()
+            .unwrap_or_else(|| ("Model download".into(), 0, 0))
+    }
+
     pub fn downloading(&self) -> bool {
         self.transfer.is_some() || self.catalog.downloading()
     }
 
     pub fn cancel(&self) {
         self.catalog.cancel();
+        if let Some(transfer) = &self.transfer {
+            transfer.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn pause_for_quit(&mut self) {
+        self.catalog.pause_for_quit();
         if let Some(transfer) = &self.transfer {
             transfer.cancel.store(true, Ordering::Relaxed);
         }
@@ -247,6 +278,8 @@ impl ModelManager {
         let worker_cancel = Arc::clone(&cancel);
         let worker_bytes = Arc::clone(&bytes);
         let worker_total = Arc::clone(&total);
+        let file_progress = Arc::new(model_download::FileProgress::default());
+        let worker_file = file_progress.clone();
         let (sender, result) = mpsc::channel();
         let ctx = ctx.clone();
         if thread::Builder::new()
@@ -259,7 +292,13 @@ impl ModelManager {
                 let outcome = if verifying {
                     model_download::verify(&targets, &worker_cancel, progress).map(Work::Verified)
                 } else {
-                    model_download::install(&targets, &worker_cancel, progress).map(Work::Installed)
+                    model_download::install_with_progress(
+                        &targets,
+                        &worker_cancel,
+                        progress,
+                        Some(&worker_file),
+                    )
+                    .map(Work::Installed)
                 };
                 let _ = sender.send(outcome);
                 ctx.request_repaint();
@@ -271,6 +310,7 @@ impl ModelManager {
                 cancel,
                 bytes,
                 total,
+                file_progress,
                 name,
                 verifying,
                 resume,
@@ -1791,6 +1831,7 @@ mod tests {
                     cancel: Arc::new(AtomicBool::new(true)),
                     bytes: Arc::new(AtomicU64::new(1)),
                     total: Arc::new(AtomicU64::new(2)),
+                    file_progress: Arc::default(),
                     name: "Fixture pack",
                     verifying: false,
                     resume: vec![Target::new(
