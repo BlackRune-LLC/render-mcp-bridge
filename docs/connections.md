@@ -271,3 +271,19 @@ These tools use the bearer-authenticated `/mcp` endpoint and require Render Brid
 | `export_pipeline(name, builtin=False, revision=None)` | Return a saved workflow as ComfyUI API JSON. Use `builtin=True` for Wan Animate 2 to export its MCP tool and arguments. Omit the revision for the latest saved options or the defaults if none are saved. |
 
 Model transfers use the desktop downloader's pinned catalog URLs, size and SHA-256 checks, and existing local folders registered with ComfyUI. A download or repair returns a transfer ID immediately. Start one transfer at a time and use status to follow scanning, verification and downloads. The desktop app retains the latest result until another transfer starts or the app closes. Pipeline export returns data in the MCP reply without starting a render. [Model and pipeline guide](pipelines.md)
+
+## Desktop settings tools
+
+These tools require an authenticated connection to a Bridge started by the Windows desktop app. The app must still be running and connected to that installation. Sign-in preferences and update checks are available from the installed panel.
+
+| Tool | What it does |
+| --- | --- |
+| `get_app_diagnostics()` | Returns app version, service status, running and queued counts when available, and whether local crash logs exist. Log contents, job IDs, addresses, paths, and credentials are omitted. |
+| `get_appearance()` | Reads the saved theme preference as `dark`, `light`, or `system`. |
+| `set_appearance(theme)` | Saves and applies one of those three preferences. |
+| `get_start_at_sign_in()` | Reads whether Windows has a sign-in shortcut for this installation. |
+| `set_start_at_sign_in(enabled)` | Enables or disables the verified shortcut for this installation. Supply a JSON boolean. |
+| `check_app_update()` | Checks the official stable release metadata and returns the installed version, whether an update is available, its version, and whether it is a different build of the same version. |
+| `get_storage_folders()` | Returns the Bridge data folder, ComfyUI root, input and output, default and selected model roots, and optional asset library and backup folders. Unset selections are `null`. ComfyUI can register additional per-category model folders. |
+
+Update checks fetch release metadata without fetching an installer. Storage results include local directory names and may reveal account names. The tools take no destination path or release URL. App installation, updates, repair, uninstall, custom node changes, network and server changes, token rotation, and changes to storage locations are desktop actions.
