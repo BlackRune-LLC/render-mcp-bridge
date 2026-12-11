@@ -175,7 +175,8 @@ fn authenticate(stream: &mut TcpStream, key: &hmac::Key) -> io::Result<Action> {
         let mut length = [0_u8; 2];
         read_before(stream, &mut length, deadline)?;
         let size = usize::from(u16::from_be_bytes(length));
-        if size > 1024 {
+        let limit = if frame[0] == b'P' { 20 * 1024 } else { 1024 };
+        if size > limit {
             return Err(io::ErrorKind::InvalidData.into());
         }
         message.extend_from_slice(&length);
@@ -340,6 +341,11 @@ mod tests {
             send(b"P", br#"{"operation":"set_start_at_sign_in","enabled":"true"}"#, false),
             send(b"P", br#"{"operation":"check_app_update","url":"https://example.invalid"}"#, false),
             send(b"P", br#"{"operation":"get_storage_folders","path":"../outside"}"#, false),
+            send(b"P", br#"{"operation":"apply_custom_theme","theme":{"version":1,"name":"Fixture","dark":{"text":"blue"}}}"#, false),
+            send(b"P", br#"{"operation":"apply_custom_theme","theme":{"version":1,"name":"Fixture","token":"fixture-secret"}}"#, false),
+            send(b"P", br#"{"operation":"get_network_state","active_address":"http://fixture:secret@localhost","network_listening":true,"public_urls_overridden":true}"#, false),
+            send(b"C", br#"{"operation":"verify_model_pack","name":"Fixture","repair":true}"#, false),
+            send(b"C", br#"{"operation":"list_installed_models","offset":-5}"#, false),
         ] {
             assert_eq!(rejected.read(&mut [0]).unwrap(), 0);
             assert!(channel.pending().is_none());

@@ -55,6 +55,24 @@ path and check `%ERRORLEVEL%`. A spawned process can capture stdout and
 stderr directly. Treat results containing
 signed links, prompts, or private paths accordingly.
 
+When the Windows desktop app started the active Bridge, these authenticated MCP
+tools are available through `cli call` as well.
+
+| Tool | What it does |
+| --- | --- |
+| `check_prerequisites` | Checks Python and WinGet availability, detects running local ComfyUI builds, and checks the configured build's API, asset-folder pairing, launch support, and starter model availability. It returns readiness and local ports without executable or asset paths. |
+| `get_server_options`, `get_network_state` | Read saved options and refresh the current listener, eligible private IPv4 addresses and Tailscale status. The network result identifies a public URL override by presence only. |
+| `inspect_comfy_queue` | Returns running and pending counts, up to 100 IDs in each list, and node progress when available. `external_or_untracked` identifies jobs outside this Bridge's recent and active job records. |
+| `list_installed_models` | Refreshes installed model identifiers, reported local folders and matching catalog links. Pass `next_offset` as `offset` for the next page. |
+| `verify_model_pack` | Starts a read-only size and checksum check for the exact `name` from `list_model_packs`. Poll `model_pack_status` with the returned `transfer_id` for progress, verified count, missing files and mismatches. |
+| `export_setup_config` | Returns reusable setup JSON under `settings`, including the configured local paths. |
+| `get_custom_theme`, `export_custom_theme` | Return the saved custom palette as `theme`, or null when using the default palette. |
+| `apply_custom_theme`, `import_custom_theme`, `reset_custom_theme` | Apply or import a version 1 theme object under `theme`, or remove it and restore the default colors. Theme objects use `name` and optional `dark` and `light` maps of color roles to `#RRGGBB` values. |
+
+These calls leave ComfyUI's lifecycle unchanged. Queue and model checks need
+the configured ComfyUI API to be reachable. Setup and theme exports return data
+for the caller to save. Theme import takes JSON data from the caller.
+
 ### Rotate the connection token
 
 1. Stop Render Bridge for the installation you want to rotate. Use **Stop server** if the panel started it, or stop the server in the terminal that launched it.

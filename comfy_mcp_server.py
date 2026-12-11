@@ -27,10 +27,11 @@ import shutil
 import stat
 import time
 import uuid
+from collections import deque
 from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
-from pydantic import StrictBool
+from pydantic import StrictBool, StrictInt
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 from setup_render_bridge import (
@@ -566,6 +567,7 @@ JOB_HISTORY_LIMIT = 256
 JOB_OUTPUT_LIMIT = 512
 JOB_ACTIVE = {"queued", "running", "recovering", "cancel_requested", "cancel_unknown"}
 JOB_PROMPT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_recent_prompt_ids: deque[str] = deque(maxlen=128)
 # The project (name, context version) the current tool call works for; set by use_project().
 _call_project: contextvars.ContextVar[tuple[str, int] | None] = contextvars.ContextVar("call_project", default=None)
 
@@ -1459,6 +1461,7 @@ async def _queue_and_wait(graph: dict[str, Any], timeout_s: int) -> tuple[str, d
     if not isinstance(prompt_id, str) or not JOB_PROMPT_ID.fullmatch(prompt_id):
         raise ToolError("ComfyUI did not return a usable prompt ID. Its submission may still be active.")
     _last_prompt.set(prompt_id)
+    _recent_prompt_ids.append(prompt_id)
     if job is not None:
         job["prompt_ids"].append(prompt_id)
         job["submission_pending"] = False
@@ -5149,7 +5152,7 @@ class _AppControlUnavailable(ToolError):
     pass
 
 
-async def _app_request(action: bytes, body: bytes = b"") -> dict[str, Any]:
+async def _app_request(action: bytes, body: bytes = b"", *, timeout: float | None = None) -> dict[str, Any]:
     try:
         port, key = os.environ.get("RENDER_BRIDGE_APP_CONTROL", "").split(":")
         secret = bytes.fromhex(key)
@@ -5158,7 +5161,7 @@ async def _app_request(action: bytes, body: bytes = b"") -> dict[str, Any]:
     except ValueError:
         raise ToolError("This operation requires a Bridge started by the desktop app.") from None
     try:
-        async with asyncio.timeout(0.5 if action == b"Q" else 10):
+        async with asyncio.timeout(timeout if timeout is not None else (0.5 if action == b"Q" else 10)):
             try:
                 reader, writer = await asyncio.open_connection("127.0.0.1", int(port), limit=4 * 1024 * 1024)
             except ConnectionRefusedError:
@@ -5229,9 +5232,14 @@ async def restart_comfyui() -> dict[str, str]:
 
 async def _app_json_request(action: bytes, operation: str, **arguments: Any) -> dict[str, Any]:
     encoded = json.dumps({"operation": operation, **arguments}, ensure_ascii=False).encode()
-    if len(encoded) > 1024:
+    if len(encoded) > (20 * 1024 if action == b"P" else 1024):
         raise ToolError("Desktop app request exceeds the size limit.")
-    return await _app_request(action, len(encoded).to_bytes(2, "big") + encoded)
+    body = len(encoded).to_bytes(2, "big") + encoded
+    if operation == "check_prerequisites":
+        return await _app_request(action, body, timeout=90)
+    if operation in {"get_network_state", "list_installed_models"}:
+        return await _app_request(action, body, timeout=20)
+    return await _app_request(action, body)
 
 
 async def _catalog_request(operation: str, **arguments: Any) -> dict[str, Any]:
@@ -5286,6 +5294,75 @@ async def get_storage_folders() -> dict[str, Any]:
     return await _preferences_request("get_storage_folders")
 
 
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+async def check_prerequisites() -> dict[str, Any]:
+    """Check Python, discover local ComfyUI builds, and verify the selected API and asset folders."""
+    return await _preferences_request("check_prerequisites")
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+async def get_server_options() -> dict[str, Any]:
+    """Read configured server options. Omitted options use defaults or launch environment overrides."""
+    return await _preferences_request("get_server_options")
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+async def get_network_state() -> dict[str, Any]:
+    """Refresh eligible LAN and Tailscale addresses and compare saved and live listener state."""
+    return await _preferences_request(
+        "get_network_state", active_address=NETWORK_ADDRESS or None,
+        network_listening=_state.get("network_listening") is True,
+        public_urls_overridden="PUBLIC_URLS" in os.environ,
+    )
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+async def inspect_comfy_queue() -> dict[str, Any]:
+    """Inspect the current ComfyUI queue, including jobs outside this Bridge's records."""
+    known: dict[str, None] = {}
+    for job in _jobs.values():
+        if job["status"] in JOB_ACTIVE:
+            known.update(dict.fromkeys(job["prompt_ids"]))
+    known.update(dict.fromkeys(reversed(_recent_prompt_ids)))
+    return await _preferences_request("inspect_comfy_queue", bridge_prompt_ids=list(known)[:128])
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+async def export_setup_config() -> dict[str, Any]:
+    """Return the reusable setup JSON as settings data, including configured paths."""
+    return await _preferences_request("export_setup_config")
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+async def get_custom_theme() -> dict[str, Any]:
+    """Read the saved custom palette, or null if the desktop uses default colors."""
+    return await _preferences_request("get_custom_theme")
+
+
+@mcp.tool(structured_output=False)
+async def apply_custom_theme(theme: dict[str, Any]) -> dict[str, Any]:
+    """Replace the custom palette with a version 1 theme: name and optional dark/light #RRGGBB role maps."""
+    return await _preferences_request("apply_custom_theme", theme=theme)
+
+
+@mcp.tool(structured_output=False)
+async def import_custom_theme(theme: dict[str, Any]) -> dict[str, Any]:
+    """Validate and apply a Render Bridge theme JSON object supplied as data."""
+    return await _preferences_request("apply_custom_theme", theme=theme)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+async def export_custom_theme() -> dict[str, Any]:
+    """Return the saved custom palette as theme JSON data."""
+    return await _preferences_request("get_custom_theme")
+
+
+@mcp.tool(structured_output=False)
+async def reset_custom_theme() -> dict[str, Any]:
+    """Remove the custom palette and restore the desktop's default colors."""
+    return await _preferences_request("reset_custom_theme")
+
+
 @mcp.tool(structured_output=False)
 async def list_nodes(offset: int = 0) -> dict[str, Any]:
     """List loaded ComfyUI nodes. Use next_offset to request the next page."""
@@ -5304,6 +5381,20 @@ async def list_node_packs() -> dict[str, Any]:
 async def list_model_packs() -> dict[str, Any]:
     """List the desktop catalog's downloadable model packs and their file sizes."""
     return await _catalog_request("list_model_packs")
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+async def list_installed_models(offset: StrictInt = 0) -> dict[str, Any]:
+    """Refresh installed model IDs, registered folders and catalog links. Page using next_offset."""
+    if not 0 <= offset < 2**32:
+        raise ToolError("Use a nonnegative inventory offset or the returned next_offset.")
+    return await _catalog_request("list_installed_models", offset=offset)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+async def verify_model_pack(name: str) -> dict[str, Any]:
+    """Check installed files for an exact catalog pack name. Poll model_pack_status for progress and findings."""
+    return await _catalog_request("verify_model_pack", name=name)
 
 
 @mcp.tool(structured_output=False)
