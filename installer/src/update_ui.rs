@@ -160,6 +160,7 @@ impl UpdateDialog {
                             None => activity(ui, "Checking for updates…"),
                             Some(Ok(None)) => {}
                             Some(Ok(Some(_))) => {
+                                caption(ui, "Your settings, connection token, pipelines and models stay where they are.");
                                 caption(ui, "Install unsigned build downloads the installer from this GitHub release, checks that its size and SHA-256 match the release, and runs it. Release builds are not signed, so Windows cannot name the publisher. You can also download it from GitHub and run setup with the same folder.");
                                 if let Some(reason) = blocked {
                                     caption(ui, reason);
@@ -249,6 +250,33 @@ fn start_installer(data: &Path, release: &Release, staging: StagedInstaller) -> 
     Ok(())
 }
 
+pub(crate) struct Completion {
+    pub(crate) download_removed: bool,
+    pub(crate) cleanup_warning: Option<String>,
+}
+
+impl Completion {
+    pub(crate) fn show(&self, ctx: &egui::Context) -> bool {
+        panel_modal(ctx, "render-bridge-update-complete")
+            .show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width() - 48.0).clamp(120.0, 394.0));
+                utility_ui::heading(ui, UtilityIcon::Download, "Updated", None);
+                utility_ui::scroll_body(ui, "update-completion-body", |ui| {
+                    caption(ui, "✓ Settings, token and pipelines kept");
+                    if self.download_removed {
+                        caption(ui, "✓ Downloaded setup file removed");
+                    }
+                    if let Some(warning) = &self.cleanup_warning {
+                        status(ui, "Check the update files", warning, CAUTION);
+                    }
+                });
+                utility_ui::footer(ui);
+                primary(ui, "Open Render Bridge", true).clicked()
+            })
+            .inner
+    }
+}
+
 enum ApplyEvent {
     Progress(String),
     /// The installation folder after the update. A pre-0.3.0 default folder
@@ -266,6 +294,7 @@ struct ApplyWindow {
     error: Option<String>,
     warnings: Vec<String>,
     finished: bool,
+    reopened: bool,
     cancel: Arc<AtomicBool>,
 }
 
@@ -283,6 +312,7 @@ impl ApplyWindow {
             error: None,
             warnings: Vec::new(),
             finished: false,
+            reopened: false,
             cancel: Arc::new(AtomicBool::new(false)),
         };
         let request = match request {
@@ -335,9 +365,29 @@ impl ApplyWindow {
         let Some((data, stage)) = &self.target else {
             return;
         };
-        match update_handoff::launch_installed_monitor(data, stage) {
-            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            Err(error) => self.error = Some(error),
+        let result = if self.finished {
+            update_handoff::launch_installed_monitor(data, stage)
+        } else {
+            // After a failed or cancelled update, reopen without authorizing cleanup.
+            setup::existing_install_at(data)
+                .ok_or_else(|| "Could not find the previous installation. Open Render Bridge from Windows Start.".to_owned())
+                .and_then(|installed| crate::shortcuts::open_monitor(&installed))
+        };
+        match result {
+            Ok(()) => {
+                self.reopened = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(error) => {
+                self.error = Some(if self.finished {
+                    format!(
+                        "{error} The downloaded setup was kept at {}.",
+                        stage.display()
+                    )
+                } else {
+                    error
+                });
+            }
         }
     }
 }
@@ -360,14 +410,20 @@ impl eframe::App for ApplyWindow {
                             if let Some((target, _)) = &mut self.target {
                                 *target = data;
                             }
-                            // Keep the window open until the warnings are read.
+                            self.finished = true;
                             if self.warnings.is_empty() {
                                 self.reopen(ctx);
-                            } else {
-                                self.finished = true;
                             }
                         }
-                        Err(error) => self.error = Some(error),
+                        Err(error) => {
+                            self.error = Some(match &self.target {
+                                Some((_, stage)) => format!(
+                                    "{error} The downloaded setup was kept at {}.",
+                                    stage.display()
+                                ),
+                                None => error,
+                            });
+                        }
                     }
                 }
                 Err(TryRecvError::Empty) => break,
@@ -377,9 +433,15 @@ impl eframe::App for ApplyWindow {
                 }
             }
         }
-        if self.worker.is_some() && ctx.input(|input| input.viewport().close_requested()) {
-            self.cancel.store(true, Ordering::Relaxed);
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if ctx.input(|input| input.viewport().close_requested()) {
+            if self.worker.is_some() {
+                self.cancel.store(true, Ordering::Relaxed);
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else if self.finished && !self.reopened && self.error.is_none() {
+                // A committed update still hands off after the window is dismissed.
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.reopen(ctx);
+            }
         }
     }
 

@@ -36,7 +36,7 @@ pub fn create_gaming_shortcut(installed: &Installed) -> Result<PathBuf, String> 
     }
     #[cfg(windows)]
     {
-        let executable = install_current_monitor(data_dir)?;
+        let executable = installed_or_legacy_app(data_dir)?;
         create_native_shortcut(
             data_dir,
             &[
@@ -100,7 +100,7 @@ pub fn create_monitor_shortcut(installed: &Installed) -> Result<PathBuf, String>
         &FOLDERID_Programs,
         "The current user's Windows app menu could not be located.",
     )?;
-    let executable = install_current_monitor(&installed.data_dir)?;
+    let executable = installed_or_legacy_app(&installed.data_dir)?;
     app_menu_link_at(&programs, &installed.data_dir, &executable)
 }
 
@@ -116,7 +116,7 @@ pub fn start_monitor(installed: &Installed) -> Result<(), String> {
 
 #[cfg(windows)]
 fn launch_monitor(installed: &Installed, option: Option<&str>) -> Result<(), String> {
-    let executable = install_current_monitor(&installed.data_dir)?;
+    let executable = installed_or_legacy_app(&installed.data_dir)?;
     crate::setup::quiet_command(&executable)
         .args(["--job-monitor", "--data-dir"])
         .arg(&installed.data_dir)
@@ -127,24 +127,16 @@ fn launch_monitor(installed: &Installed, option: Option<&str>) -> Result<(), Str
     Ok(())
 }
 
-/// The Render Bridge app program, built separately from setup so Windows
-/// lists it under its own name. A development build of setup without an
-/// embedded app installs a copy of itself, as releases before 0.3.0 did.
-#[cfg(all(windows, render_bridge_embedded_app))]
-static EMBEDDED_APP: &[u8] = include_bytes!(env!("RENDER_BRIDGE_APP_EXE"));
+#[cfg(windows)]
+pub(crate) fn installed_or_legacy_app(data: &Path) -> Result<PathBuf, String> {
+    crate::app_image::installed(data).or_else(|_| existing_monitor_executable(data))
+}
 
 #[cfg(windows)]
-pub(crate) fn install_current_monitor(data: &Path) -> Result<PathBuf, String> {
-    #[cfg(render_bridge_embedded_app)]
-    {
-        install_monitor_image(data, EMBEDDED_APP)
-    }
-    #[cfg(not(render_bridge_embedded_app))]
-    {
-        let source = std::env::current_exe()
-            .map_err(|_| "The running Render Bridge app could not be located.")?;
-        install_monitor_from(data, &source)
-    }
+pub(crate) fn install_current_app(data: &Path) -> Result<PathBuf, String> {
+    let source = std::env::current_exe()
+        .map_err(|_| "The running Render Bridge app could not be located.")?;
+    crate::app_image::install(data, &source)
 }
 
 #[cfg(windows)]
@@ -389,7 +381,7 @@ fn app_menu_link_at(programs: &Path, data: &Path, executable: &Path) -> Result<P
         executable,
         data,
         &arguments,
-        "Open Render Bridge",
+        crate::APP_DESCRIPTION,
     );
     if written.is_err()
         && crate::startup::matches_existing_link(&destination, executable, &expected)?
@@ -398,67 +390,6 @@ fn app_menu_link_at(programs: &Path, data: &Path, executable: &Path) -> Result<P
         return Ok(destination);
     }
     written
-}
-
-#[cfg(windows)]
-#[cfg_attr(render_bridge_embedded_app, allow(dead_code))]
-fn install_monitor_from(data: &Path, source: &Path) -> Result<PathBuf, String> {
-    let image =
-        std::fs::read(source).map_err(|_| "Could not install the Render Bridge monitor.")?;
-    install_monitor_image(data, &image)
-}
-
-#[cfg(windows)]
-fn install_monitor_image(data: &Path, image: &[u8]) -> Result<PathBuf, String> {
-    use std::fs;
-
-    const PREPARE: &str = "Could not prepare the Render Bridge monitor folder.";
-    const WRITE: &str = "Could not install the Render Bridge monitor.";
-    if !data.is_absolute() || !data.is_dir() {
-        return Err(PREPARE.into());
-    }
-    let directory = data.join(MONITOR_DIR);
-    match fs::symlink_metadata(&directory) {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let staged = tempfile::tempdir_in(data).map_err(|_| PREPARE)?;
-            fs::write(staged.path().join(MONITOR_OWNER), MONITOR_OWNER_CONTENTS)
-                .map_err(|_| PREPARE)?;
-            if fs::rename(staged.path(), &directory).is_err() && !directory.exists() {
-                return Err(PREPARE.into());
-            }
-        }
-        Err(_) => return Err(PREPARE.into()),
-    }
-    verify_monitor_directory(&directory)?;
-
-    let executable = directory.join(MONITOR_EXECUTABLE);
-    let exists = match fs::symlink_metadata(&executable) {
-        Ok(metadata) if metadata.is_file() && !is_reparse(&metadata) => {
-            if same_contents(image, &executable, metadata.len()).map_err(|_| WRITE)? {
-                return Ok(executable);
-            }
-            true
-        }
-        Ok(_) => return Err(MONITOR_CONFLICT.into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(_) => return Err(WRITE.into()),
-    };
-    let mut staged = NamedTempFile::new_in(directory).map_err(|_| WRITE)?;
-    staged.write_all(image).map_err(|_| WRITE)?;
-    staged.as_file().sync_all().map_err(|_| WRITE)?;
-    if exists {
-        staged.persist(&executable).map_err(|error| {
-            if matches!(error.error.raw_os_error(), Some(5 | 32 | 33)) {
-                "Exit Render Bridge from the notification area, then retry the monitor update."
-            } else {
-                WRITE
-            }
-        })?;
-    } else {
-        staged.persist_noclobber(&executable).map_err(|_| WRITE)?;
-    }
-    Ok(executable)
 }
 
 #[cfg(windows)]
@@ -487,24 +418,6 @@ fn is_reparse(entry: &std::fs::Metadata) -> bool {
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
     entry.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
-}
-
-#[cfg(windows)]
-fn same_contents(image: &[u8], executable: &Path, length: u64) -> io::Result<bool> {
-    use std::io::Read;
-
-    if image.len() as u64 != length {
-        return Ok(false);
-    }
-    let mut current = std::fs::File::open(executable)?;
-    let mut installed = [0; 8192];
-    for expected in image.chunks(installed.len()) {
-        current.read_exact(&mut installed[..expected.len()])?;
-        if installed[..expected.len()] != *expected {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 fn path_text(path: &Path) -> Result<&str, String> {
@@ -624,7 +537,7 @@ fn write_windows_shortcut(
         Path::new(command[0]),
         app_dir,
         &arguments,
-        "Check ComfyUI jobs and control Render Bridge Gaming Mode",
+        crate::APP_DESCRIPTION,
     )
 }
 
@@ -842,14 +755,17 @@ mod tests {
         let programs = fixture.path().join("Programs");
         let source = fixture.path().join("setup.exe");
         std::fs::create_dir(&state).unwrap();
+        crate::uninstall::mark_install(&state).unwrap();
         std::fs::create_dir(&programs).unwrap();
         std::fs::write(&source, b"version 1").unwrap();
 
-        let first = install_monitor_from(&state, &source).unwrap();
+        let first = crate::app_image::install(&state, &source).unwrap();
+        assert_eq!(first, state.join("RenderBridge.exe"));
+        assert!(!state.join("monitor").exists());
         let link = app_menu_link_at(&programs, &state, &first).unwrap();
         let original_link = std::fs::read(&link).unwrap();
         std::fs::write(&source, b"version 2").unwrap();
-        assert_eq!(install_monitor_from(&state, &source).unwrap(), first);
+        assert_eq!(crate::app_image::install(&state, &source).unwrap(), first);
         assert_eq!(std::fs::read(&first).unwrap(), b"version 2");
         assert_eq!(app_menu_link_at(&programs, &state, &first).unwrap(), link);
         assert_eq!(std::fs::read(link).unwrap(), original_link);
@@ -865,8 +781,13 @@ mod tests {
         let state = fixture.path().join("state");
         let source = fixture.path().join("setup.exe");
         std::fs::create_dir(&state).unwrap();
+        crate::uninstall::mark_install(&state).unwrap();
+        std::fs::write(state.join("RenderBridge.exe"), b"unrelated").unwrap();
+        assert!(crate::app_image::install(&state, &source).is_err());
+        assert_eq!(std::fs::read(state.join("RenderBridge.exe")).unwrap(), b"unrelated");
+        std::fs::remove_file(state.join("RenderBridge.exe")).unwrap();
         std::fs::write(&source, b"first version").unwrap();
-        let executable = install_monitor_from(&state, &source).unwrap();
+        let executable = crate::app_image::install(&state, &source).unwrap();
         let unrelated_link = fixture.path().join(MONITOR_LINK_NAME);
         std::fs::write(&unrelated_link, b"personal shortcut").unwrap();
         assert!(app_menu_link_at(fixture.path(), &state, &executable).is_err());
@@ -878,13 +799,13 @@ mod tests {
             .open(&executable)
             .unwrap();
         std::fs::write(&source, b"updated version").unwrap();
-        let error = install_monitor_from(&state, &source).unwrap_err();
+        let error = crate::app_image::install(&state, &source).unwrap_err();
         assert!(error.contains("Exit Render Bridge"), "{error}");
         assert_eq!(std::fs::read(&executable).unwrap(), b"first version");
         drop(locked);
 
-        std::fs::remove_file(state.join(MONITOR_DIR).join(MONITOR_OWNER)).unwrap();
-        assert!(install_monitor_from(&state, &source).is_err());
+        std::fs::remove_file(state.join(crate::app_image::OWNER)).unwrap();
+        assert!(crate::app_image::install(&state, &source).is_err());
         assert_eq!(std::fs::read(executable).unwrap(), b"first version");
     }
 

@@ -6,7 +6,7 @@ This describes the current Render Bridge source and installers built from it. Re
 
 | Local data | What it is used for |
 | --- | --- |
-| Installation and preferences | The Render Bridge runtime, ComfyUI address and folders, appearance, asset destinations, and Gaming Mode state. Windows creates its app shortcut and uses a sign-in shortcut when you enable that option. |
+| Installation and preferences | The Render Bridge runtime, ComfyUI address and folders, appearance, asset destinations, and Gaming Mode state. Windows creates its app shortcut and uses a sign-in shortcut when you enable that option. Setup verifies the exact Windows executable before removing a completed download locally. If removal fails, a local notice records the retained setup path so it can be shown in the app. |
 | MCP token and clipboard | Render Bridge stores its bearer token in a private local file for authentication and signing file links. When you select **Copy agent setup prompt**, it puts the endpoint and token file path on the system clipboard, without including the token itself. Your MCP client may save the token separately in its private user configuration or secret store. |
 | Server options | `server.json` holds the options chosen in **Settings → Server**, including limits, the private listen address, and local LLM and memory settings. It also stores an optional timeout for stopping the desktop app's idle engine. |
 | Used upload links | `uploads-used.json` records the signatures of upload links that were used, until each expires, so a link cannot be reused after a restart. |

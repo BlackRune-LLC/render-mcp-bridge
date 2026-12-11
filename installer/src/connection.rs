@@ -176,7 +176,7 @@ fn managed_server_command(
         command.env_remove(variable);
     }
     #[cfg(windows)]
-    if crate::shortcuts::existing_monitor_executable(&installed.data_dir).is_ok() {
+    if crate::shortcuts::installed_or_legacy_app(&installed.data_dir).is_ok() {
         command.env(PIPELINE_DATA_DIR, &installed.data_dir);
     }
     command
@@ -215,7 +215,7 @@ fn available_port(installed: &Installed) -> Result<u16, String> {
         .ok_or("The Bridge port is missing.")?;
     TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|error| {
         if error.kind() == ErrorKind::AddrInUse {
-            format!("Port {port} is already in use. Stop the other listener or reopen setup with a different MCP_PORT.")
+            format!("Another program is using Render Bridge's port {port}. Close that program or reopen setup with a different MCP_PORT.")
         } else {
             format!("Could not listen on port {port}. Check your permissions or reopen setup with a different MCP_PORT.")
         }
@@ -445,7 +445,8 @@ mod tests {
         };
 
         assert_eq!(pipeline_target(), Some(None));
-        crate::shortcuts::install_current_monitor(state.path()).unwrap();
+        crate::uninstall::mark_install(state.path()).unwrap();
+        crate::shortcuts::install_current_app(state.path()).unwrap();
         assert_eq!(
             pipeline_target(),
             Some(Some(state.path().as_os_str().to_os_string()))

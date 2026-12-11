@@ -389,7 +389,7 @@ impl ModelManager {
         if self.connection.is_none() {
             caption(
                 ui,
-                "Choose a running ComfyUI build in Render Bridge Setup to manage its models.",
+                "Choose a running ComfyUI build in setup to manage its models.",
             );
             return;
         }
@@ -521,7 +521,7 @@ impl ModelManager {
             ui.heading("Model library");
             caption(
                 ui,
-                "Choose a running ComfyUI build in Render Bridge Setup to manage its models.",
+                "Choose a running ComfyUI build in setup to manage its models.",
             );
             return;
         }

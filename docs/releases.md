@@ -2,7 +2,7 @@
 
 Build the wizard on the target platform with the pinned Cargo lockfile. Run the tests on that exact revision before packaging. Verify that the setup app opens on a clean user profile before Python, ComfyUI, or an agent client is installed. Follow the [first-time prerequisites](../README.md#first-time-prerequisites) to complete the smoke test.
 
-Set the release version in `installer/Cargo.toml` and refresh the lockfile and [changelog](../CHANGELOG.md). Update the version fields in `installer/assets/render-bridge.rc` and `render-bridge-app.rc`, and regenerate both `.res` files from that directory with the Windows SDK commands `rc /nologo /fo render-bridge.res render-bridge.rc` and `rc /nologo /fo render-bridge-app.res render-bridge-app.rc`. The Windows build checks the version and product fields of the setup app and the installed app. [Windows version resources](https://learn.microsoft.com/en-us/windows/win32/menurc/versioninfo-resource)
+Set the release version in `installer/Cargo.toml` and refresh the lockfile and [changelog](../CHANGELOG.md). Update the version fields in `installer/assets/render-bridge.rc` and regenerate its resource from that directory with the Windows SDK command `rc /nologo /fo render-bridge.res render-bridge.rc`. The Windows build checks the version and product fields of the one image used by setup and the installed app. [Windows version resources](https://learn.microsoft.com/en-us/windows/win32/menurc/versioninfo-resource)
 
 Inspect the source archive for the exact release commit. The public root `AGENTS.md` guides users' agents. Check that the archive excludes internal agent instructions, `.agents`, `.claude`, `.codex`, local settings, and credentials.
 
@@ -24,7 +24,7 @@ After installing dependencies, disconnect internet access and verify local start
 
 ## Windows x64
 
-Run `./installer/build-windows.ps1` from PowerShell to build the release executable with the Visual C++ runtime linked statically. Find it at `installer/target/x86_64-pc-windows-msvc/release/render-bridge-setup.exe`. Open it on a clean Windows system before adding a separate Visual C++ redistributable for other software. Check that declining the administrator request leaves the manual Python link available. Then approve the WinGet install and verify the wizard can detect Python.
+Run `./installer/build-windows.ps1` from PowerShell to build the release executable with the Visual C++ runtime linked statically. Find it at `installer/target/RenderBridgeSetup.exe`. Open it on a clean Windows system before adding a separate Visual C++ redistributable for other software. Check that declining the administrator request leaves the manual Python link available. Then approve the WinGet install and verify the wizard can detect Python.
 
 Check the compact panel on that Windows profile with the optional Gaming Mode shortcut left off.
 
@@ -39,6 +39,8 @@ Check the compact panel on that Windows profile with the optional Gaming Mode sh
 9. In **Settings → Server**, turn on network access with a private address of this computer and connect an agent from another device with the token. Install Tailscale, sign in, and use its address. Check that a request with another `Host` is refused and that a start before the address exists still serves this computer.
 10. Switch between Images mode, **Local LLM Mode**, and Gaming Mode and check `gpu_mode` in `server_status`. With Ollama or LM Studio holding a model, turn on **Unload local LLM models before each image job** and start a job. Separately, leave too little free VRAM and confirm the existing memory safety net unloads them and applies its fallback rule. Save a different RAM reserve through `set_memory_options`, restart the Bridge, and confirm the effective value and advisory estimates. For any real spill trial, compare the estimate with ComfyUI's measured memory use and the system RAM remaining during the workload.
 11. With an attached server registered in `attached-mcp.json` and **Start Render Bridge when I sign in** on, sign out and back in and confirm the app starts that server once, with no separate startup entry. Press **Start** or **Stop** while that start is still running and confirm the app says the server is busy.
+
+Run `python -B tools/test_windows_setup_cleanup.py <debug-build-path>` to exercise the actual cleanup helper on a private Windows desktop. This test holds the source executable's image open past process exit and checks both successful removal and the reported retained path.
 
 ### Test on a clean Windows PC
 

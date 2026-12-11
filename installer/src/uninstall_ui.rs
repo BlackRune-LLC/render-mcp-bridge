@@ -161,84 +161,45 @@ pub(crate) fn run_from_installed_apps(
 }
 
 fn start_temporary_copy(data: &std::path::Path) -> Result<(), String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
     let error = "Could not start the Render Bridge uninstaller.";
+    uninstall::inspect(data)?;
     let current = std::env::current_exe().map_err(|_| error)?;
+    let installed = crate::shortcuts::installed_or_legacy_app(data)?;
+    if !crate::update_handoff::same_image(&current, &installed) {
+        return Err(error.into());
+    }
+    let system = crate::python_install::system_dir().ok_or(error)?;
     let folder = tempfile::Builder::new()
         .prefix(HANDOFF_PREFIX)
         .tempdir()
         .map_err(|_| error)?;
     let copy = folder.path().join("RenderBridgeUninstall.exe");
     std::fs::copy(&current, &copy).map_err(|_| error)?;
-    crate::setup::quiet_command(&copy)
-        .arg("--uninstall")
-        .arg("--data-dir")
-        .arg(data)
-        .arg(HANDOFF_FLAG)
-        .current_dir(folder.path())
+    let identity = crate::app_image::open_image(&copy, FILE_SHARE_READ.0)
+        .and_then(|file| crate::setup_cleanup::Identity::read(&file))
+        .map_err(|_| error)?;
+    let args = format!(
+        "--uninstall --data-dir {} {HANDOFF_FLAG}",
+        crate::shortcuts::windows_argument(data.to_str().ok_or(error)?)
+    );
+    let script = include_str!("uninstall_cleanup.ps1");
+    let encoded = STANDARD.encode(script.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+    crate::setup::quiet_command(system.join("WindowsPowerShell/v1.0/powershell.exe"))
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
+        .arg(encoded)
+        .env("RENDER_BRIDGE_UNINSTALL_IMAGE", &copy)
+        .env("RENDER_BRIDGE_UNINSTALL_ID", identity.encode())
+        .env("RENDER_BRIDGE_UNINSTALL_ARGS", args)
+        .current_dir(system)
         .spawn()
         .map_err(|_| error)?;
-    // The copy removes this folder when it closes.
+    // The Windows helper waits for the copy and removes the verified file
+    // and its directory when it is empty.
     let _ = folder.keep();
     Ok(())
-}
-
-/// Remove the temporary folder of this copy after the process exits. Only a
-/// folder directly in the temporary directory with the handoff prefix is removed.
-fn remove_temporary_copy() {
-    let Ok(current) = std::env::current_exe() else {
-        return;
-    };
-    let Some(folder) = current.parent() else {
-        return;
-    };
-    let temporary = std::env::temp_dir();
-    let expected = folder.parent().is_some_and(|parent| {
-        parent
-            .to_string_lossy()
-            .trim_end_matches('\\')
-            .to_lowercase()
-            == temporary
-                .to_string_lossy()
-                .trim_end_matches('\\')
-                .to_lowercase()
-    }) && folder
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            name.starts_with(HANDOFF_PREFIX)
-                && name.chars().all(|character| {
-                    character.is_ascii_alphanumeric() || character == '-' || character == '_'
-                })
-        });
-    if !expected {
-        return;
-    }
-    // Inside quotes, cmd reads every character literally except a quote and a
-    // percent sign, which a Windows user name can hold.
-    let Some(folder) = folder.to_str().filter(|path| !path.contains(['"', '%'])) else {
-        return;
-    };
-    // Run from the Windows system folder, by full path: cmd keeps its working
-    // directory open, so a cleanup started inside the folder could never
-    // remove it, and %TEMP% could hold a planted program named like ping.
-    let Some(system) = crate::python_install::system_dir() else {
-        return;
-    };
-    let Some(system_text) = system
-        .to_str()
-        .filter(|path| !path.contains(['"', '%', ' ', '&']))
-    else {
-        return;
-    };
-    use std::os::windows::process::CommandExt;
-    // raw_arg keeps the quoting cmd expects; Rust's own quoting would escape
-    // the inner quotes with backslashes, which cmd does not understand.
-    let _ = crate::setup::quiet_command(system.join("cmd.exe"))
-        .current_dir(&system)
-        .raw_arg(format!(
-            "/d /c \"{system_text}\\PING.EXE -n 3 127.0.0.1 >nul & rmdir /s /q \"{folder}\"\""
-        ))
-        .spawn();
 }
 
 struct UninstallWindow {
@@ -286,6 +247,5 @@ fn show_window(data: PathBuf) -> Result<(), String> {
             Ok(Box::new(UninstallWindow { dialog }))
         }),
     );
-    remove_temporary_copy();
     result.map_err(|_| "The uninstaller window could not open.".into())
 }
