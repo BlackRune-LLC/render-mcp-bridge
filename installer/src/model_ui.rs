@@ -778,7 +778,7 @@ impl ModelManager {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.search)
                             .desired_width(ui.available_width())
-                            .frame(false)
+                            .frame(egui::Frame::NONE)
                             .hint_text("Search models or filenames"),
                     );
                 });
@@ -1844,7 +1844,8 @@ mod tests {
         let input = egui::RawInput {
             events: vec![egui::Event::AccessKitActionRequest(ActionRequest {
                 action: Action::Click,
-                target: *target,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: *target,
                 data: None,
             })],
             ..Default::default()

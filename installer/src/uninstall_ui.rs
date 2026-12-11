@@ -50,19 +50,23 @@ impl UninstallDialog {
         matches!(self.state, Some(State::Removing(_)))
     }
 
+    pub(crate) fn poll(&mut self) {
+        let Some(State::Removing(receiver)) = &self.state else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => {
+                Err("Uninstall did not finish. Open the installation again to retry.".into())
+            }
+            Err(TryRecvError::Empty) => return,
+        };
+        self.state = Some(State::Finished(result));
+    }
+
     pub(crate) fn show(&mut self, ctx: &egui::Context) {
         let Some(state) = self.state.take() else {
             return;
-        };
-        let state = match state {
-            State::Removing(receiver) => match receiver.try_recv() {
-                Ok(result) => State::Finished(result),
-                Err(TryRecvError::Disconnected) => State::Finished(Err(
-                    "Uninstall did not finish. Open the installation again to retry.".into(),
-                )),
-                Err(TryRecvError::Empty) => State::Removing(receiver),
-            },
-            other => other,
         };
         let response = panel_modal(ctx, "uninstall-render-bridge").show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 48.0).clamp(120.0, 394.0));
@@ -242,10 +246,15 @@ struct UninstallWindow {
 }
 
 impl eframe::App for UninstallWindow {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.dialog.poll();
         if self.dialog.is_running() && ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx();
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(crate::theme::color(ctx, crate::CREAM)))
             .show(ctx, |_| {});

@@ -811,7 +811,8 @@ mod tests {
                 egui::RawInput {
                     events: vec![egui::Event::AccessKitActionRequest(ActionRequest {
                         action: Action::Click,
-                        target: *target,
+                        target_tree: egui::accesskit::TreeId::ROOT,
+                        target_node: *target,
                         data: None,
                     })],
                     ..Default::default()
