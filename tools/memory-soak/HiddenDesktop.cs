@@ -4,8 +4,17 @@ using System.Text;
 
 // Starts a program on a separate, never-shown desktop so its windows and any
 // notification-area icon stay off the interactive desktop.
-public static class HiddenDesktop
+public sealed class HiddenDesktop : IDisposable
 {
+    IntPtr desktopHandle;
+    public int ProcessId { get; }
+
+    HiddenDesktop(IntPtr desktopHandle, int processId)
+    {
+        this.desktopHandle = desktopHandle;
+        ProcessId = processId;
+    }
+
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     struct STARTUPINFO
     {
@@ -30,6 +39,9 @@ public static class HiddenDesktop
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern IntPtr CreateDesktopW(string name, IntPtr device, IntPtr mode, int flags, uint access, IntPtr attributes);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool CloseDesktop(IntPtr handle);
+
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern bool CreateProcessW(string app, StringBuilder command, IntPtr pa, IntPtr ta, bool inherit,
         int flags, IntPtr env, string dir, ref STARTUPINFO si, out PROCESS_INFORMATION pi);
@@ -41,7 +53,7 @@ public static class HiddenDesktop
     const int STARTF_USESHOWWINDOW = 1;
 
     // showWindow: 7 = SW_SHOWMINNOACTIVE (minimized), 4 = SW_SHOWNOACTIVATE.
-    public static int Start(string desktop, string exe, string commandLine, string directory, short showWindow)
+    public static HiddenDesktop Start(string desktop, string exe, string commandLine, string directory, short showWindow)
     {
         IntPtr handle = CreateDesktopW(desktop, IntPtr.Zero, IntPtr.Zero, 0, GENERIC_ALL, IntPtr.Zero);
         if (handle == IntPtr.Zero)
@@ -55,11 +67,22 @@ public static class HiddenDesktop
         var command = new StringBuilder(commandLine);
         bool ok = CreateProcessW(exe, command, IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, directory, ref si, out pi);
         int error = Marshal.GetLastWin32Error();
-        // The started process holds its own desktop handle, which keeps the desktop alive.
         if (!ok)
+        {
+            CloseDesktop(handle);
             throw new System.ComponentModel.Win32Exception(error, "CreateProcess");
+        }
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
-        return pi.dwProcessId;
+        return new HiddenDesktop(handle, pi.dwProcessId);
+    }
+
+    public void Dispose()
+    {
+        if (desktopHandle != IntPtr.Zero)
+        {
+            CloseDesktop(desktopHandle);
+            desktopHandle = IntPtr.Zero;
+        }
     }
 }

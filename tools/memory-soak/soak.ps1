@@ -62,9 +62,17 @@ try {
         $env:LOCALAPPDATA = (New-Item -ItemType Directory (Join-Path $data 'localappdata')).FullName
         $env:MCP_TOKEN_FILE = Join-Path $data 'unused-credential'
         $env:MCP_PORT = $null
-        $processId = [HiddenDesktop]::Start($desktop, $exe, $command, $data, [int16]$show)
+        $launch = [HiddenDesktop]::Start($desktop, $exe, $command, $data, [int16]$show)
+        $processId = $launch.ProcessId
         # Holding the process object keeps its handle, so the PID cannot be reused before the stop.
-        $started += [pscustomobject]@{ Label = $label; Pid = $processId; Process = (Get-Process -Id $processId) }
+        try {
+            $process = [Diagnostics.Process]::GetProcessById($processId)
+            $null = $process.Handle
+        } catch {
+            $launch.Dispose()
+            throw
+        }
+        $started += [pscustomobject]@{ Label = $label; Pid = $processId; Process = $process; Desktop = $launch }
         "$(Get-Date -Format o) started $label pid=$processId desktop=$desktop comfy=$comfy show=$show" | Add-Content $log
         if ($Servers.ContainsKey($label)) {
             $server = $Servers[$label]
@@ -118,7 +126,12 @@ finally {
     $env:MCP_TOKEN_FILE = $originalTokenPath
     $env:MCP_PORT = $originalMcpPort
     foreach ($run in $started) {
-        if (!$run.Process.HasExited) { $run.Process.Kill(); $run.Process.WaitForExit(10000) | Out-Null }
-        "$(Get-Date -Format o) stopped $($run.Label) pid=$($run.Pid)" | Add-Content $log
+        try {
+            if (!$run.Process.HasExited) { $run.Process.Kill(); $run.Process.WaitForExit(10000) | Out-Null }
+            "$(Get-Date -Format o) stopped $($run.Label) pid=$($run.Pid)" | Add-Content $log
+        } finally {
+            $run.Process.Dispose()
+            $run.Desktop.Dispose()
+        }
     }
 }
