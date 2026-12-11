@@ -192,7 +192,7 @@ pub(crate) mod faults {
     struct Plan {
         targets: Vec<usize>,
         mode: Mode,
-        seen: usize,
+        passed: Vec<String>,
         hits: Vec<String>,
     }
 
@@ -203,8 +203,8 @@ pub(crate) mod faults {
     pub(crate) fn point(name: &str) -> Result<(), String> {
         let mode = PLAN.with_borrow_mut(|plan| {
             let plan = plan.as_mut()?;
-            let index = plan.seen;
-            plan.seen += 1;
+            let index = plan.passed.len();
+            plan.passed.push(name.to_owned());
             plan.targets.contains(&index).then(|| {
                 plan.hits.push(name.to_owned());
                 plan.mode
@@ -220,8 +220,8 @@ pub(crate) mod faults {
     pub(crate) struct Outcome<T> {
         /// `None` when the run stopped.
         pub(crate) result: Option<T>,
-        /// How many fault points the run passed.
-        pub(crate) seen: usize,
+        /// The fault points the run passed, in order.
+        pub(crate) passed: Vec<String>,
         pub(crate) hits: Vec<String>,
     }
 
@@ -230,7 +230,7 @@ pub(crate) mod faults {
         PLAN.set(Some(Plan {
             targets: targets.to_vec(),
             mode,
-            seen: 0,
+            passed: Vec::new(),
             hits: Vec::new(),
         }));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
@@ -242,7 +242,7 @@ pub(crate) mod faults {
         };
         Outcome {
             result,
-            seen: plan.seen,
+            passed: plan.passed,
             hits: plan.hits,
         }
     }
@@ -994,13 +994,6 @@ fn retire(data: &Path, expected: &LegacyImage) -> Result<(), String> {
             Err(error) if error.kind() == io::ErrorKind::NotFound
         )
     };
-    fault("check the old monitor")?;
-    if missing(&owner) && missing(&executable) {
-        return Ok(());
-    }
-
-    let _data = crate::uninstall::pin_install_directories(data)?;
-    shortcuts::verify_monitor_directory(&folder)?;
     let open = |path: &Path, flags: u32| {
         OpenOptions::new()
             .access_mode(GENERIC_READ.0 | DELETE.0)
@@ -1008,13 +1001,38 @@ fn retire(data: &Path, expected: &LegacyImage) -> Result<(), String> {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | flags)
             .open(path)
     };
-    let directory = open(&folder, FILE_FLAG_BACKUP_SEMANTICS.0).map_err(|_| retained())?;
-    if !directory
-        .metadata()
-        .is_ok_and(|entry| entry.is_dir() && !shortcuts::is_reparse(&entry))
-    {
-        return Err(retained());
+    let open_folder = || {
+        let directory = open(&folder, FILE_FLAG_BACKUP_SEMANTICS.0)?;
+        if !directory
+            .metadata()
+            .is_ok_and(|entry| entry.is_dir() && !shortcuts::is_reparse(&entry))
+        {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        Ok(directory)
+    };
+    let remove_folder = |directory: File| -> Result<(), String> {
+        fault("delete the old monitor folder")?;
+        // Windows deletes only an empty folder; another file keeps it.
+        match startup::delete_by_handle(&directory) {
+            Ok(()) => Ok(()),
+            Err(error) if error.code() == ERROR_DIR_NOT_EMPTY.to_hresult() => Ok(()),
+            Err(_) => Err(retained()),
+        }
+    };
+    fault("check the old monitor")?;
+    let _data = crate::uninstall::pin_install_directories(data)?;
+    if missing(&owner) && missing(&executable) {
+        // An earlier run removed both. Finish with the folder it left.
+        return match open_folder() {
+            Ok(directory) => remove_folder(directory),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(retained()),
+        };
     }
+
+    shortcuts::verify_monitor_directory(&folder)?;
+    let directory = open_folder().map_err(|_| retained())?;
     let marker = open(&owner, 0).map_err(|_| retained())?;
     Identity::read(&marker).map_err(|_| retained())?;
     let mut stamp = Vec::new();
@@ -1042,12 +1060,7 @@ fn retire(data: &Path, expected: &LegacyImage) -> Result<(), String> {
     fault("delete the old monitor marker")?;
     startup::delete_by_handle(&marker).map_err(|_| retained())?;
     drop(marker);
-    fault("delete the old monitor folder")?;
-    match startup::delete_by_handle(&directory) {
-        Ok(()) => Ok(()),
-        Err(error) if error.code() == ERROR_DIR_NOT_EMPTY.to_hresult() => Ok(()),
-        Err(_) => Err(retained()),
-    }
+    remove_folder(directory)
 }
 
 pub(crate) fn unique_start_entry(data: &Path, programs: &Path, executable: &Path) -> bool {

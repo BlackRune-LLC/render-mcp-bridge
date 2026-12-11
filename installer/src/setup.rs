@@ -1757,6 +1757,9 @@ pub fn upgrade_existing(
 #[cfg(all(test, windows))]
 mod upgrade_fixtures;
 
+#[cfg(all(test, windows))]
+mod migration_faults;
+
 #[cfg(test)]
 mod tests {
     use super::*;
