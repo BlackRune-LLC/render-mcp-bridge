@@ -219,7 +219,7 @@ impl PipelinePanel {
                 ScrollArea::horizontal()
                     .id_salt("wan-graph")
                     .show(ui, |ui| {
-                        let width = ui.available_width().max(490.0);
+                        let width = ui.available_width().max(610.0);
                         let height = 340.0;
                         let (canvas, _) =
                             ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());

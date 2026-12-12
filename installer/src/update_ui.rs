@@ -30,10 +30,24 @@ pub struct UpdateDialog {
 
 impl UpdateDialog {
     #[cfg(test)]
-    pub(crate) fn review_fixture() -> Self {
+    pub(crate) fn review_fixture(screen: &str) -> Self {
+        let result = match screen {
+            "update" => Some(Ok(Some(Release::review_fixture()))),
+            "update-current" => Some(Ok(None)),
+            "update-error" => Some(Err(
+                "The release service did not answer. Check the connection and try again.".into(),
+            )),
+            "update-checking" | "update-downloading" | "update-cancelling" => None,
+            _ => unreachable!("Unknown update review state"),
+        };
         Self {
             open: true,
-            result: Some(Ok(Some(Release::review_fixture()))),
+            result,
+            cancel_download: match screen {
+                "update-downloading" => Some(Arc::new(AtomicBool::new(false))),
+                "update-cancelling" => Some(Arc::new(AtomicBool::new(true))),
+                _ => None,
+            },
             ..Self::default()
         }
     }
@@ -157,8 +171,8 @@ impl UpdateDialog {
                     None => "Check for the latest release".to_owned(),
                 }
             };
-            utility_ui::heading(ui, UtilityIcon::Download, "Render Bridge Update", Some(&detail));
-            utility_ui::scroll_body(ui, "update-dialog-body", |ui| {
+            utility_ui::scroll_body(ui, "update-dialog-body", 2, |ui| {
+                    utility_ui::heading(ui, UtilityIcon::Download, "Render Bridge Update", Some(&detail));
                     caption(ui, concat!("Installed version ", env!("CARGO_PKG_VERSION")));
                     if cancelling {
                         activity(ui, "Waiting for the transfer to stop…");
@@ -271,8 +285,8 @@ impl Completion {
         panel_modal(ctx, "render-bridge-update-complete")
             .show(ctx, |ui| {
                 ui.set_width((ctx.content_rect().width() - 48.0).clamp(120.0, 394.0));
-                utility_ui::heading(ui, UtilityIcon::Download, "Updated", None);
-                utility_ui::scroll_body(ui, "update-completion-body", |ui| {
+                utility_ui::scroll_body(ui, "update-completion-body", 1, |ui| {
+                    utility_ui::heading(ui, UtilityIcon::Download, "Updated", None);
                     caption(ui, "✓ Settings, token and pipelines kept");
                     if self.start_entry {
                         caption(ui, "✓ One Start menu entry");
@@ -526,7 +540,16 @@ impl ApplyWindow {
             )
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    utility_ui::heading(ui, UtilityIcon::Download, "Updating Render Bridge", None);
+                    if ctx.content_rect().height() < 300.0 && ui.available_width() < 380.0 {
+                        theme::heading(ui, "Updating Render Bridge", 22.0);
+                    } else {
+                        utility_ui::heading(
+                            ui,
+                            UtilityIcon::Download,
+                            "Updating Render Bridge",
+                            None,
+                        );
+                    }
                     if let Some(error) = &self.error {
                         status(ui, "Update could not finish", error, CAUTION);
                     }
@@ -572,12 +595,14 @@ pub fn apply(request: Result<UpdateRequest, String>) -> eframe::Result {
             viewport: egui::ViewportBuilder::default()
                 .with_icon(crate::icons::window_icon())
                 .with_inner_size(egui::vec2(500.0, 270.0))
-                .with_min_inner_size(egui::vec2(340.0, 210.0)),
+                .with_min_inner_size(APPLY_MIN_SIZE),
             ..Default::default()
         },
         Box::new(move |creation| Ok(Box::new(ApplyWindow::new(&creation.egui_ctx, request)))),
     )
 }
+
+pub(crate) const APPLY_MIN_SIZE: egui::Vec2 = egui::Vec2::new(340.0, 260.0);
 
 #[cfg(test)]
 mod tests {

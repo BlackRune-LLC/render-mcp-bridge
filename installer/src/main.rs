@@ -343,7 +343,7 @@ impl StartupSetting {
                 .with_title("Render Bridge Settings")
                 .with_icon(icons::window_icon())
                 .with_inner_size(size)
-                .with_min_inner_size(size.min(egui::vec2(340.0, 270.0)))
+                .with_min_inner_size(size.min(SETTINGS_MIN_SIZE))
                 .with_clamp_size_to_monitor_size(true),
             |viewport_ui, class| {
                 let ctx = viewport_ui.ctx();
@@ -398,7 +398,8 @@ impl StartupSetting {
                 });
             });
         let surface = theme::color(ctx, SURFACE);
-        let roomy = ctx.content_rect().width() >= SETTINGS_RAIL_MIN_WIDTH;
+        let viewport = ctx.content_rect().size();
+        let roomy = viewport.x >= SETTINGS_RAIL_MIN_WIDTH && viewport.y >= SETTINGS_RAIL_MIN_HEIGHT;
         if roomy {
             egui::Panel::left("settings-navigation")
                 .exact_size(160.0)
@@ -1124,6 +1125,10 @@ fn theme_preview(ui: &mut Ui) {
 
 #[cfg(windows)]
 const SETTINGS_RAIL_MIN_WIDTH: f32 = 520.0;
+#[cfg(windows)]
+const SETTINGS_RAIL_MIN_HEIGHT: f32 = 420.0;
+#[cfg(windows)]
+const SETTINGS_MIN_SIZE: Vec2 = Vec2::new(340.0, 320.0);
 
 #[cfg(windows)]
 fn settings_viewport_id() -> egui::ViewportId {
@@ -2026,17 +2031,17 @@ impl Installer {
                 #[cfg(windows)]
                 QueueAction::StopAttached => "Stop Render Bridge?",
             };
-            ui.heading(RichText::new(title).size(25.0).strong());
-            let footer_space = if action == QueueAction::Inspect { 116.0 } else { 164.0 };
-            egui::ScrollArea::vertical()
-                .id_salt("jobs-dialog-body")
-                .auto_shrink([false, true])
-                .max_height((ctx.content_rect().height() - footer_space).max(72.0))
-                .show(ui, |ui| dialog.queue.show(ui));
+            let rows = if action == QueueAction::Inspect { 1 } else { 2 };
+            utility_ui::scroll_body(ui, "jobs-dialog-body", rows, |ui| {
+                ui.heading(RichText::new(title).size(25.0).strong());
+                dialog.queue.show(ui);
+                if action != QueueAction::Inspect {
+                    caption(ui, "Stopping Render Bridge disconnects agents and can interrupt job tracking. ComfyUI and its queue keep running.");
+                }
+            });
             if action == QueueAction::Inspect {
                 return (secondary(ui, "Close", true).clicked(), false);
             }
-            caption(ui, "Stopping Render Bridge disconnects agents and can interrupt job tracking. ComfyUI and its queue keep running.");
             let (stop_label, force_label) = if in_panel {
                 ("Stop server", "Stop server anyway")
             } else {
@@ -4614,7 +4619,8 @@ impl Installer {
                     #[cfg(windows)]
                     self.monitor_update_action(ui);
                 });
-                if self.workspace_tab != WorkspaceTab::Jobs {
+                if self.workspace_tab != WorkspaceTab::Jobs && ctx.content_rect().height() >= 480.0
+                {
                     ui.label(RichText::new(APP_DESCRIPTION).color(theme::color(ctx, RAIL_TEXT)));
                     ui.add_space(3.0);
                 }

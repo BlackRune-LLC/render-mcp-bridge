@@ -25,6 +25,24 @@ enum State {
 }
 
 impl UninstallDialog {
+    #[cfg(test)]
+    pub(crate) fn review_fixture(screen: &str) -> Self {
+        let state = match screen {
+            "uninstall-error" => State::Finished(Err(
+                "Windows could not verify the Installed apps entry. Open Render Bridge and retry."
+                    .into(),
+            )),
+            "uninstall-removing" => State::Removing(mpsc::channel().1),
+            "uninstall-done" => State::Finished(Ok(())),
+            "uninstall" => State::Confirm {
+                folder: PathBuf::from(r"C:\Apps\Render Bridge"),
+                delete_preferences: false,
+            },
+            _ => unreachable!("Unknown uninstall review state"),
+        };
+        Self { state: Some(state) }
+    }
+
     /// Open the confirmation for a known installation folder.
     pub(crate) fn confirm(&mut self, folder: PathBuf) {
         self.state = Some(match uninstall::inspect(&folder) {
@@ -79,8 +97,9 @@ impl UninstallDialog {
                 State::Finished(Ok(())) => "Program files removed",
                 State::Finished(Err(_)) => "Uninstall could not finish",
             };
-            utility_ui::heading(ui, UtilityIcon::Maintenance, "Uninstall Render Bridge", Some(detail));
-            utility_ui::scroll_body(ui, "uninstall-dialog-body", |ui| match &mut state {
+            utility_ui::scroll_body(ui, "uninstall-dialog-body", 1, |ui| {
+                utility_ui::heading(ui, UtilityIcon::Maintenance, "Uninstall Render Bridge", Some(detail));
+                match &mut state {
                 State::Confirm { folder, delete_preferences } => {
                     field_label(ui, "Installation folder");
                     code_label(ui, &folder.to_string_lossy());
@@ -94,6 +113,7 @@ impl UninstallDialog {
                 State::Removing(_) => activity(ui, "Removing the selected installation…"),
                 State::Finished(Ok(())) => caption(ui, "Render Bridge has been removed. Your models, outputs, workflows, and ComfyUI folders are still available."),
                 State::Finished(Err(message)) => status(ui, "Check the installation", message, CAUTION),
+                }
             });
             utility_ui::footer(ui);
             match &state {
