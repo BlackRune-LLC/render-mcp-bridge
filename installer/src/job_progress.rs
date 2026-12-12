@@ -53,6 +53,21 @@ pub struct Observer {
 }
 
 impl Observer {
+    #[cfg(test)]
+    pub(crate) fn screenshot_fixture(prompt_id: &str) -> Self {
+        Self {
+            latest: Arc::new(Mutex::new(Some(NodeProgress {
+                prompt_id: prompt_id.to_owned(),
+                node: "3".into(),
+                progress: Progress {
+                    value: 14.0,
+                    max: 20.0,
+                },
+            }))),
+            _cancel: mpsc::channel().0,
+        }
+    }
+
     pub fn start(url: &str, ctx: egui::Context) -> Option<Self> {
         let url = url::Url::parse(&validate_comfy_url(url).ok()?).ok()?;
         let latest = Arc::new(Mutex::new(None));

@@ -446,6 +446,18 @@ pub fn destructive_fill(ctx: &egui::Context) -> Color32 {
     current_color(ctx, ColorRole::Destructive)
 }
 
+pub fn primary_ink(ctx: &egui::Context) -> Color32 {
+    let theme = ctx.theme();
+    let fill = color(ctx, LIME);
+    if fill != default_color(theme, ColorRole::Primary) {
+        return on_fill(fill);
+    }
+    match theme {
+        Theme::Dark => Color32::from_rgb(0x1c, 0x12, 0x00),
+        Theme::Light => Color32::WHITE,
+    }
+}
+
 pub fn on_fill(fill: Color32) -> Color32 {
     let [r, g, b, _] = fill.to_srgba_unmultiplied();
     let linear = |channel: u8| {
@@ -478,41 +490,27 @@ fn resolve_color(theme: Theme, role: ColorRole, plugin: Option<&ThemePlugin>) ->
 
 fn default_color(theme: Theme, role: ColorRole) -> Color32 {
     use ColorRole::*;
-    if theme == Theme::Light {
-        return match role {
-            Background => CREAM,
-            Surface => Color32::from_rgba_unmultiplied(255, 253, 248, 248),
-            Rail => RAIL,
-            Selection => RAIL_ACTIVE,
-            RailText => RAIL_TEXT,
-            Text => INK,
-            Muted => MUTED,
-            Border => LINE,
-            Accent => VIOLET,
-            Primary => Color32::from_rgb(109, 64, 197),
-            Success => GREEN,
-            Warning => CAUTION,
-            Error | Destructive => ERROR,
-            Logo => MARK_SHADE,
-        };
-    }
-    match role {
-        Background => Color32::BLACK,
-        Surface => Color32::from_rgba_unmultiplied(11, 37, 39, 248),
-        Rail => Color32::from_rgb(10, 24, 26),
-        Selection => Color32::from_rgb(46, 36, 73),
-        RailText => Color32::from_rgb(192, 208, 205),
-        Text => Color32::from_rgb(243, 247, 245),
-        Muted => Color32::from_rgb(168, 194, 189),
-        Border => Color32::from_rgb(48, 93, 94),
-        Accent => Color32::from_rgb(197, 170, 255),
-        Primary => Color32::from_rgb(115, 69, 218),
-        Success => Color32::from_rgb(109, 230, 192),
-        Warning => Color32::from_rgb(245, 199, 146),
-        Error => Color32::from_rgb(248, 148, 156),
-        Destructive => Color32::from_rgb(162, 50, 67),
-        Logo => Color32::from_rgb(76, 199, 170),
-    }
+    let (dark, light): (u32, u32) = match role {
+        Background => (0x1b1e23, 0xeceff3),
+        Surface => (0x2a2f37, 0xffffff),
+        Rail => (0x22262d, 0xdde1e7),
+        Selection => (0x54411d, 0xf6e2b8),
+        RailText => (0xd3d6dc, 0x2f343c),
+        Text => (0xf7f8fa, 0x1a1d21),
+        Muted => (0xbcc1cb, 0x4a515c),
+        Border => (0x5a626f, 0xb4bbc6),
+        Accent | Logo => (0xffcb6b, 0x8a4f00),
+        Primary => (0xf0a62c, 0xa35f00),
+        Success => (0x7fdc9b, 0x17743a),
+        Warning => (0xffd98a, 0x8a5a00),
+        Error | Destructive => (0xff8f85, 0xb3261e),
+    };
+    let rgb = match theme {
+        Theme::Dark => dark,
+        Theme::Light => light,
+    };
+    let [_, r, g, b] = rgb.to_be_bytes();
+    Color32::from_rgb(r, g, b)
 }
 
 #[cfg(test)]
@@ -529,13 +527,74 @@ mod tests {
     }
 
     #[test]
-    fn dark_defaults_keep_teal_surfaces_and_purple_actions() {
-        let ctx = egui::Context::default();
-        configure(&ctx, ThemePreference::Dark);
+    fn defaults_match_the_approved_palettes() {
+        for (mode, colors) in [
+            (
+                ThemePreference::Dark,
+                [
+                    0x1b1e23, 0x2a2f37, 0x22262d, 0x54411d, 0xd3d6dc, 0xf7f8fa, 0xbcc1cb, 0x5a626f,
+                    0xffcb6b, 0xf0a62c, 0x7fdc9b, 0xffd98a, 0xff8f85,
+                ],
+            ),
+            (
+                ThemePreference::Light,
+                [
+                    0xeceff3, 0xffffff, 0xdde1e7, 0xf6e2b8, 0x2f343c, 0x1a1d21, 0x4a515c, 0xb4bbc6,
+                    0x8a4f00, 0xa35f00, 0x17743a, 0x8a5a00, 0xb3261e,
+                ],
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            configure(&ctx, mode);
+            for (role, rgb) in ColorRole::ALL.into_iter().zip(colors) {
+                let [_, r, g, b] = u32::to_be_bytes(rgb);
+                assert_eq!(
+                    current_color(&ctx, role),
+                    Color32::from_rgb(r, g, b),
+                    "{mode:?} {role:?}"
+                );
+            }
+        }
+    }
 
-        assert_eq!(color(&ctx, CREAM), Color32::BLACK);
-        assert_eq!(color(&ctx, RAIL), Color32::from_rgb(10, 24, 26));
-        assert_eq!(color(&ctx, LIME), Color32::from_rgb(115, 69, 218));
+    #[test]
+    fn builtin_queue_text_meets_normal_text_contrast() {
+        fn luminance(color: Color32) -> f64 {
+            let linear = |channel| {
+                let value = f64::from(channel) / 255.0;
+                if value <= 0.04045 {
+                    value / 12.92
+                } else {
+                    ((value + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+        }
+
+        for (preference, expected_primary_ink) in [
+            (ThemePreference::Dark, Color32::from_rgb(28, 18, 0)),
+            (ThemePreference::Light, Color32::WHITE),
+        ] {
+            let ctx = egui::Context::default();
+            configure(&ctx, preference);
+            assert_eq!(primary_ink(&ctx), expected_primary_ink);
+            let panel = color(&ctx, SURFACE);
+            for (text, fill) in [
+                (color(&ctx, INK), panel),
+                (color(&ctx, MUTED), panel),
+                (color(&ctx, VIOLET), panel),
+                (color(&ctx, GREEN), panel),
+                (color(&ctx, CAUTION), panel),
+                (color(&ctx, ERROR), panel),
+                (color(&ctx, RAIL_TEXT), color(&ctx, RAIL)),
+                (color(&ctx, INK), color(&ctx, RAIL_ACTIVE)),
+                (primary_ink(&ctx), color(&ctx, LIME)),
+            ] {
+                let (text, fill) = (luminance(text), luminance(fill));
+                let contrast = (text.max(fill) + 0.05) / (text.min(fill) + 0.05);
+                assert!(contrast >= 4.5, "{preference:?} contrast {contrast:.2}:1");
+            }
+        }
     }
 
     #[test]
@@ -656,13 +715,12 @@ mod tests {
             };
             let _ = ctx.run(input, |ctx| {
                 assert_eq!(ctx.theme(), theme);
-                let background = if theme == Theme::Dark {
-                    Color32::BLACK
-                } else {
-                    CREAM
-                };
-                assert_eq!(color(ctx, CREAM), background);
-                assert!(color(ctx, SURFACE).a() < 255);
+                assert_eq!(
+                    color(ctx, CREAM),
+                    default_color(theme, ColorRole::Background)
+                );
+                assert_eq!(color(ctx, CREAM).a(), 255);
+                assert_eq!(color(ctx, SURFACE).a(), 255);
             });
         }
     }

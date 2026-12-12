@@ -26,6 +26,8 @@ mod icons;
 mod job_progress;
 mod jobs;
 mod jobs_panel;
+#[cfg(all(test, windows))]
+mod jobs_screenshots;
 mod model_apps;
 mod model_download;
 mod model_library;
@@ -4452,32 +4454,37 @@ impl Installer {
                 .as_ref()
                 .is_some_and(|controls| controls.attached_controls);
             let width = ui.available_width();
-            let compact = width < 620.0;
-            let dense = width < COMPACT_MONITOR_WIDTH;
-            ui.horizontal_wrapped(|ui| {
-                if dense {
-                    compact_monitor_spacing(ui);
-                }
-                if let Some(installed) = self.installed.as_ref()
+            // Below this width, the full server labels and both GPU controls
+            // cannot share a row without clipping the second control.
+            let compact = width < 740.0;
+            let server_actions = |app: &mut Self, ui: &mut Ui| {
+                if let Some(installed) = app.installed.as_ref()
                     && !installed.may_manage_server()
                     && !attached
                 {
                     server_state(ui, online, false, compact);
                 } else {
-                    self.job_server_actions(
+                    app.job_server_actions(
                         ui,
                         online,
                         owned,
-                        owned || (online && self.attached_process.is_some()),
+                        owned || (online && app.attached_process.is_some()),
                         idle,
                         compact,
                     );
                 }
-                if !dense {
+            };
+            if compact {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.horizontal(|ui| server_actions(self, ui));
+                ui.horizontal(|ui| self.job_gaming_action(ui, idle));
+            } else {
+                ui.horizontal(|ui| {
+                    server_actions(self, ui);
                     ui.separator();
-                }
-                self.job_gaming_action(ui, idle);
-            });
+                    self.job_gaming_action(ui, idle);
+                });
+            }
         }
         #[cfg(not(windows))]
         ui.horizontal_wrapped(|ui| self.job_gaming_action(ui, idle));
@@ -4585,8 +4592,10 @@ impl Installer {
                     #[cfg(windows)]
                     self.monitor_update_action(ui);
                 });
-                ui.label(RichText::new(APP_DESCRIPTION).color(theme::color(ctx, RAIL_TEXT)));
-                ui.add_space(3.0);
+                if self.workspace_tab != WorkspaceTab::Jobs {
+                    ui.label(RichText::new(APP_DESCRIPTION).color(theme::color(ctx, RAIL_TEXT)));
+                    ui.add_space(3.0);
+                }
                 let compact = ui.available_width() < COMPACT_MONITOR_WIDTH;
                 ui.horizontal_wrapped(|ui| {
                     if compact {
@@ -4596,9 +4605,16 @@ impl Installer {
                         .controls
                         .as_ref()
                         .is_some_and(|controls| controls.data_dir.is_some());
+                    let jobs_screen = self.workspace_tab == WorkspaceTab::Jobs;
                     for (tab, label) in WORKSPACE_TABS {
                         let enabled = tab != WorkspaceTab::Connect || has_installation;
-                        if connect_option(ui, label, self.workspace_tab == tab, enabled, RAIL) {
+                        let selected = self.workspace_tab == tab;
+                        let clicked = if jobs_screen {
+                            jobs_navigation_button(ui, label, selected, enabled).clicked()
+                        } else {
+                            connect_option(ui, label, selected, enabled, RAIL)
+                        };
+                        if clicked {
                             self.select_workspace(ctx, tab);
                         }
                     }
@@ -4618,7 +4634,7 @@ impl Installer {
             .frame(Frame::new().fill(theme::color(ctx, CREAM)).inner_margin(egui::Margin::symmetric(14, 9)))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().id_salt(self.workspace_tab).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = if self.workspace_tab == WorkspaceTab::Jobs { 5.0 } else { 7.0 };
+                    ui.spacing_mut().item_spacing.y = if self.workspace_tab == WorkspaceTab::Jobs { 4.0 } else { 7.0 };
                     #[cfg(windows)]
                     if let Some(message) = &self.handoff_notice {
                         status(ui, "Check the setup files", message, CAUTION);
@@ -5582,9 +5598,10 @@ fn activity(ui: &mut Ui, message: &str) {
 
 fn primary(ui: &mut Ui, title: &str, enabled: bool) -> egui::Response {
     let fill = theme::color(ui.ctx(), LIME);
+    let ink = theme::primary_ink(ui.ctx());
     ui.add_enabled(
         enabled,
-        egui::Button::new(theme::strong(title, 15.0).color(theme::on_fill(fill)))
+        egui::Button::new(theme::strong(title, 15.0).color(ink))
             .fill(fill)
             .min_size(egui::vec2(143.0, 44.0))
             .corner_radius(12),
@@ -5618,12 +5635,15 @@ fn destructive_fill(ctx: &egui::Context) -> Color32 {
 fn monitor_button(ui: &mut Ui, title: &str, enabled: bool, fill: Color32) -> egui::Response {
     let ctx = ui.ctx();
     let muted = fill == LINE;
+    let primary = fill == LIME;
     let fill = match fill {
         ERROR => destructive_fill(ctx),
         LINE if ctx.theme() == egui::Theme::Dark => theme::color(ctx, RAIL),
         _ => theme::color(ctx, fill),
     };
-    let text = if muted {
+    let text = if primary {
+        theme::primary_ink(ctx)
+    } else if muted {
         theme::on_fill(fill).gamma_multiply(0.78)
     } else {
         theme::on_fill(fill)
@@ -5631,6 +5651,18 @@ fn monitor_button(ui: &mut Ui, title: &str, enabled: bool, fill: Color32) -> egu
     ui.add_enabled(
         enabled,
         egui::Button::new(RichText::new(title).size(14.0).strong().color(text))
+            .fill(fill)
+            .min_size(egui::vec2(0.0, 34.0))
+            .corner_radius(10),
+    )
+}
+
+fn jobs_navigation_button(ui: &mut Ui, title: &str, selected: bool, enabled: bool) -> egui::Response {
+    let fill = theme::color(ui.ctx(), if selected { RAIL_ACTIVE } else { RAIL });
+    let ink = theme::color(ui.ctx(), if selected { INK } else { RAIL_TEXT });
+    ui.add_enabled(
+        enabled,
+        egui::Button::selectable(selected, theme::strong(title, 14.0).color(ink))
             .fill(fill)
             .min_size(egui::vec2(0.0, 34.0))
             .corner_radius(10),
@@ -5800,7 +5832,7 @@ fn monitor_header<R>(ui: &mut Ui, actions: impl FnOnce(&mut Ui) -> R) -> R {
         monitor_mark(ui);
         ui.label(
             theme::strong("Render Bridge", if compact { 17.0 } else { 19.0 })
-                .color(theme::on_fill(theme::color(ui.ctx(), RAIL))),
+                .color(theme::color(ui.ctx(), RAIL_TEXT)),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), actions)
             .inner

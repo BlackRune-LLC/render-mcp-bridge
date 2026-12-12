@@ -2581,6 +2581,7 @@ dependencies = [
  "ureq",
  "url",
  "windows 0.61.3",
+ "winit",
 ]
 
 [[package]]
