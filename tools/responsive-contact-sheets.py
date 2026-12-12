@@ -57,7 +57,7 @@ def make_sheet(run, rows, output):
                 preview.thumbnail((CELL[0] - 12, CELL[1] - 24), Image.Resampling.LANCZOS)
                 page.paste(preview, (x + (CELL[0] - preview.width) // 2, y + 6))
             effective = float(row.get("effective_scale", row["scale"]))
-            label = f"{row['width']} x {row['height']} px  |  {effective:.3g}x"
+            label = f"{row['width']} x {row['height']} px  |  {effective:g}x"
             if not size_matches(row):
                 label += " (window limited)"
             draw.text((x + 9, y + CELL[1] - 17), label, fill="#d3d6dc", font=small)

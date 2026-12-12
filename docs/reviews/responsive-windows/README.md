@@ -47,6 +47,8 @@ The standalone windows retain their native resize behavior. Embedded dialogs fol
 
 The captures come from the native Windows client on private desktops, with fixture data and programmatic client resizes. The harness simulates four Windows display scales and uses the same automatic scaling code as the app. 4K and ultrawide targets are 3840 × 2160 and 3440 × 1440 client pixels. Windows controls the file picker, elevation prompt, and notification layout.
 
+All 2,016 native frames reached their requested client dimensions within two pixels. The 20 large-window frames captured again after the keyboard zoom fix matched the earlier Auto frames pixel for pixel.
+
 The layout test renders the same size matrix without a window and checks that selected headings and actions are visible and do not overlap. Separate checks cover wide queue and model columns, graph expansion, centered forms, and scrolling at minimum size while actions stay visible. The scale tests check the cap, the Windows display scale floor, and independent viewport and pointer coordinates. The existing 4.5:1 contrast test covers the built-in text colors in both themes.
 
 To reproduce the captures, build the test binary with `cargo test --locked --manifest-path installer/Cargo.toml --no-run`, then pass it to `tools/capture-responsive.ps1 -TestBinary <test-executable> -Out <captures>`. Assemble the sheets with `python tools/responsive-contact-sheets.py <captures> <review-output>`. Use `-Screen`, `-Size`, and `-FullSize` to capture specific client frames.
