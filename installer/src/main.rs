@@ -7033,6 +7033,14 @@ fn open_app(finished_setup: Option<PathBuf>) -> eframe::Result {
         return Ok(());
     }
     #[cfg(windows)]
+    if let LaunchMode::Controls {
+        target: MonitorTarget::Installation(data),
+        ..
+    } = &mode
+    {
+        diagnostics::use_installation(data);
+    }
+    #[cfg(windows)]
     let startup_setting = startup_setting(&mode);
     #[cfg(windows)]
     if key.as_deref().is_some_and(|key| {

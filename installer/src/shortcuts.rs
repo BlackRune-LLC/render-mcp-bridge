@@ -274,7 +274,11 @@ pub(crate) fn monitor_links_for_removal_in(
         {
             continue;
         }
-        let _pins = crate::uninstall::pin_local_directories(folder)?;
+        let _pins = match crate::uninstall::pin_local_directories(folder) {
+            Ok(pins) => pins,
+            Err(_) if name == DESKTOP_LINK_NAME => continue,
+            Err(error) => return Err(error),
+        };
         links.extend(link_for_removal(&folder.join(name), executables, &args)?);
     }
     Ok(links)

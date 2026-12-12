@@ -161,11 +161,11 @@ def atomic_text(path: Path, text: str, *, create_parent: bool = True) -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
-def record_crash(component: str, error: BaseException) -> None:
+def record_crash(component: str, error: BaseException, *, directory: Path | None = None) -> None:
     if component not in CRASH_COMPONENTS or not isinstance(error, Exception) or isinstance(error, EOFError):
         return
     try:
-        directory = default_data_dir()
+        directory = directory if directory is not None else default_data_dir()
         if not directory.is_absolute():
             return
         logs = directory / "crash-logs"
@@ -200,13 +200,13 @@ def record_crash(component: str, error: BaseException) -> None:
         pass
 
 
-def enable_crash_reports(component: str) -> None:
+def enable_crash_reports(component: str, *, directory: Path | None = None) -> None:
     if any(argument in {"-h", "--help"} for argument in sys.argv[1:]):
         return
     previous_hook = sys.excepthook
 
     def report_and_display(kind, error, traceback):
-        record_crash(component, error)
+        record_crash(component, error, directory=directory)
         previous_hook(kind, error, traceback)
 
     sys.excepthook = report_and_display

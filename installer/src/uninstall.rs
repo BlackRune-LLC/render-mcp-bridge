@@ -421,6 +421,7 @@ impl Installation {
             "appearance-theme",
             "appearance-palette.json",
             "gaming_mode.flag",
+            "mcp-port",
         ]
         .iter()
         .map(|name| self.data.join(name))
@@ -435,8 +436,10 @@ impl Installation {
             && metadata.is_dir()
             && !reparse(&metadata)
         {
-            candidates
-                .extend(["desktop.json", "server-lifecycle.json"].map(|name| logs.join(name)));
+            candidates.extend(
+                ["desktop.json", "server-lifecycle.json", "server.json"]
+                    .map(|name| logs.join(name)),
+            );
         }
         candidates
             .into_iter()

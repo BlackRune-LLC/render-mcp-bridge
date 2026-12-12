@@ -102,8 +102,10 @@ impl Fixture {
         for path in [
             data.join("settings.json"),
             data.join("server.json"),
+            data.join("mcp-port"),
             runtime.join("settings.json"),
             data.join("crash-logs/desktop.json"),
+            data.join("crash-logs/server.json"),
             data.join("crash-logs/user-notes.json"),
         ] {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -150,8 +152,10 @@ impl Fixture {
         for path in [
             self.data.join("settings.json"),
             self.data.join("server.json"),
+            self.data.join("mcp-port"),
             self.runtime.join("settings.json"),
             self.data.join("crash-logs/desktop.json"),
+            self.data.join("crash-logs/server.json"),
         ] {
             assert_eq!(path.exists(), !delete_preferences, "{}", path.display());
         }

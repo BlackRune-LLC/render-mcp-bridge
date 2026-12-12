@@ -40,7 +40,10 @@ from setup_render_bridge import (
 )
 
 if __name__ == "__main__":
-    enable_crash_reports("server")
+    managed_data = data_dir_override() if (
+        os.name == "nt" and os.environ.get("RENDER_BRIDGE_PANEL_MANAGED") == "1"
+    ) else None
+    enable_crash_reports("server", directory=Path(managed_data).expanduser() if managed_data else None)
 
 import httpx
 import uvicorn
