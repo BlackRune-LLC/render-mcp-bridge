@@ -4,7 +4,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{asset_folders, setup};
 
+#[cfg(windows)]
+static INSTALLATION: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+pub(crate) fn use_installation(data: &Path) {
+    if crate::uninstall::is_owned(data) {
+        let _ = INSTALLATION.set(data.to_path_buf());
+    }
+}
+
 fn directory() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(data) = INSTALLATION.get() {
+        return Some(data.join("crash-logs"));
+    }
     setup::default_data_dir()
         .ok()
         .filter(|path| path.is_absolute())

@@ -224,6 +224,7 @@ enum ServerAction {
     Exit,
     CancelQuit,
     QuitNow,
+    Uninstall,
 }
 
 #[cfg(windows)]
@@ -675,6 +676,11 @@ impl StartupSetting {
             });
             ui.hyperlink_to("Server and model settings", SETTINGS_GUIDE);
         });
+        if secondary(ui, "Uninstall Render Bridge", true).clicked() {
+            self.message = uninstall_ui::start_temporary_copy(&installed.data_dir)
+                .err()
+                .map(Err);
+        }
     }
 
     fn server(&mut self, ui: &mut Ui, installed: Option<&Installed>) {
@@ -1155,6 +1161,10 @@ impl TrayPanel {
                 }
                 tray::TrayEvent::CancelQuit => self.server_action = Some(ServerAction::CancelQuit),
                 tray::TrayEvent::QuitNow => self.server_action = Some(ServerAction::QuitNow),
+                tray::TrayEvent::Uninstall => {
+                    self.server_action = Some(ServerAction::Uninstall);
+                    break;
+                }
                 _ => {}
             }
         }
@@ -1856,6 +1866,7 @@ impl Installer {
             ServerAction::Exit => return quit::Quit::request(self, ctx),
             ServerAction::CancelQuit => return quit::Quit::cancel(self),
             ServerAction::QuitNow => return quit::Quit::stop_now(self, ctx),
+            ServerAction::Uninstall => return quit::Quit::uninstall(self, ctx),
             _ => {}
         }
         if self.worker.is_some() || self.update.blocks_controls() {
@@ -5123,7 +5134,7 @@ impl Installer {
     }
 
     #[cfg(windows)]
-    fn stop_owned_servers(&mut self) {
+    fn stop_owned_servers(&mut self) -> bool {
         self.confirmations.dismiss("The desktop app is closing.");
         self.comfy_idle_watch = None;
         let mut stopped = true;
@@ -5152,6 +5163,7 @@ impl Installer {
         {
             let _ = std::fs::remove_file(directory.join(DetachedServers::FILE));
         }
+        stopped
     }
 
     #[cfg(not(windows))]
@@ -5657,7 +5669,12 @@ fn monitor_button(ui: &mut Ui, title: &str, enabled: bool, fill: Color32) -> egu
     )
 }
 
-fn jobs_navigation_button(ui: &mut Ui, title: &str, selected: bool, enabled: bool) -> egui::Response {
+fn jobs_navigation_button(
+    ui: &mut Ui,
+    title: &str,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
     let fill = theme::color(ui.ctx(), if selected { RAIL_ACTIVE } else { RAIL });
     let ink = theme::color(ui.ctx(), if selected { INK } else { RAIL_TEXT });
     ui.add_enabled(
@@ -6261,10 +6278,18 @@ fn tray_key(mode: &LaunchMode) -> Option<String> {
         LaunchMode::Controls {
             target: MonitorTarget::Installation(directory),
             ..
-        } => ("installation", directory).hash(&mut hash),
+        } => return Some(installation_tray_key(directory)),
         _ => return None,
     }
     Some(format!("{:016x}", hash.finish()))
+}
+
+#[cfg(windows)]
+fn installation_tray_key(directory: &Path) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    ("installation", directory).hash(&mut hash);
+    format!("{:016x}", hash.finish())
 }
 
 #[cfg(windows)]
@@ -7000,6 +7025,21 @@ fn open_app(finished_setup: Option<PathBuf>) -> eframe::Result {
     };
     #[cfg(windows)]
     let key = tray_key(&mode);
+    #[cfg(windows)]
+    if matches!(&mode, LaunchMode::Controls {
+        target: MonitorTarget::Installation(data), ..
+    } if uninstall::in_progress(data))
+    {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if let LaunchMode::Controls {
+        target: MonitorTarget::Installation(data),
+        ..
+    } = &mode
+    {
+        diagnostics::use_installation(data);
+    }
     #[cfg(windows)]
     let startup_setting = startup_setting(&mode);
     #[cfg(windows)]

@@ -65,7 +65,9 @@ On Windows, setup looks for installations already on the computer: Installed app
 
 To repair Render Bridge, exit the tray app and stop that installation's Render Bridge server. Run the standard setup wizard again, select the same ComfyUI build, and choose the same Render Bridge installation folder. Setup checks a replacement runtime before activating it.
 
-To uninstall, open **Settings → Apps → Installed apps**, find **Render Bridge**, and choose **Uninstall**. You can also run the setup wizard from a location outside the installation folder, choose **Uninstall Render Bridge** on **Prerequisites**, select the installation folder, and confirm. Close the matching tray app and stop its Render Bridge server first. The uninstaller removes the runtime and tray files it can verify and the shortcuts that still point to that installation. It preserves saved settings, the private token, project records, job history, crash reports, and ComfyUI assets. If an older installation has no ownership information, repair it in place first. Older runtime files whose ownership cannot be verified stay in the selected folder.
+To uninstall, find **Render Bridge** under **Settings → Apps → Installed apps** or **Control Panel → Programs and Features**, and choose **Uninstall**. From the app, open **Settings → Advanced → Uninstall Render Bridge**. A setup wizard running outside the installation also has **Uninstall Render Bridge** under **Prerequisites**.
+
+Confirm to close Render Bridge, stop the servers it started, and remove its verified program files, Windows shortcuts, and sign-in entry. Jobs on those servers will stop. Saved settings and logs are kept by default. Select **Delete saved settings and logs** to remove them from the selected installation. Models, outputs, workflows, credentials, and ComfyUI folders stay available. If an older installation has no ownership information, repair it in place first.
 
 ### Finish the move by hand
 
@@ -83,10 +85,10 @@ With two installations from 0.2.0 to 0.4.1, these shortcuts can open only one of
 
 In the Windows control panel, use **Settings → Diagnostics → Open crash logs** after a report exists. You can also open the folder directly after a crash.
 
-- **Windows** `%LOCALAPPDATA%\Render Bridge\crash-logs`
+- **Windows** The installation's `crash-logs` folder, typically `%LOCALAPPDATA%\Render Bridge\crash-logs`
 - **macOS and Linux** `${XDG_DATA_HOME:-$HOME/.local/share}/render-bridge/crash-logs`
 
-Render Bridge keeps the latest JSON report for each component in the default user data location, including when you choose another installation folder. On Windows, macOS, and Linux, the desktop app uses `desktop.json` for panics and window errors. The server and terminal installer use `server.json` and `terminal-installer.json` for unexpected Python errors at their entry points. The reports contain basic diagnostics and omit exception messages, full file paths, credentials, prompts, and memory dumps. Fatal operating system errors and forced termination can prevent a report from being written. Sending a report for support is up to you. [Privacy and network use](../PRIVACY.md)
+Render Bridge keeps the latest JSON report for each component. On Windows, the installed desktop app and the server it manages save reports in that installation. Setup, standalone servers, and other platforms use the default user data location. Earlier Windows versions also wrote reports to the default location, so uninstalling a custom installation leaves any earlier shared reports there. The desktop app uses `desktop.json` for panics and window errors. The server and terminal installer use `server.json` and `terminal-installer.json` for unexpected Python errors. The reports contain basic diagnostics and omit exception messages, full file paths, credentials, prompts, and memory dumps. Fatal operating system errors and forced termination can prevent a report from being written. Sending a report for support is up to you. [Privacy and network use](../PRIVACY.md)
 
 If your operating system redirects or syncs your user profile, the reports follow that profile's storage settings.
 

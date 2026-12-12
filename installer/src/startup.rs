@@ -54,15 +54,26 @@ pub(crate) fn open_owned_link_for_move(
         .map_err(|_| format!("Could not verify the shortcut at {}.", path.display()))
 }
 
+#[cfg(test)]
 pub(crate) fn remove_matching_link(
     path: &Path,
     executable: &Path,
     arguments: &[OsString],
 ) -> Result<(), String> {
-    match owned_entry(path, executable, arguments, true) {
-        Ok(Some(file)) => delete_link(file),
-        Ok(None) => Ok(()),
-        Err(error) if error == CONFLICT => Ok(()),
+    if let Some(file) = link_for_removal(path, &[executable], arguments)? {
+        delete_link(file)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn link_for_removal(
+    path: &Path,
+    executables: &[&Path],
+    arguments: &[OsString],
+) -> Result<Option<File>, String> {
+    match owned_entry_matching(path, executables, arguments, true) {
+        Err(error) if error == CONFLICT => Ok(None),
+        Ok(file) => Ok(file),
         Err(error) => Err(error),
     }
 }
@@ -123,7 +134,11 @@ fn delete_link(file: File) -> Result<(), String> {
 }
 
 pub(crate) fn delete_by_handle(file: &File) -> windows::core::Result<()> {
-    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    set_delete_on_close(file, true)
+}
+
+pub(crate) fn set_delete_on_close(file: &File, delete: bool) -> windows::core::Result<()> {
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: delete };
     // A rename or replacement of the path cannot change the open target.
     unsafe {
         SetFileInformationByHandle(
@@ -138,6 +153,15 @@ pub(crate) fn delete_by_handle(file: &File) -> windows::core::Result<()> {
 fn owned_entry(
     path: &Path,
     executable: &Path,
+    arguments: &[OsString],
+    for_removal: bool,
+) -> Result<Option<File>, String> {
+    owned_entry_matching(path, &[executable], arguments, for_removal)
+}
+
+fn owned_entry_matching(
+    path: &Path,
+    executables: &[&Path],
     arguments: &[OsString],
     for_removal: bool,
 ) -> Result<Option<File>, String> {
@@ -163,7 +187,7 @@ fn owned_entry(
         .take(MAX_LINK_BYTES + 1)
         .read_to_end(&mut data)
         .map_err(|_| READ_ERROR)?;
-    if data.len() as u64 > MAX_LINK_BYTES || !matches_link(&data, executable, arguments)? {
+    if data.len() as u64 > MAX_LINK_BYTES || !matches_link(&data, executables, arguments)? {
         return Err(CONFLICT.into());
     }
     Ok(Some(file))
@@ -171,7 +195,7 @@ fn owned_entry(
 
 fn matches_link(
     data: &[u8],
-    executable: &Path,
+    executables: &[&Path],
     expected_args: &[OsString],
 ) -> Result<bool, String> {
     let Some((target, arguments)) = read_link(data)? else {
@@ -179,7 +203,10 @@ fn matches_link(
     };
     // Check the path itself, so an unrelated link to another copy or alias is
     // never claimed. Windows Shell Link can normalize the casing of its path.
-    Ok(same_program(&target, executable) && arguments.as_deref() == Some(expected_args))
+    Ok(executables
+        .iter()
+        .any(|executable| same_program(&target, executable))
+        && arguments.as_deref() == Some(expected_args))
 }
 
 /// A shortcut's stored target and its parsed arguments.
