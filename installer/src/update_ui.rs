@@ -29,6 +29,15 @@ pub struct UpdateDialog {
 }
 
 impl UpdateDialog {
+    #[cfg(test)]
+    pub(crate) fn review_fixture() -> Self {
+        Self {
+            open: true,
+            result: Some(Ok(Some(Release::review_fixture()))),
+            ..Self::default()
+        }
+    }
+
     pub fn check(&mut self, ctx: &egui::Context) {
         if self.open {
             return;
@@ -406,6 +415,10 @@ impl ApplyWindow {
 }
 
 impl eframe::App for ApplyWindow {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         while let Some(worker) = &self.worker {
             match worker.try_recv() {
@@ -459,7 +472,12 @@ impl eframe::App for ApplyWindow {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        let ctx = ui.ctx();
+        self.contents(ui.ctx());
+    }
+}
+
+impl ApplyWindow {
+    fn contents(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("update-banner")
             .show_separator_line(false)
             .frame(
@@ -530,6 +548,21 @@ impl eframe::App for ApplyWindow {
                 });
             });
     }
+}
+
+#[cfg(test)]
+pub(crate) fn review_apply(ctx: &egui::Context) {
+    ApplyWindow {
+        worker: None,
+        target: None,
+        progress: "Preparing the Render Bridge runtime…".into(),
+        error: None,
+        warnings: Vec::new(),
+        finished: false,
+        reopened: false,
+        cancel: Arc::new(AtomicBool::new(false)),
+    }
+    .contents(ctx);
 }
 
 pub fn apply(request: Result<UpdateRequest, String>) -> eframe::Result {

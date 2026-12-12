@@ -363,80 +363,90 @@ impl StartupSetting {
                     });
                     return response.inner || response.should_close();
                 }
-
-                let fill = theme::color(ctx, RAIL);
-                egui::Panel::top("settings-title")
-                    .frame(
-                        Frame::new()
-                            .fill(fill)
-                            .inner_margin(egui::Margin::symmetric(14, 4)),
-                    )
-                    .show(ctx, |ui| {
-                        ui.horizontal(|ui| {
-                            bridge_mark(ui);
-                            ui.label(
-                                RichText::new("Render Bridge")
-                                    .size(17.0)
-                                    .strong()
-                                    .color(theme::on_fill(fill)),
-                            );
-                        });
-                    });
-                let surface = theme::color(ctx, SURFACE);
-                let roomy = ctx.content_rect().width() >= SETTINGS_RAIL_MIN_WIDTH;
-                if roomy {
-                    egui::Panel::left("settings-navigation")
-                        .exact_size(160.0)
-                        .resizable(false)
-                        .frame(
-                            Frame::new()
-                                .fill(fill)
-                                .stroke(Stroke::new(1.0_f32, theme::color(ctx, LINE)))
-                                .inner_margin(egui::Margin::symmetric(11, 15)),
-                        )
-                        .show(ctx, |ui| {
-                            ui.label(theme::strong("Settings", 22.0).color(theme::on_fill(fill)));
-                            ui.add_space(7.0);
-                            self.navigation(ui, true);
-                        });
-                } else {
-                    egui::Panel::top("settings-navigation")
-                        .frame(
-                            Frame::new()
-                                .fill(surface)
-                                .inner_margin(egui::Margin::symmetric(8, 5)),
-                        )
-                        .show(ctx, |ui| self.navigation(ui, false));
-                }
-                let done = egui::Panel::bottom("settings-actions")
-                    .frame(
-                        Frame::new()
-                            .fill(surface)
-                            .inner_margin(egui::Margin::symmetric(14, 8)),
-                    )
-                    .show(ctx, Self::actions)
-                    .inner;
-                egui::CentralPanel::default()
-                    .frame(
-                        Frame::new()
-                            .fill(theme::color(ctx, CREAM))
-                            .inner_margin(egui::Margin::same(14)),
-                    )
-                    .show(ctx, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt(self.selected.title())
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| self.contents(ui, appearance, data_dir, installed));
-                    });
-                done || ctx.input(|input| {
-                    input.viewport().close_requested() || input.key_pressed(egui::Key::Escape)
-                })
+                self.window_contents(ctx, appearance, data_dir, installed)
             },
         );
         if closed {
             self.open = false;
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
+    }
+
+    fn window_contents(
+        &mut self,
+        ctx: &egui::Context,
+        appearance: &mut egui::ThemePreference,
+        data_dir: Option<&Path>,
+        installed: Option<&Installed>,
+    ) -> bool {
+        let fill = theme::color(ctx, RAIL);
+        egui::Panel::top("settings-title")
+            .frame(
+                Frame::new()
+                    .fill(fill)
+                    .inner_margin(egui::Margin::symmetric(14, 4)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    bridge_mark(ui);
+                    ui.label(
+                        RichText::new("Render Bridge")
+                            .size(17.0)
+                            .strong()
+                            .color(theme::on_fill(fill)),
+                    );
+                });
+            });
+        let surface = theme::color(ctx, SURFACE);
+        let roomy = ctx.content_rect().width() >= SETTINGS_RAIL_MIN_WIDTH;
+        if roomy {
+            egui::Panel::left("settings-navigation")
+                .exact_size(160.0)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(
+                    Frame::new()
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0_f32, theme::color(ctx, LINE)))
+                        .inner_margin(egui::Margin::symmetric(11, 15)),
+                )
+                .show(ctx, |ui| {
+                    ui.label(theme::strong("Settings", 22.0).color(theme::on_fill(fill)));
+                    ui.add_space(7.0);
+                    self.navigation(ui, true);
+                });
+        } else {
+            egui::Panel::top("settings-navigation")
+                .frame(
+                    Frame::new()
+                        .fill(surface)
+                        .inner_margin(egui::Margin::symmetric(8, 5)),
+                )
+                .show(ctx, |ui| self.navigation(ui, false));
+        }
+        let done = egui::Panel::bottom("settings-actions")
+            .frame(
+                Frame::new()
+                    .fill(surface)
+                    .inner_margin(egui::Margin::symmetric(14, 8)),
+            )
+            .show(ctx, Self::actions)
+            .inner;
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(theme::color(ctx, CREAM))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(self.selected.title())
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.contents(ui, appearance, data_dir, installed));
+            });
+        done || ctx.input(|input| {
+            input.viewport().close_requested() || input.key_pressed(egui::Key::Escape)
+        })
     }
 
     fn navigation(&mut self, ui: &mut Ui, rail: bool) {
@@ -906,12 +916,8 @@ impl SettingsDiagnostics {
 
 #[cfg(windows)]
 fn settings_choice(ui: &mut Ui, label: &str, selected: bool, width: f32) -> egui::Response {
-    let fill = theme::color(ui.ctx(), if selected { LIME } else { SURFACE });
-    let text = if selected {
-        theme::on_fill(fill)
-    } else {
-        theme::color(ui.ctx(), INK)
-    };
+    let fill = theme::color(ui.ctx(), if selected { RAIL_ACTIVE } else { SURFACE });
+    let text = theme::color(ui.ctx(), INK);
     ui.add(
         egui::Button::new(RichText::new(label).color(text).strong())
             .selected(selected)
@@ -935,15 +941,20 @@ fn settings_rail_choice(
     });
     let fill = theme::color(
         ui.ctx(),
-        if selected {
-            LIME
-        } else if response.hovered() {
+        if selected || response.hovered() {
             RAIL_ACTIVE
         } else {
             RAIL
         },
     );
-    let ink = theme::on_fill(fill);
+    let ink = theme::color(
+        ui.ctx(),
+        if selected || response.hovered() {
+            INK
+        } else {
+            RAIL_TEXT
+        },
+    );
     let focus = if response.has_focus() {
         Stroke::new(2.0_f32, theme::color(ui.ctx(), VIOLET))
     } else {
@@ -2727,12 +2738,12 @@ impl Installer {
                 for (step, label) in STEPS {
                     let selected = step == self.step;
                     let fill = if selected {
-                        theme::color(ctx, LIME)
+                        theme::color(ctx, RAIL_ACTIVE)
                     } else {
                         Color32::TRANSPARENT
                     };
                     let foreground = if selected {
-                        theme::on_fill(fill)
+                        theme::color(ctx, INK)
                     } else {
                         theme::color(ctx, RAIL_TEXT)
                     };
@@ -4616,16 +4627,10 @@ impl Installer {
                         .controls
                         .as_ref()
                         .is_some_and(|controls| controls.data_dir.is_some());
-                    let jobs_screen = self.workspace_tab == WorkspaceTab::Jobs;
                     for (tab, label) in WORKSPACE_TABS {
                         let enabled = tab != WorkspaceTab::Connect || has_installation;
                         let selected = self.workspace_tab == tab;
-                        let clicked = if jobs_screen {
-                            jobs_navigation_button(ui, label, selected, enabled).clicked()
-                        } else {
-                            connect_option(ui, label, selected, enabled, RAIL)
-                        };
-                        if clicked {
+                        if jobs_navigation_button(ui, label, selected, enabled).clicked() {
                             self.select_workspace(ctx, tab);
                         }
                     }
@@ -4876,6 +4881,10 @@ impl Installer {
 }
 
 impl eframe::App for Installer {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
         // egui uses this limit as its initial font atlas width. The panel's
         // textures fit within 4096 pixels, even when the GPU advertises more.
@@ -5083,6 +5092,7 @@ impl Installer {
         }
         #[cfg(windows)]
         if quit::Quit::show(self, ctx) {
+            egui::CentralPanel::default().show(ctx, |_| {});
             return;
         }
         if !ctx.input(|input| input.viewport().close_requested()) {
@@ -5693,16 +5703,14 @@ fn connect_option(
     enabled: bool,
     background: Color32,
 ) -> bool {
-    let fill = theme::color(ui.ctx(), if selected { LIME } else { background });
+    let fill = theme::color(ui.ctx(), if selected { RAIL_ACTIVE } else { background });
+    let ink = theme::color(ui.ctx(), INK);
     ui.add_enabled(
         enabled,
-        egui::Button::selectable(
-            selected,
-            RichText::new(label).strong().color(theme::on_fill(fill)),
-        )
-        .min_size(egui::vec2(0.0, 34.0))
-        .fill(fill)
-        .corner_radius(10),
+        egui::Button::selectable(selected, RichText::new(label).strong().color(ink))
+            .min_size(egui::vec2(0.0, 34.0))
+            .fill(fill)
+            .corner_radius(10),
     )
     .clicked()
 }

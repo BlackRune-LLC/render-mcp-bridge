@@ -146,6 +146,30 @@ pub struct NodePanel {
 }
 
 impl NodePanel {
+    #[cfg(all(test, windows))]
+    pub(crate) fn review_fixture(backend: &str) -> Self {
+        let nodes = parse_inventory(serde_json::json!({
+            "LoadImage": {
+                "display_name": "Load Image", "python_module": "nodes", "category": "image"
+            },
+            "KSampler": {
+                "display_name": "KSampler", "python_module": "nodes", "category": "sampling"
+            },
+            "ExampleMotion": {
+                "display_name": "Motion Adapter", "python_module": "custom_nodes.example",
+                "category": "motion", "description": "Adapts motion inputs for animation workflows.",
+                "source": "Example pack", "version": "1.0"
+            }
+        })).expect("valid node screenshot fixture");
+        let selected = nodes.iter().position(|node| node.id == "ExampleMotion");
+        Self {
+            backend: Some(backend.into()),
+            nodes,
+            selected,
+            ..Self::default()
+        }
+    }
+
     fn refresh(&mut self, ctx: &egui::Context) {
         let Some(backend) = self.backend.clone() else {
             return;
@@ -413,8 +437,8 @@ impl NodePanel {
             if node.origin == Origin::Custom {
                 let warning = theme::color(ui.ctx(), CAUTION);
                 egui::Frame::new()
-                    .fill(warning.gamma_multiply(0.09))
-                    .stroke(egui::Stroke::new(1.0_f32, warning.gamma_multiply(0.5)))
+                    .fill(theme::color(ui.ctx(), SURFACE))
+                    .stroke(egui::Stroke::new(1.0_f32, theme::color(ui.ctx(), LINE)))
                     .corner_radius(8)
                     .inner_margin(egui::Margin::symmetric(10, 7))
                     .show(ui, |ui| {

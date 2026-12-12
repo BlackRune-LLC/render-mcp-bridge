@@ -372,6 +372,16 @@ pub(crate) struct Quit {
 }
 
 impl Quit {
+    #[cfg(all(test, windows))]
+    pub(crate) fn review_fixture() -> Self {
+        Self {
+            state: State::Prompt(Sample::new(Queue::Busy {
+                running: 1,
+                queued: 2,
+            })),
+            ..Self::default()
+        }
+    }
     pub(crate) fn watch_window(&mut self, window: isize) -> bool {
         self.window = Some(window);
         watch_session(window, self.ending_session.clone())
@@ -748,7 +758,7 @@ impl Quit {
                 ui.label("The one-hour wait ended. Render Bridge is still running.");
             }
             for line in details {
-                ui.label(line);
+                crate::caption(ui, &line);
             }
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {

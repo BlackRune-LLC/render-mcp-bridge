@@ -386,19 +386,28 @@ pub(crate) fn apply_plugin(ctx: &egui::Context, plugin: Option<ThemePlugin>) {
             );
             style.spacing.button_padding = egui::vec2(13.0, 8.0);
             style.visuals.override_text_color = Some(color(ColorRole::Text));
+            style.visuals.weak_text_color = Some(color(ColorRole::Muted));
             style.visuals.hyperlink_color = color(ColorRole::Accent);
             style.visuals.panel_fill = color(ColorRole::Background);
             style.visuals.window_fill = color(ColorRole::Surface);
+            style.visuals.window_stroke = Stroke::new(1.0_f32, color(ColorRole::Border));
             style.visuals.extreme_bg_color = color(ColorRole::Surface);
+            style.visuals.faint_bg_color = color(ColorRole::Rail);
             style.visuals.warn_fg_color = color(ColorRole::Warning);
             style.visuals.error_fg_color = color(ColorRole::Error);
             style.visuals.selection.bg_fill = color(ColorRole::Selection);
             style.visuals.selection.stroke =
                 Stroke::new(1.0_f32, on_fill(color(ColorRole::Selection)));
-            style.visuals.widgets.inactive.bg_stroke =
-                Stroke::new(1.0_f32, color(ColorRole::Border));
-            style.visuals.widgets.inactive.bg_fill = color(ColorRole::Surface);
-            style.visuals.widgets.inactive.weak_bg_fill = color(ColorRole::Surface);
+            let widgets = &mut style.visuals.widgets;
+            for state in [
+                &mut widgets.noninteractive,
+                &mut widgets.inactive,
+                &mut widgets.open,
+            ] {
+                state.bg_stroke = Stroke::new(1.0_f32, color(ColorRole::Border));
+                state.bg_fill = color(ColorRole::Surface);
+                state.weak_bg_fill = color(ColorRole::Surface);
+            }
             style.visuals.widgets.hovered.bg_stroke =
                 Stroke::new(1.0_f32, color(ColorRole::Accent));
             style.visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, color(ColorRole::Accent));
@@ -413,6 +422,7 @@ pub(crate) fn apply_plugin(ctx: &egui::Context, plugin: Option<ThemePlugin>) {
                 &mut style.visuals.widgets.inactive,
                 &mut style.visuals.widgets.hovered,
                 &mut style.visuals.widgets.active,
+                &mut style.visuals.widgets.open,
             ] {
                 state.corner_radius = egui::CornerRadius::same(12);
             }
@@ -558,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn builtin_queue_text_meets_normal_text_contrast() {
+    fn built_in_screen_text_meets_normal_text_contrast() {
         fn luminance(color: Color32) -> f64 {
             let linear = |channel| {
                 let value = f64::from(channel) / 255.0;
@@ -579,20 +589,44 @@ mod tests {
             configure(&ctx, preference);
             assert_eq!(primary_ink(&ctx), expected_primary_ink);
             let panel = color(&ctx, SURFACE);
-            for (text, fill) in [
-                (color(&ctx, INK), panel),
-                (color(&ctx, MUTED), panel),
-                (color(&ctx, VIOLET), panel),
-                (color(&ctx, GREEN), panel),
-                (color(&ctx, CAUTION), panel),
-                (color(&ctx, ERROR), panel),
-                (color(&ctx, RAIL_TEXT), color(&ctx, RAIL)),
-                (color(&ctx, INK), color(&ctx, RAIL_ACTIVE)),
-                (primary_ink(&ctx), color(&ctx, LIME)),
+            let background = color(&ctx, CREAM);
+            let rail = color(&ctx, RAIL);
+            let selection = color(&ctx, RAIL_ACTIVE);
+            let action = color(&ctx, LIME);
+            let destructive = destructive_fill(&ctx);
+            let visuals = &ctx.global_style().visuals;
+            let mut pairs = Vec::new();
+            for (name, role) in [
+                ("body", INK),
+                ("help", MUTED),
+                ("link", VIOLET),
+                ("success", GREEN),
+                ("warning", CAUTION),
+                ("error", ERROR),
             ] {
+                pairs.push((name, color(&ctx, role), panel));
+                pairs.push((name, color(&ctx, role), background));
+            }
+            pairs.extend([
+                ("navigation", color(&ctx, RAIL_TEXT), rail),
+                ("selected control", color(&ctx, INK), selection),
+                ("hint", visuals.weak_text_color(), visuals.extreme_bg_color),
+                (
+                    "muted stripe",
+                    visuals.weak_text_color(),
+                    visuals.faint_bg_color,
+                ),
+                ("panel field", visuals.text_color(), visuals.window_fill),
+                ("primary action", primary_ink(&ctx), action),
+                ("destructive action", on_fill(destructive), destructive),
+            ]);
+            for (name, text, fill) in pairs {
                 let (text, fill) = (luminance(text), luminance(fill));
                 let contrast = (text.max(fill) + 0.05) / (text.min(fill) + 0.05);
-                assert!(contrast >= 4.5, "{preference:?} contrast {contrast:.2}:1");
+                assert!(
+                    contrast >= 4.5,
+                    "{preference:?} {name} contrast {contrast:.2}:1"
+                );
             }
         }
     }

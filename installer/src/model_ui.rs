@@ -73,6 +73,30 @@ pub struct ModelManager {
 }
 
 impl ModelManager {
+    #[cfg(all(test, windows))]
+    pub(crate) fn review_fixture(backend: &str, data_dir: &Path) -> Self {
+        let mut library = Library::default();
+        library.files.insert(
+            "diffusion_models".into(),
+            vec![
+                "example-image.safetensors".into(),
+                "example-motion.safetensors".into(),
+            ],
+        );
+        library
+            .files
+            .insert("vae".into(), vec!["example-vae.safetensors".into()]);
+        Self {
+            connection: Some(Connection {
+                url: backend.into(),
+                default_root: PathBuf::new(),
+                data_dir: Some(data_dir.into()),
+            }),
+            library: Some(library),
+            ..Self::default()
+        }
+    }
+
     #[cfg(windows)]
     pub(crate) fn quit_progress(&self) -> (String, u64, u64) {
         if let Some(transfer) = &self.transfer {
