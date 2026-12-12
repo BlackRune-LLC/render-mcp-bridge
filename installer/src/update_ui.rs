@@ -155,7 +155,8 @@ impl UpdateDialog {
         let cancelling = self.cancelling();
         let response = panel_modal(ctx, "render-bridge-update").show(ctx, |ui| {
             let viewport = ctx.content_rect();
-            ui.set_width((viewport.width() - 48.0).clamp(120.0, 394.0));
+            let cap = if utility_ui::room_for_centered_dialog(ctx) { 530.0 } else { 394.0 };
+            ui.set_width((viewport.width() - 48.0).clamp(120.0, cap));
             let detail = if cancelling {
                 "Cancelling the download".to_owned()
             } else if downloading {
@@ -511,27 +512,25 @@ impl ApplyWindow {
                 });
             });
         let cancelling = self.cancel.load(Ordering::Relaxed);
+        if utility_ui::room_for_centered_dialog(ctx) {
+            egui::CentralPanel::default().show(ctx, |_| {});
+            panel_modal(ctx, "update-apply-dialog").show(ctx, |ui| {
+                ui.set_width(560.0);
+                utility_ui::scroll_body(ui, "update-apply-details", 1, |ui| {
+                    self.apply_details(ui, cancelling);
+                });
+                utility_ui::footer(ui);
+                self.apply_actions(ui, cancelling);
+            });
+            return;
+        }
         egui::TopBottomPanel::bottom("update-apply-actions")
             .frame(
                 egui::Frame::new()
                     .fill(theme::color(ctx, crate::SURFACE))
                     .inner_margin(egui::Margin::symmetric(16, 8)),
             )
-            .show(ctx, |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.error.is_some() || self.finished {
-                        if self.target.is_some() {
-                            if secondary(ui, "Open Render Bridge", true).clicked() {
-                                self.reopen(ctx);
-                            }
-                        } else if secondary(ui, "Close", true).clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    } else if secondary(ui, "Cancel", !cancelling).clicked() {
-                        self.cancel.store(true, Ordering::Relaxed);
-                    }
-                });
-            });
+            .show(ctx, |ui| self.apply_actions(ui, cancelling));
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -539,37 +538,48 @@ impl ApplyWindow {
                     .inner_margin(egui::Margin::symmetric(20, 12)),
             )
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    if ctx.content_rect().height() < 300.0 && ui.available_width() < 380.0 {
-                        theme::heading(ui, "Updating Render Bridge", 22.0);
-                    } else {
-                        utility_ui::heading(
-                            ui,
-                            UtilityIcon::Download,
-                            "Updating Render Bridge",
-                            None,
-                        );
-                    }
-                    if let Some(error) = &self.error {
-                        status(ui, "Update could not finish", error, CAUTION);
-                    }
-                    for warning in &self.warnings {
-                        status(ui, "Check after the update", warning, CAUTION);
-                    }
-                    if self.error.is_none() && !self.finished {
-                        crate::card(ui, |ui| {
-                            activity(
-                                ui,
-                                if cancelling {
-                                    "Cancelling the update…"
-                                } else {
-                                    &self.progress
-                                },
-                            );
-                        });
-                    }
-                });
+                egui::ScrollArea::vertical().show(ui, |ui| self.apply_details(ui, cancelling));
             });
+    }
+
+    fn apply_actions(&mut self, ui: &mut egui::Ui, cancelling: bool) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if self.error.is_some() || self.finished {
+                if self.target.is_some() {
+                    if secondary(ui, "Open Render Bridge", true).clicked() {
+                        self.reopen(ui.ctx());
+                    }
+                } else if secondary(ui, "Close", true).clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            } else if secondary(ui, "Cancel", !cancelling).clicked() {
+                self.cancel.store(true, Ordering::Relaxed);
+            }
+        });
+    }
+
+    fn apply_details(&self, ui: &mut egui::Ui, cancelling: bool) {
+        if ui.ctx().content_rect().height() < 300.0 && ui.available_width() < 380.0 {
+            theme::heading(ui, "Updating Render Bridge", 22.0);
+        } else {
+            utility_ui::heading(ui, UtilityIcon::Download, "Updating Render Bridge", None);
+        }
+        if let Some(error) = &self.error {
+            status(ui, "Update could not finish", error, CAUTION);
+        }
+        for warning in &self.warnings {
+            status(ui, "Check after the update", warning, CAUTION);
+        }
+        if self.error.is_none() && !self.finished {
+            crate::card(ui, |ui| {
+                let message = if cancelling {
+                    "Cancelling the update…"
+                } else {
+                    &self.progress
+                };
+                activity(ui, message);
+            });
+        }
     }
 }
 

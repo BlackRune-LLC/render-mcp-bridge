@@ -90,7 +90,8 @@ impl UninstallDialog {
             return;
         };
         let response = panel_modal(ctx, "uninstall-render-bridge").show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 48.0).clamp(120.0, 394.0));
+            let cap = if utility_ui::room_for_centered_dialog(ctx) { 530.0 } else { 394.0 };
+            ui.set_width((ctx.content_rect().width() - 48.0).clamp(120.0, cap));
             let detail = match &state {
                 State::Confirm { .. } => "Review what will be removed",
                 State::Removing(_) => "Removing program files",

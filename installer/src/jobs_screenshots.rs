@@ -126,7 +126,8 @@ fn draw_screen(
     data_dir: PathBuf,
 ) -> Box<dyn FnMut(&mut Ui)> {
     let state = match screen {
-        "jobs-compact" | "jobs-large" => "running",
+        "jobs-compact" => "running",
+        "jobs-large" => "running-wide",
         "jobs-error" => "error",
         _ => "empty",
     };

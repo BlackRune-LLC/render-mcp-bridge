@@ -10,6 +10,8 @@ SIZES = ("minimum", "narrow", "short", "default", "4k", "ultrawide")
 CELL = (244, 148)
 LABEL_WIDTH = 152
 HEADER_HEIGHT = 72
+LARGE_SIZES = {"4k": (3840, 2160), "ultrawide": (3440, 1440)}
+LARGE_VIEWS = (("jobs-large", "Jobs"), ("models", "Models"), ("pipelines", "Pipelines"))
 
 
 def load_run(directory):
@@ -58,10 +60,42 @@ def make_sheet(run, rows, output):
     page.save(output / f"{run.name}.png", optimize=True)
 
 
+def compare_large_windows(before, after, output):
+    cell_width = 1460
+    gap = 20
+    header = 80
+    row_label = 29
+    font = ImageFont.load_default(size=24)
+    for theme in ("dark", "light"):
+        for size, resolution in LARGE_SIZES.items():
+            cell_height = round(cell_width * resolution[1] / resolution[0])
+            row_height = cell_height + row_label + gap
+            width = 2 * cell_width + 3 * gap
+            page = Image.new("RGB", (width, header + len(LARGE_VIEWS) * row_height), "#1b1e23")
+            draw = ImageDraw.Draw(page)
+            label = "4K" if size == "4k" else "Ultrawide"
+            draw.text((gap, 12), f"{theme.capitalize()}  |  {label}  |  100% scale", fill="#f7f8fa", font=font)
+            for column, (revision, directory) in enumerate((("Before", before), ("After", after))):
+                x = gap + column * (cell_width + gap)
+                draw.text((x, 44), revision, fill="#ffcb6b", font=font)
+                for row, (view, title) in enumerate(LARGE_VIEWS):
+                    y = header + row * row_height
+                    draw.text((x, y), title, fill="#f7f8fa", font=font)
+                    with Image.open(directory / f"{theme}-100" / f"{view}-{size}.png") as source:
+                        if source.size != resolution:
+                            raise ValueError(f"{revision} {theme} {view} {label}: expected {resolution}")
+                        preview = source.convert("RGB").resize(
+                            (cell_width, cell_height), Image.Resampling.LANCZOS,
+                        )
+                        page.paste(preview, (x, y + row_label))
+            page.save(output / f"wide-{theme}-{size}.png", optimize=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("captures", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--compare-wide", nargs=2, type=Path, metavar=("BEFORE", "AFTER"))
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     runs = [args.captures / f"{theme}-{dpi}" for theme in ("dark", "light")
@@ -82,6 +116,8 @@ def main():
         writer.writerows(combined)
     limited = sum(not size_matches(row) for row in combined)
     print(f"{len(combined)} frames in {len(runs)} sheets. {limited} cases had constrained sizes.")
+    if args.compare_wide:
+        compare_large_windows(*args.compare_wide, args.output)
 
 
 if __name__ == "__main__":

@@ -112,6 +112,11 @@ pub(crate) fn footer(ui: &mut Ui) {
     ui.add_space(5.0);
 }
 
+pub(crate) fn room_for_centered_dialog(ctx: &egui::Context) -> bool {
+    let size = ctx.content_rect().size();
+    size.x >= 1000.0 && size.y >= 650.0
+}
+
 pub(crate) fn scroll_body(
     ui: &mut Ui,
     id: &'static str,

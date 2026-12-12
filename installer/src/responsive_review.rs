@@ -389,6 +389,76 @@ fn required_labels_fit_and_do_not_overlap_across_sizes() {
 }
 
 #[test]
+fn wide_workspaces_use_columns_and_keep_forms_centered() {
+    let data = tempfile::tempdir().unwrap();
+    let preference = egui::ThemePreference::Dark;
+    theme::save(Some(data.path()), preference).unwrap();
+    for size in [Vec2::new(3840.0, 2160.0), Vec2::new(3440.0, 1440.0)] {
+        let visible_text = |view| {
+            let ctx = egui::Context::default();
+            let mut draw = draw_screen(view, preference, &ctx, data.path().into());
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            for _ in 0..2 {
+                let _ = ctx.run_ui(input.clone(), |ui| draw(ui));
+            }
+            let output = ctx.run_ui(input, |ui| draw(ui));
+            let mut text = Vec::new();
+            for shape in &output.shapes {
+                text_rects(&shape.shape, shape.clip_rect.intersect(screen), &mut text);
+            }
+            text.into_iter()
+                .filter(|(_, rect, clip)| clip.expand(1.5).contains_rect(*rect))
+                .map(|(label, rect, _)| (label.to_owned(), rect))
+                .collect::<Vec<_>>()
+        };
+        let queue = visible_text("jobs-large");
+        let jobs: Vec<_> = queue
+            .iter()
+            .filter(|(label, _)| label == "Queued")
+            .collect();
+        assert_eq!(jobs.len(), 12);
+        assert!(jobs[0].1.right() + 200.0 < jobs[1].1.left());
+        assert!((jobs[0].1.top() - jobs[1].1.top()).abs() < 2.0);
+
+        let models = visible_text("models");
+        let files: Vec<_> = models
+            .iter()
+            .filter(|(label, rect)| {
+                label.starts_with("example-image-") && rect.left() < size.x * 0.5 + 900.0
+            })
+            .collect();
+        assert_eq!(files.len(), 18);
+        assert!(files[1].1.left() - files[0].1.left() > 300.0);
+        assert!((files[0].1.top() - files[1].1.top()).abs() < 2.0);
+
+        let pipeline = visible_text("pipelines");
+        let node = |title| pipeline.iter().find(|(label, _)| label == title).unwrap().1;
+        assert!(node("Save video").left() - node("Character").left() > 1100.0);
+        assert!(node("Driving clip").top() - node("Character").top() > 200.0);
+
+        for (view, title) in [
+            ("connect", "Connect an agent"),
+            ("settings", "Appearance"),
+            ("first-run", "Prerequisites"),
+            ("confirm", "Allow download"),
+            ("update-apply", "Cancel"),
+        ] {
+            let visible = visible_text(view);
+            assert!(
+                visible.iter().any(|(label, rect)| {
+                    label == title && (rect.center().x - size.x * 0.5).abs() < 580.0
+                }),
+                "{view} did not keep {title:?} in the middle of the window"
+            );
+        }
+    }
+}
+
+#[test]
 fn settings_navigation_fits_on_both_sides_of_the_height_breakpoint() {
     let data = tempfile::tempdir().unwrap();
     let preference = egui::ThemePreference::Light;

@@ -143,8 +143,9 @@ impl PipelinePanel {
         ui.add_space(5.0);
         let available = ui.available_width();
         if available >= 830.0 {
-            let canvas = (available * 0.64).max(510.0);
-            let inspector = available - canvas - ui.spacing().item_spacing.x;
+            let gap = ui.spacing().item_spacing.x;
+            let inspector = (available - (available * 0.64).max(510.0) - gap).min(440.0);
+            let canvas = available - inspector - gap;
             ui.horizontal_top(|ui| {
                 pipeline_column(ui, canvas, |ui| {
                     self.graph(ui);
@@ -210,6 +211,11 @@ impl PipelinePanel {
     }
 
     fn graph(&mut self, ui: &mut Ui) {
+        let height = if ui.available_width() >= 800.0 {
+            (ui.clip_rect().height() * 0.56).clamp(340.0, 780.0)
+        } else {
+            340.0
+        };
         Frame::new()
             .fill(theme::color(ui.ctx(), CREAM))
             .stroke(Stroke::new(1.0_f32, theme::color(ui.ctx(), LINE)))
@@ -220,7 +226,6 @@ impl PipelinePanel {
                     .id_salt("wan-graph")
                     .show(ui, |ui| {
                         let width = ui.available_width().max(610.0);
-                        let height = 340.0;
                         let (canvas, _) =
                             ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
                         let painter = ui.painter_at(canvas);
@@ -235,10 +240,15 @@ impl PipelinePanel {
                             }
                         }
                         let slot = (width - 8.0) / 5.0;
+                        let node_width = (slot - 12.0).min(230.0);
+                        let node_height = (height * 57.0 / 340.0).min(84.0);
                         let node_rect = |column: u8, y: f32| {
+                            let x =
+                                4.0 + f32::from(column) * slot + (slot - 12.0 - node_width) * 0.5;
+                            let center_y = (y + 28.5) * height / 340.0;
                             egui::Rect::from_min_size(
-                                canvas.min + egui::vec2(4.0 + f32::from(column) * slot, y),
-                                egui::vec2(slot - 12.0, 57.0),
+                                canvas.min + egui::vec2(x, center_y - node_height * 0.5),
+                                egui::vec2(node_width, node_height),
                             )
                         };
                         let image = node_rect(0, 76.0);

@@ -399,6 +399,7 @@ impl StartupSetting {
             });
         let surface = theme::color(ctx, SURFACE);
         let viewport = ctx.content_rect().size();
+        document_gutters(ctx, "settings-gutters", 1000.0);
         let roomy = viewport.x >= SETTINGS_RAIL_MIN_WIDTH && viewport.y >= SETTINGS_RAIL_MIN_HEIGHT;
         if roomy {
             egui::Panel::left("settings-navigation")
@@ -4598,48 +4599,53 @@ impl Installer {
                     .inner_margin(egui::Margin::symmetric(14, 6)),
             )
             .show(ctx, |ui| {
-                monitor_header(ui, |ui| {
-                    let (close_label, hint) = if self.panel_is_tray() {
-                        ("Hide", "Hide Render Bridge to the tray")
-                    } else {
-                        ("Close", "Close Render Bridge")
-                    };
-                    if monitor_button(ui, close_label, true, RAIL)
-                        .on_hover_text(hint)
-                        .clicked()
-                    {
-                        self.hide_or_close_controls(ctx);
-                    }
-                    #[cfg(windows)]
-                    if let Some(setting) = &mut self.startup_setting
-                        && monitor_button(ui, "Settings", true, RAIL).clicked()
-                    {
-                        setting.open(ctx, self.installed.as_ref());
-                    }
-                    #[cfg(windows)]
-                    self.monitor_update_action(ui);
-                });
-                if self.workspace_tab != WorkspaceTab::Jobs && ctx.content_rect().height() >= 480.0
-                {
-                    ui.label(RichText::new(APP_DESCRIPTION).color(theme::color(ctx, RAIL_TEXT)));
-                    ui.add_space(3.0);
-                }
-                let compact = ui.available_width() < COMPACT_MONITOR_WIDTH;
-                ui.horizontal_wrapped(|ui| {
-                    if compact {
-                        compact_monitor_spacing(ui);
-                    }
-                    let has_installation = self
-                        .controls
-                        .as_ref()
-                        .is_some_and(|controls| controls.data_dir.is_some());
-                    for (tab, label) in WORKSPACE_TABS {
-                        let enabled = tab != WorkspaceTab::Connect || has_installation;
-                        let selected = self.workspace_tab == tab;
-                        if jobs_navigation_button(ui, label, selected, enabled).clicked() {
-                            self.select_workspace(ctx, tab);
+                centered_content(ui, 2520.0, |ui| {
+                    monitor_header(ui, |ui| {
+                        let (close_label, hint) = if self.panel_is_tray() {
+                            ("Hide", "Hide Render Bridge to the tray")
+                        } else {
+                            ("Close", "Close Render Bridge")
+                        };
+                        if monitor_button(ui, close_label, true, RAIL)
+                            .on_hover_text(hint)
+                            .clicked()
+                        {
+                            self.hide_or_close_controls(ctx);
                         }
+                        #[cfg(windows)]
+                        if let Some(setting) = &mut self.startup_setting
+                            && monitor_button(ui, "Settings", true, RAIL).clicked()
+                        {
+                            setting.open(ctx, self.installed.as_ref());
+                        }
+                        #[cfg(windows)]
+                        self.monitor_update_action(ui);
+                    });
+                    if self.workspace_tab != WorkspaceTab::Jobs
+                        && ctx.content_rect().height() >= 480.0
+                    {
+                        ui.label(
+                            RichText::new(APP_DESCRIPTION).color(theme::color(ctx, RAIL_TEXT)),
+                        );
+                        ui.add_space(3.0);
                     }
+                    let compact = ui.available_width() < COMPACT_MONITOR_WIDTH;
+                    ui.horizontal_wrapped(|ui| {
+                        if compact {
+                            compact_monitor_spacing(ui);
+                        }
+                        let has_installation = self
+                            .controls
+                            .as_ref()
+                            .is_some_and(|controls| controls.data_dir.is_some());
+                        for (tab, label) in WORKSPACE_TABS {
+                            let enabled = tab != WorkspaceTab::Connect || has_installation;
+                            let selected = self.workspace_tab == tab;
+                            if jobs_navigation_button(ui, label, selected, enabled).clicked() {
+                                self.select_workspace(ctx, tab);
+                            }
+                        }
+                    });
                 });
             });
         if self.workspace_tab == WorkspaceTab::Jobs && self.installed.is_some() {
@@ -4650,12 +4656,23 @@ impl Installer {
                         .fill(theme::color(ctx, SURFACE))
                         .inner_margin(egui::Margin::symmetric(14, 6)),
                 )
-                .show(ctx, |ui| self.jobs_footer(ui));
+                .show(ctx, |ui| {
+                    centered_content(ui, 2060.0, |ui| self.jobs_footer(ui))
+                });
         }
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::color(ctx, CREAM)).inner_margin(egui::Margin::symmetric(14, 9)))
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().id_salt(self.workspace_tab).show(ui, |ui| {
+                let max_width = match self.workspace_tab {
+                    WorkspaceTab::Connect => 1040.0,
+                    WorkspaceTab::Jobs => 2060.0,
+                    WorkspaceTab::Nodes => 2100.0,
+                    WorkspaceTab::Models | WorkspaceTab::Pipelines => 2520.0,
+                };
+                egui::ScrollArea::vertical()
+                    .id_salt(self.workspace_tab)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| centered_content(ui, max_width, |ui| {
                     ui.spacing_mut().item_spacing.y = if self.workspace_tab == WorkspaceTab::Jobs { 4.0 } else { 7.0 };
                     #[cfg(windows)]
                     if let Some(message) = &self.handoff_notice {
@@ -4725,7 +4742,7 @@ impl Installer {
                     if let Some(error) = &self.tray_error {
                         status(ui, "Tray icon unavailable", error, CAUTION);
                     }
-                });
+                }));
             });
         #[cfg(windows)]
         if let Some(setting) = &mut self.startup_setting {
@@ -5117,6 +5134,7 @@ impl Installer {
             return;
         }
         self.setup_titlebar(ctx);
+        document_gutters(ctx, "setup-gutters", 1100.0);
         self.rail(ctx);
         self.actions(ctx);
         egui::CentralPanel::default()
@@ -5556,6 +5574,31 @@ fn card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
             ui.set_min_width(ui.available_width());
             content(ui);
         });
+}
+
+fn centered_content<R>(ui: &mut Ui, max_width: f32, show: impl FnOnce(&mut Ui) -> R) -> R {
+    let area = ui.available_rect_before_wrap();
+    let gutter = (area.width() - max_width) * 0.5;
+    if gutter <= 0.0 {
+        return show(ui);
+    }
+    let column = area.shrink2(egui::vec2(gutter, 0.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(column), show)
+        .inner
+}
+
+fn document_gutters(ctx: &egui::Context, id: &'static str, content_width: f32) {
+    let gutter = (ctx.content_rect().width() - content_width) * 0.5;
+    if gutter > 0.0 {
+        egui::Panel::left(egui::Id::new((id, "left")))
+            .exact_size(gutter)
+            .frame(Frame::NONE)
+            .show(ctx, |_| {});
+        egui::Panel::right(egui::Id::new((id, "right")))
+            .exact_size(gutter)
+            .frame(Frame::NONE)
+            .show(ctx, |_| {});
+    }
 }
 
 fn panel_modal(ctx: &egui::Context, id: &'static str) -> egui::Modal {

@@ -5,7 +5,8 @@ use serde_json::Value;
 use crate::setup::{fetch_json, loopback_agent, validate_comfy_url};
 
 const ACTIVE_JOBS: &str = "/api/jobs?status=in_progress,pending&limit=100";
-const VISIBLE_PENDING_JOBS: usize = 2;
+pub(crate) const COMPACT_PENDING_JOBS: usize = 2;
+pub(crate) const PANEL_PENDING_JOBS: usize = 12;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct QueueStatus {
@@ -44,8 +45,17 @@ pub fn check(url: &str) -> Result<QueueStatus, String> {
     fetch_queue(&loopback_agent(Duration::from_secs(2)), &origin)
 }
 
+pub(crate) fn check_for_panel(url: &str) -> Result<QueueStatus, String> {
+    let origin = validate_comfy_url(url)?;
+    fetch_queue_with_limit(
+        &loopback_agent(Duration::from_secs(2)),
+        &origin,
+        PANEL_PENDING_JOBS,
+    )
+}
+
 fn fetch_queue(agent: &ureq::Agent, origin: &str) -> Result<QueueStatus, String> {
-    fetch_queue_with_limit(agent, origin, VISIBLE_PENDING_JOBS)
+    fetch_queue_with_limit(agent, origin, COMPACT_PENDING_JOBS)
 }
 
 #[cfg(windows)]
@@ -285,6 +295,25 @@ mod tests {
     }
 
     #[test]
+    fn panel_retains_extra_jobs_from_the_same_snapshot() {
+        let total = PANEL_PENDING_JOBS + 3;
+        let jobs: Vec<_> = (0..total)
+            .map(|index| json!({"id": format!("queued-{index}"), "status": "pending"}))
+            .collect();
+        let body = json!({
+            "jobs": jobs,
+            "pagination": {"offset": 0, "total": total, "has_more": false}
+        })
+        .to_string();
+        with_requests(&[("GET", ACTIVE_JOBS, "200 OK", &body)], |url| {
+            let status = check_for_panel(url).unwrap();
+            assert_eq!(status.queued, total);
+            assert_eq!(status.pending_ids.len(), PANEL_PENDING_JOBS);
+            assert_eq!(status.pending_ids.last().unwrap(), "queued-11");
+        });
+    }
+
+    #[test]
     fn uses_legacy_queue_when_modern_endpoint_is_missing() {
         with_fixture(
             &[
@@ -306,11 +335,11 @@ mod tests {
                 &json!({
                     "jobs": [], "pagination": {"offset": 0, "total": 1, "has_more": true},
                 }),
-                VISIBLE_PENDING_JOBS
+                COMPACT_PENDING_JOBS
             )
             .is_none()
         );
-        assert!(from_queue(&json!({"queue_running":[]}), VISIBLE_PENDING_JOBS).is_none());
+        assert!(from_queue(&json!({"queue_running":[]}), COMPACT_PENDING_JOBS).is_none());
         with_fixture(
             &[
                 (ACTIVE_JOBS, "200 OK", r#"{"jobs":[]}"#),
@@ -331,7 +360,7 @@ mod tests {
                 "queue_running": [[0, "running prompt", {"discarded": "workflow"}, {}, []]],
                 "queue_pending": [[1, "pending-prompt", {}, {}, []]]
             }),
-            VISIBLE_PENDING_JOBS,
+            COMPACT_PENDING_JOBS,
         )
         .unwrap();
         assert_eq!(
@@ -358,7 +387,7 @@ mod tests {
                 ],
                 "pagination": {"offset":0,"total":5,"has_more":false},
             }),
-            VISIBLE_PENDING_JOBS,
+            COMPACT_PENDING_JOBS,
         )
         .unwrap();
         assert_eq!(result.queued, 5);

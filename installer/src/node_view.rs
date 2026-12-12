@@ -355,23 +355,33 @@ impl NodePanel {
                     .iter()
                     .find_map(|(_, indices)| indices.first().copied())
             });
-        let visible_rows =
-            ((ui.clip_rect().height() - 250.0) / NODE_ROW_HEIGHT).clamp(4.0, 9.0) as usize;
-        let shared_rows = (visible_rows / group_count).max(2);
-        for (origin, indices) in groups {
-            if !indices.is_empty() {
-                let row_limit = if origin == Origin::Custom {
-                    visible_rows
+        let visible_groups = groups
+            .into_iter()
+            .filter(|(_, indices)| !indices.is_empty());
+        let height = ui.clip_rect().height();
+        if ui.available_width() >= 1280.0 {
+            let rows = ((height - 250.0) / NODE_ROW_HEIGHT).clamp(4.0, 44.0) as usize;
+            ui.columns(group_count, |columns| {
+                for ((origin, indices), column) in visible_groups.zip(columns) {
+                    node_group(column, &self.nodes, origin, &indices, rows, &mut selected);
+                }
+            });
+        } else {
+            let rows = ((height - 250.0) / NODE_ROW_HEIGHT).clamp(4.0, 9.0) as usize;
+            let shared_rows = (rows / group_count).max(2);
+            for (origin, indices) in visible_groups {
+                let limit = if origin == Origin::Custom {
+                    rows
                 } else {
                     shared_rows
                 };
-                node_group(ui, &self.nodes, origin, &indices, row_limit, &mut selected);
+                node_group(ui, &self.nodes, origin, &indices, limit, &mut selected);
             }
         }
 
         self.selected = selected;
         if let Some(node) = selected.map(|index| &self.nodes[index]) {
-            self.details(ui, node);
+            crate::centered_content(ui, 850.0, |ui| self.details(ui, node));
         }
     }
 

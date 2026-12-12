@@ -90,6 +90,18 @@ fn prompt_window(
     first_frame: bool,
     countdown: u64,
 ) -> (bool, bool) {
+    if crate::utility_ui::room_for_centered_dialog(ctx) {
+        egui::CentralPanel::default().show(ctx, |_| {});
+        return crate::panel_modal(ctx, "agent-confirmation")
+            .show(ctx, |ui| {
+                ui.set_width(600.0);
+                crate::utility_ui::scroll_body(ui, "agent-confirmation-details", 2, |ui| {
+                    prompt_details(ui, prompt, who);
+                });
+                prompt_actions(ui, prompt, first_frame, countdown)
+            })
+            .inner;
+    }
     let answer = egui::Panel::bottom("agent-confirmation-actions")
         .frame(
             egui::Frame::new()
