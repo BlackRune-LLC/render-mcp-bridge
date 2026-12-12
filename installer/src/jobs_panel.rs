@@ -432,7 +432,7 @@ impl QueueView {
     }
 
     fn queued_jobs(&self, ui: &mut Ui, queue: &QueueStatus) {
-        let roomy = ui.available_width() >= 700.0 && ui.clip_rect().height() >= 560.0;
+        let roomy = ui.available_width() >= 700.0 && ui.clip_rect().height() >= 480.0;
         let limit = if roomy {
             jobs::PANEL_PENDING_JOBS
         } else {

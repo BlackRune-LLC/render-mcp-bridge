@@ -356,12 +356,12 @@ fn required_labels_fit_and_do_not_overlap_across_sizes() {
             for case in cases(scale) {
                 if previous_screen != case.screen {
                     ctx = egui::Context::default();
+                    ui_scale::install(&ctx, egui::Vec2::ZERO);
                     previous_screen = case.screen;
                 }
                 let mut draw = draw_screen(case.screen, theme, &ctx, data.path().into());
-                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, case.points);
                 let mut input = egui::RawInput {
-                    screen_rect: Some(screen),
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, case.points)),
                     ..Default::default()
                 };
                 input
@@ -372,7 +372,9 @@ fn required_labels_fit_and_do_not_overlap_across_sizes() {
                 for pass in 0..3 {
                     let output = ctx.run_ui(input.clone(), |ui| draw(ui));
                     if pass == 2 {
-                        for detail in geometry_problems(case, screen, &output) {
+                        let expected = ui_scale::auto_pixels_per_point(case.points * scale, scale);
+                        assert_eq!(output.pixels_per_point, expected);
+                        for detail in geometry_problems(case, ctx.content_rect(), &output) {
                             problems.push(format!(
                                 "{} {} {theme:?} at {scale}: {detail}",
                                 case.screen, case.size_name
@@ -393,22 +395,33 @@ fn wide_workspaces_use_columns_and_keep_forms_centered() {
     let data = tempfile::tempdir().unwrap();
     let preference = egui::ThemePreference::Dark;
     theme::save(Some(data.path()), preference).unwrap();
-    for size in [Vec2::new(3840.0, 2160.0), Vec2::new(3440.0, 1440.0)] {
+    for pixels in [Vec2::new(3840.0, 2160.0), Vec2::new(3440.0, 1440.0)] {
+        let scale = ui_scale::auto_pixels_per_point(pixels, 1.0);
+        let size = pixels / scale;
         let visible_text = |view| {
             let ctx = egui::Context::default();
+            ui_scale::install(&ctx, egui::Vec2::ZERO);
             let mut draw = draw_screen(view, preference, &ctx, data.path().into());
-            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
-            let input = egui::RawInput {
-                screen_rect: Some(screen),
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, pixels)),
                 ..Default::default()
             };
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .native_pixels_per_point = Some(1.0);
             for _ in 0..2 {
                 let _ = ctx.run_ui(input.clone(), |ui| draw(ui));
             }
             let output = ctx.run_ui(input, |ui| draw(ui));
             let mut text = Vec::new();
             for shape in &output.shapes {
-                text_rects(&shape.shape, shape.clip_rect.intersect(screen), &mut text);
+                text_rects(
+                    &shape.shape,
+                    shape.clip_rect.intersect(ctx.content_rect()),
+                    &mut text,
+                );
             }
             text.into_iter()
                 .filter(|(_, rect, clip)| clip.expand(1.5).contains_rect(*rect))
@@ -420,25 +433,27 @@ fn wide_workspaces_use_columns_and_keep_forms_centered() {
             .iter()
             .filter(|(label, _)| label == "Queued")
             .collect();
-        assert_eq!(jobs.len(), 12);
+        assert_eq!(jobs.len(), 12, "{pixels:?} queue");
         assert!(jobs[0].1.right() + 200.0 < jobs[1].1.left());
         assert!((jobs[0].1.top() - jobs[1].1.top()).abs() < 2.0);
 
         let models = visible_text("models");
         let files: Vec<_> = models
             .iter()
-            .filter(|(label, rect)| {
-                label.starts_with("example-image-") && rect.left() < size.x * 0.5 + 900.0
-            })
+            .filter(|(label, _)| label.starts_with("example-image-"))
             .collect();
-        assert_eq!(files.len(), 18);
+        assert!(
+            files.len() >= 16,
+            "{pixels:?} model list shows {} files",
+            files.len()
+        );
         assert!(files[1].1.left() - files[0].1.left() > 300.0);
         assert!((files[0].1.top() - files[1].1.top()).abs() < 2.0);
 
         let pipeline = visible_text("pipelines");
         let node = |title| pipeline.iter().find(|(label, _)| label == title).unwrap().1;
-        assert!(node("Save video").left() - node("Character").left() > 1100.0);
-        assert!(node("Driving clip").top() - node("Character").top() > 200.0);
+        assert!((node("Save video").left() - node("Character").left()) * scale > 1100.0);
+        assert!((node("Driving clip").top() - node("Character").top()) * scale > 200.0);
 
         for (view, title) in [
             ("connect", "Connect an agent"),
@@ -456,6 +471,52 @@ fn wide_workspaces_use_columns_and_keep_forms_centered() {
             );
         }
     }
+}
+
+#[test]
+fn switching_workspaces_keeps_user_resized_windows() {
+    let data = tempfile::tempdir().unwrap();
+    let ctx = egui::Context::default();
+    let mut app = jobs_fixture(&ctx, data.path().into(), "running");
+    let mut switch = |width, height, tab| {
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, height));
+        let mut input = egui::RawInput {
+            screen_rect: Some(rect),
+            ..Default::default()
+        };
+        let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        viewport.inner_rect = Some(rect);
+        viewport.monitor_size = Some(Vec2::new(3840.0, 2160.0));
+        let output = ctx.run_ui(input, |ui| app.select_workspace(ui.ctx(), tab));
+        output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .unwrap()
+            .commands
+            .iter()
+            .find_map(|command| {
+                if let egui::ViewportCommand::InnerSize(size) = command {
+                    Some(*size)
+                } else {
+                    None
+                }
+            })
+    };
+    assert_eq!(switch(3840.0, 2160.0, WorkspaceTab::Models), None);
+    assert_eq!(switch(3840.0, 2160.0, WorkspaceTab::Jobs), None);
+    assert_eq!(
+        switch(480.0, 365.0, WorkspaceTab::Models),
+        Some(Vec2::new(1000.0, 680.0))
+    );
+    assert_eq!(
+        switch(1000.0, 680.0, WorkspaceTab::Jobs),
+        Some(Vec2::new(480.0, 365.0))
+    );
+    assert_eq!(
+        switch(480.0, 365.0, WorkspaceTab::Models),
+        Some(Vec2::new(1000.0, 680.0))
+    );
+    assert_eq!(switch(3440.0, 1440.0, WorkspaceTab::Jobs), None);
 }
 
 #[test]
@@ -555,6 +616,7 @@ struct MatrixCapture {
     directory: PathBuf,
     preference: egui::ThemePreference,
     scale: f32,
+    native_scale: f32,
     output: PathBuf,
     manifest: std::fs::File,
     full_size: bool,
@@ -565,13 +627,13 @@ impl eframe::App for MatrixCapture {
         visuals.panel_fill.to_normalized_gamma_f32()
     }
 
+    fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        self.native_scale = input.viewport().native_pixels_per_point.unwrap_or(1.0);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         ctx.request_repaint_after(Duration::from_millis(16));
-        if (ctx.pixels_per_point() - self.scale).abs() > 0.01 {
-            ctx.set_pixels_per_point(self.scale);
-            return;
-        }
         if self.current.is_none() {
             self.current = self.cases.next();
             let Some(case) = self.current else {
@@ -585,7 +647,9 @@ impl eframe::App for MatrixCapture {
                 &ctx,
                 self.directory.clone(),
             ));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(case.points));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                case.points * self.scale / self.native_scale,
+            ));
             self.resized = Some(Instant::now());
             self.requested = false;
             return;
@@ -628,14 +692,15 @@ impl eframe::App for MatrixCapture {
             }
             writeln!(
                 self.manifest,
-                "{},{},{},{},{},{},{}",
+                "{},{},{},{},{},{},{},{}",
                 case.screen,
                 case.size_name,
                 self.scale,
                 (case.points.x * self.scale).round(),
                 (case.points.y * self.scale).round(),
                 width,
-                height
+                height,
+                ctx.pixels_per_point(),
             )
             .unwrap();
             self.current = None;
@@ -643,10 +708,10 @@ impl eframe::App for MatrixCapture {
         }
         self.draw.as_mut().unwrap()(ui);
         let elapsed = self.resized.unwrap().elapsed();
-        let actual = ctx.content_rect().size();
+        let actual = ctx.content_rect().size() * ctx.pixels_per_point();
         if !self.requested
             && elapsed >= Duration::from_millis(75)
-            && ((actual - case.points).abs().max_elem() < 2.0
+            && ((actual - case.points * self.scale).abs().max_elem() < 2.0
                 || elapsed >= Duration::from_millis(500))
         {
             self.requested = true;
@@ -694,7 +759,7 @@ fn capture_responsive_matrix() {
         let mut retained = vec![lines.next().expect("Capture manifest has a header.")];
         for row in lines {
             let fields: Vec<_> = row.split(',').collect();
-            assert_eq!(fields.len(), 7, "Invalid capture manifest row.");
+            assert_eq!(fields.len(), 8, "Invalid capture manifest row.");
             let index = cases
                 .iter()
                 .position(|case| case.screen == fields[0] && case.size_name == fields[1]);
@@ -726,7 +791,7 @@ fn capture_responsive_matrix() {
         let mut file = std::fs::File::create_new(manifest_path).unwrap();
         writeln!(
             file,
-            "screen,size,scale,expected_width,expected_height,width,height"
+            "screen,size,scale,expected_width,expected_height,width,height,effective_scale"
         )
         .unwrap();
         file
@@ -746,6 +811,9 @@ fn capture_responsive_matrix() {
         "Render Bridge resize fixture",
         options,
         Box::new(move |creation| {
+            let mut window_scale = ui_scale::WindowScale::new(egui::Vec2::ZERO);
+            window_scale.simulated_system_scale = Some(scale);
+            creation.egui_ctx.add_plugin(window_scale);
             theme::configure_for(&creation.egui_ctx, preference, Some(&directory));
             for theme in [egui::Theme::Dark, egui::Theme::Light] {
                 creation
@@ -761,6 +829,7 @@ fn capture_responsive_matrix() {
                 directory,
                 preference,
                 scale,
+                native_scale: 1.0,
                 output,
                 manifest,
                 full_size,

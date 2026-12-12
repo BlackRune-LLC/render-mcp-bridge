@@ -277,6 +277,7 @@ fn show_window(data: PathBuf) -> Result<(), String> {
         "Uninstall Render Bridge",
         window_options(),
         Box::new(move |creation| {
+            crate::ui_scale::install(&creation.egui_ctx, MIN_SIZE);
             crate::theme::configure_for(
                 &creation.egui_ctx,
                 crate::theme::load(Some(data.as_path())),
@@ -290,12 +291,14 @@ fn show_window(data: PathBuf) -> Result<(), String> {
     result.map_err(|_| "The uninstaller window could not open.".into())
 }
 
+const MIN_SIZE: egui::Vec2 = egui::Vec2::new(340.0, 330.0);
+
 fn window_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(crate::icons::window_icon())
             .with_inner_size(egui::vec2(460.0, 400.0))
-            .with_min_inner_size(egui::vec2(340.0, 330.0)),
+            .with_min_inner_size(MIN_SIZE),
         ..Default::default()
     }
 }

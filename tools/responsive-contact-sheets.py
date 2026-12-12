@@ -11,7 +11,10 @@ CELL = (244, 148)
 LABEL_WIDTH = 152
 HEADER_HEIGHT = 72
 LARGE_SIZES = {"4k": (3840, 2160), "ultrawide": (3440, 1440)}
-LARGE_VIEWS = (("jobs-large", "Jobs"), ("models", "Models"), ("pipelines", "Pipelines"))
+LARGE_VIEWS = (
+    ("jobs-large", "Jobs"), ("models", "Models"), ("pipelines", "Pipelines"),
+    ("connect", "Connect"), ("settings", "Settings"),
+)
 
 
 def load_run(directory):
@@ -53,7 +56,8 @@ def make_sheet(run, rows, output):
                 preview = source.convert("RGB")
                 preview.thumbnail((CELL[0] - 12, CELL[1] - 24), Image.Resampling.LANCZOS)
                 page.paste(preview, (x + (CELL[0] - preview.width) // 2, y + 6))
-            label = f"{row['width']} x {row['height']} px"
+            effective = float(row.get("effective_scale", row["scale"]))
+            label = f"{row['width']} x {row['height']} px  |  {effective:.3g}x"
             if not size_matches(row):
                 label += " (window limited)"
             draw.text((x + 9, y + CELL[1] - 17), label, fill="#d3d6dc", font=small)
@@ -74,14 +78,20 @@ def compare_large_windows(before, after, output):
             page = Image.new("RGB", (width, header + len(LARGE_VIEWS) * row_height), "#1b1e23")
             draw = ImageDraw.Draw(page)
             label = "4K" if size == "4k" else "Ultrawide"
-            draw.text((gap, 12), f"{theme.capitalize()}  |  {label}  |  100% scale", fill="#f7f8fa", font=font)
+            draw.text((gap, 12), f"{theme.capitalize()}  |  {label}  |  100% Windows display scale", fill="#f7f8fa", font=font)
             for column, (revision, directory) in enumerate((("Before", before), ("After", after))):
                 x = gap + column * (cell_width + gap)
-                draw.text((x, 44), revision, fill="#ffcb6b", font=font)
+                run_dir = directory / f"{theme}-100"
+                rows = load_run(run_dir)
+                effective = {float(rows[view, size].get("effective_scale", rows[view, size]["scale"]))
+                             for view, _ in LARGE_VIEWS}
+                if len(effective) != 1:
+                    raise ValueError(f"{revision} {theme} {label}: inconsistent UI scale")
+                draw.text((x, 44), f"{revision}  |  {effective.pop():g}x UI scale", fill="#ffcb6b", font=font)
                 for row, (view, title) in enumerate(LARGE_VIEWS):
                     y = header + row * row_height
                     draw.text((x, y), title, fill="#f7f8fa", font=font)
-                    with Image.open(directory / f"{theme}-100" / f"{view}-{size}.png") as source:
+                    with Image.open(run_dir / f"{view}-{size}.png") as source:
                         if source.size != resolution:
                             raise ValueError(f"{revision} {theme} {view} {label}: expected {resolution}")
                         preview = source.convert("RGB").resize(

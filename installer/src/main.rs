@@ -57,6 +57,7 @@ mod startup;
 #[cfg(windows)]
 mod tailscale;
 mod theme;
+mod ui_scale;
 #[cfg(windows)]
 mod theme_ui;
 #[cfg(windows)]
@@ -1440,7 +1441,7 @@ struct Installer {
     confirmations: confirmation::Queue,
     model_manager: model_ui::ModelManager,
     workspace_tab: WorkspaceTab,
-    compact_window_size: Option<Vec2>,
+    workspace_window_resize: Option<(Vec2, Vec2)>,
     pipelines: pipeline_ui::PipelinePanel,
     nodes: node_view::NodePanel,
     model_destination_error: Option<String>,
@@ -1592,7 +1593,7 @@ impl Installer {
             confirmations: confirmation::Queue::default(),
             model_manager: model_ui::ModelManager::default(),
             workspace_tab: WorkspaceTab::Jobs,
-            compact_window_size: None,
+            workspace_window_resize: None,
             pipelines: pipeline_ui::PipelinePanel::default(),
             nodes: node_view::NodePanel::default(),
             model_destination_error: None,
@@ -4395,23 +4396,30 @@ impl Installer {
         if self.workspace_tab == tab {
             return;
         }
-        if self.workspace_tab == WorkspaceTab::Jobs {
-            let (previous, monitor) = ctx.input(|input| {
-                let viewport = input.viewport();
-                (
-                    viewport.inner_rect.map(|rect| rect.size()),
-                    viewport.monitor_size,
-                )
-            });
-            self.compact_window_size = previous;
-            let available = monitor.map_or(egui::vec2(1000.0, 680.0), |size| {
+        let (current, monitor, maximized) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (
+                viewport.inner_rect.map(|rect| rect.size()),
+                viewport.monitor_size,
+                viewport.maximized == Some(true) || viewport.fullscreen == Some(true),
+            )
+        });
+        if self.workspace_tab == WorkspaceTab::Jobs && !maximized
+            && let Some(current) = current
+        {
+            let preferred = egui::vec2(1000.0, 680.0);
+            let available = monitor.map_or(preferred, |size| {
                 (size - egui::vec2(64.0, 96.0)).max(MONITOR_MIN_SIZE)
             });
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
-                egui::vec2(1000.0, 680.0).min(available),
-            ));
+            let target = current.max(preferred.min(available));
+            if target != current {
+                self.workspace_window_resize = Some((current, target));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
+            }
         } else if tab == WorkspaceTab::Jobs
-            && let Some(previous) = self.compact_window_size.take()
+            && let Some((previous, target)) = self.workspace_window_resize.take()
+            && !maximized
+            && current.is_some_and(|size| (size - target).abs().max_elem() <= 2.0)
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
                 previous.max(MONITOR_MIN_SIZE),
@@ -7123,6 +7131,7 @@ fn open_app(finished_setup: Option<PathBuf>) -> eframe::Result {
         title,
         options,
         Box::new(move |creation| {
+            ui_scale::install(&creation.egui_ctx, minimum);
             let mut installer = Installer::new(&creation.egui_ctx, mode);
             if installer.controls.is_some() {
                 installer.load_controls(&creation.egui_ctx);
