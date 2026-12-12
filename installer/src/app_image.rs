@@ -180,16 +180,16 @@ pub(crate) fn has_owned_rollback(data: &Path) -> Result<bool, String> {
     Ok(contains_digest(&known, &actual))
 }
 
-pub(crate) fn retire_rollback(data: &Path) -> Result<(), String> {
+pub(crate) fn open_rollback_for_removal(data: &Path) -> Result<File, String> {
     let path = data.join(ROLLBACK);
     let retained = || rollback_message(&path);
     let backup = open_for_move(&path).map_err(|_| retained())?;
     crate::setup_cleanup::Identity::read(&backup).map_err(|_| retained())?;
     verify_contents(data, &backup).map_err(|_| retained())?;
-    crate::setup_cleanup::delete_staged_image(&backup).map_err(|_| retained())
+    Ok(backup)
 }
 
-pub(crate) fn delete_owned(data: &Path) -> Result<(), String> {
+pub(crate) fn open_for_removal(data: &Path) -> Result<File, String> {
     let file = open_file(
         &data.join(NAME),
         FILE_SHARE_READ.0,
@@ -197,7 +197,7 @@ pub(crate) fn delete_owned(data: &Path) -> Result<(), String> {
     )
     .map_err(|_| CONFLICT)?;
     verify_contents(data, &file)?;
-    crate::startup::delete_by_handle(&file).map_err(|_| CONFLICT.into())
+    Ok(file)
 }
 
 pub(crate) fn belongs_to(data: &Path, executable: &Path) -> bool {

@@ -442,6 +442,30 @@ impl Quit {
         }
     }
 
+    pub(crate) fn uninstall(app: &mut Installer, ctx: &egui::Context) {
+        let confirmed = app
+            .controls
+            .as_ref()
+            .and_then(|controls| controls.data_dir.as_deref())
+            .is_some_and(crate::uninstall::in_progress);
+        if !confirmed {
+            return;
+        }
+        if app.model_manager.downloading() {
+            app.model_manager.cancel();
+        }
+        if app.worker.is_some() || app.update.blocks_controls() || app.model_manager.downloading() {
+            if let Some(tray) = &mut app.tray_panel {
+                tray.server_action = Some(crate::ServerAction::Uninstall);
+            }
+            ctx.request_repaint_after(INTERVAL);
+            return;
+        }
+        if app.stop_owned_servers() {
+            Self::exit_window(app, ctx);
+        }
+    }
+
     fn reveal(app: &mut Installer, ctx: &egui::Context) {
         app.quit.focused = false;
         if let Some(tray) = &mut app.tray_panel {

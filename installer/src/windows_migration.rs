@@ -378,7 +378,7 @@ pub(crate) mod faults {
     }
 }
 
-fn open_args(data: &Path, tray: bool) -> Vec<OsString> {
+pub(crate) fn open_args(data: &Path, tray: bool) -> Vec<OsString> {
     let mut args = vec![
         "--job-monitor".into(),
         "--data-dir".into(),

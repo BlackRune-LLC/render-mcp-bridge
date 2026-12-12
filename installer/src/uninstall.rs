@@ -1,6 +1,7 @@
 use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -18,7 +19,38 @@ const UNSAFE_FOLDER: &str =
 const IN_USE: &str =
     "Exit Render Bridge from the notification area and stop its server, then retry.";
 const REMOVE: &str =
-    "Could not remove all Render Bridge program files. Close any running copy and retry.";
+    "Could not finish removing Render Bridge. Check that its files are writable, then retry.";
+
+fn operation_name(data: &Path) -> windows::core::HSTRING {
+    windows::core::HSTRING::from(format!(
+        "Local\\BlackRune.RenderBridge.Uninstall.{}",
+        crate::installation_tray_key(data)
+    ))
+}
+
+fn begin(data: &Path) -> Result<OwnedHandle, String> {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateMutexW;
+
+    let mutex = unsafe { CreateMutexW(None, false, &operation_name(data)) }
+        .map_err(|_| "Could not reserve this Render Bridge installation for removal.")?;
+    let existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    let mutex = unsafe { OwnedHandle::from_raw_handle(mutex.0) };
+    if existed {
+        Err("An uninstall is already in progress for this installation.".into())
+    } else {
+        Ok(mutex)
+    }
+}
+
+pub(crate) fn in_progress(data: &Path) -> bool {
+    use windows::Win32::System::Threading::{MUTEX_MODIFY_STATE, OpenMutexW};
+    let mutex = unsafe { OpenMutexW(MUTEX_MODIFY_STATE, false, &operation_name(data)) };
+    mutex.is_ok_and(|mutex| {
+        drop(unsafe { OwnedHandle::from_raw_handle(mutex.0) });
+        true
+    })
+}
 
 fn regular_directory(path: &Path) -> Result<(), String> {
     if !local_directory_path(path)
@@ -114,10 +146,8 @@ fn pin_directories(path: &Path, allow_writes: bool) -> Result<Vec<File>, String>
         .collect()
 }
 
-fn remove_owned_entry(root: &Path, path: &Path, directory: bool) -> io::Result<()> {
+fn open_owned_entry(root: &Path, path: &Path, directory: bool) -> io::Result<File> {
     use std::path::Component;
-    use windows::Win32::Foundation::ERROR_DIR_NOT_EMPTY;
-    use windows::core::HRESULT;
 
     let relative = path
         .strip_prefix(root)
@@ -135,7 +165,14 @@ fn remove_owned_entry(root: &Path, path: &Path, directory: bool) -> io::Result<(
         parent.push(component);
         pins.push(open_regular(&parent, true, false)?);
     }
-    let entry = match open_regular(path, directory, true) {
+    open_regular(path, directory, true)
+}
+
+fn remove_owned_entry(root: &Path, path: &Path, directory: bool) -> io::Result<()> {
+    use windows::Win32::Foundation::ERROR_DIR_NOT_EMPTY;
+    use windows::core::HRESULT;
+
+    let entry = match open_owned_entry(root, path, directory) {
         Ok(entry) => entry,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
@@ -363,64 +400,94 @@ fn installation(data: &Path) -> Result<Installation, String> {
         data: data.to_path_buf(),
         runtimes,
         legacy_monitor,
-        app: crate::app_image::installed(data).ok(),
+        app: if regular_file(&data.join(crate::app_image::NAME))? {
+            Some(crate::app_image::installed(data)?)
+        } else {
+            None
+        },
         rollback: crate::app_image::has_owned_rollback(data)?,
     })
 }
 
 impl Installation {
-    fn check_content(&self) -> Result<(), String> {
-        if self.runtimes.is_empty()
-            && self.legacy_monitor.is_none()
-            && self.app.is_none()
-            && !self.rollback
+    fn settings_and_logs(&self) -> Result<Vec<PathBuf>, String> {
+        // This list covers Render Bridge's own settings. Never follow saved paths
+        // or enumerate user asset or project directories.
+        let mut candidates: Vec<_> = [
+            "settings.json",
+            "server.json",
+            "asset-folders.json",
+            "model-destination.json",
+            "appearance-theme",
+            "appearance-palette.json",
+            "gaming_mode.flag",
+        ]
+        .iter()
+        .map(|name| self.data.join(name))
+        .collect();
+        candidates.extend(
+            self.runtimes
+                .iter()
+                .map(|runtime| runtime.folder.join("settings.json")),
+        );
+        let logs = self.data.join("crash-logs");
+        if let Ok(metadata) = fs::symlink_metadata(&logs)
+            && metadata.is_dir()
+            && !reparse(&metadata)
         {
-            return Err("There are no verified Render Bridge program files in this folder.".into());
+            candidates
+                .extend(["desktop.json", "server-lifecycle.json"].map(|name| logs.join(name)));
         }
-        Ok(())
+        candidates
+            .into_iter()
+            .filter_map(|path| match regular_file(&path) {
+                Ok(true) => Some(Ok(path)),
+                Ok(false) => None,
+                Err(error) => Some(Err(error)),
+            })
+            .collect()
     }
 
-    fn remove_files(&self) -> Result<(), String> {
-        if self.rollback {
-            crate::app_image::retire_rollback(&self.data)?;
-        }
-        for runtime in &self.runtimes {
-            // Remove the interpreter before any supporting files. Windows
-            // rejects deletion of an executable that started after the check.
-            let python = setup::venv_python(&runtime.folder);
-            let python = python.strip_prefix(&runtime.folder).map_err(|_| REMOVE)?;
-            if runtime.environment.files.iter().any(|path| path == python) {
-                remove_owned_entry(&runtime.folder, &runtime.folder.join(python), false)
-                    .map_err(|_| IN_USE)?;
-            }
-            for file in runtime
-                .environment
-                .files
-                .iter()
-                .filter(|path| *path != python)
-            {
-                remove_owned_entry(&runtime.folder, &runtime.folder.join(file), false)
-                    .map_err(|_| REMOVE)?;
-            }
-            for folder in &runtime.environment.directories {
-                remove_owned_entry(&runtime.folder, &runtime.folder.join(folder), true)
-                    .map_err(|_| REMOVE)?;
-            }
-            for file in &runtime.files {
-                remove_owned_entry(&runtime.folder, file, false).map_err(|_| REMOVE)?;
-            }
-            remove_owned_entry(&runtime.folder, &runtime.folder.join(RUNTIME_OWNER), false)
-                .map_err(|_| REMOVE)?;
-        }
-        // The app goes last: the Installed apps entry runs it, so while any
-        // other file is left a failed removal can still be retried there.
-        if let Some(monitor) = &self.legacy_monitor {
-            remove_owned_entry(&self.data, &monitor.executable, false).map_err(|_| REMOVE)?;
-        }
+    fn files_for_removal(&self, preferences: &[PathBuf]) -> Result<Vec<File>, String> {
+        let paths = self
+            .runtimes
+            .iter()
+            .flat_map(|runtime| {
+                runtime
+                    .environment
+                    .files
+                    .iter()
+                    .map(|file| runtime.folder.join(file))
+                    .chain(runtime.files.iter().cloned())
+                    .chain(std::iter::once(runtime.folder.join(RUNTIME_OWNER)))
+            })
+            .chain(
+                self.legacy_monitor
+                    .iter()
+                    .map(|monitor| monitor.executable.clone()),
+            )
+            .chain(preferences.iter().cloned());
+        let mut files = Vec::new();
         if self.app.is_some() {
-            crate::app_image::delete_owned(&self.data).map_err(|_| REMOVE)?;
+            files.push(crate::app_image::open_for_removal(&self.data)?);
         }
-        Ok(())
+        if self.rollback {
+            files.push(crate::app_image::open_rollback_for_removal(&self.data)?);
+        }
+        for path in paths {
+            files.push(open_owned_entry(&self.data, &path, false).map_err(|_| REMOVE)?);
+        }
+        Ok(files)
+    }
+
+    fn remove_empty_folders(self) {
+        for runtime in self.runtimes {
+            for folder in &runtime.environment.directories {
+                let _ = remove_owned_entry(&runtime.folder, &runtime.folder.join(folder), true);
+            }
+            drop(runtime._pin);
+            let _ = remove_owned_entry(&self.data, &runtime.folder, true);
+        }
     }
 }
 
@@ -429,24 +496,130 @@ pub(crate) fn inspect(data: &Path) -> Result<(), String> {
     is_owned(data).then_some(()).ok_or_else(|| UNOWNED.into())
 }
 
-pub(crate) fn uninstall(data: &Path) -> Result<(), String> {
+pub(crate) fn uninstall(data: &Path, delete_preferences: bool) -> Result<(), String> {
+    uninstall_with(
+        data,
+        delete_preferences,
+        crate::app_registration::UNINSTALL_ROOT,
+        shortcuts::monitor_links_for_removal,
+    )
+}
+
+fn uninstall_with(
+    data: &Path,
+    delete_preferences: bool,
+    registry_root: &str,
+    links_for_removal: impl Fn(&Path, &[&Path]) -> Result<Vec<File>, String>,
+) -> Result<(), String> {
     let _parents = pin_local_directories(data)?;
     inspect(data)?;
+    let _operation = begin(data)?;
+    let registered = crate::app_registration::check_unregister_in(registry_root, data)?;
     let _lock = setup::lock_install(data)?;
     let install = installation(data)?;
-    install.check_content()?;
-    verify_stopped(&install.data)?;
-    if let Some(monitor) = &install.legacy_monitor {
-        shortcuts::remove_monitor_links(&install.data, &monitor.executable)?;
+    let executables: Vec<_> = install
+        .app
+        .as_deref()
+        .into_iter()
+        .chain(
+            install
+                .legacy_monitor
+                .as_ref()
+                .map(|monitor| monitor.executable.as_path()),
+        )
+        .collect();
+    if !executables.is_empty() {
+        crate::tray::close_for_uninstall(&crate::installation_tray_key(data), &executables)?;
     }
-    if let Some(app) = &install.app {
-        shortcuts::remove_monitor_links(&install.data, app)?;
+    stop_detached(data)?;
+    let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match verify_stopped(&install.data) {
+            Ok(()) => break,
+            Err(error) if error == IN_USE && std::time::Instant::now() < exit_deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(error) => return Err(error),
+        }
     }
-    install.remove_files()?;
-    // Keep the Installed apps entry until the files are gone, so a failed
-    // removal can be retried from Windows Settings with the app still there.
-    crate::app_registration::unregister(&install.data)
+    let preferences = if delete_preferences {
+        install.settings_and_logs()?
+    } else {
+        Vec::new()
+    };
+    let mut files = install.files_for_removal(&preferences)?;
+    if !executables.is_empty() {
+        files.extend(links_for_removal(data, &executables)?);
+    }
+    commit_removal(&files, || {
+        if registered {
+            crate::app_registration::unregister_in(registry_root, data)?;
+        }
+        Ok(())
+    })?;
+    drop(files);
+    install.remove_empty_folders();
+    Ok(())
 }
+
+fn commit_removal(
+    files: &[File],
+    finish: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    use crate::startup::set_delete_on_close;
+
+    // Pending deletions can be canceled until the verified file handles close.
+    // Leave the image, runtime, settings and shortcuts together if any step fails.
+    let mut marked = 0;
+    let result = (|| {
+        for file in files {
+            set_delete_on_close(file, true).map_err(|_| REMOVE)?;
+            marked += 1;
+        }
+        finish()
+    })();
+    if let Err(error) = result {
+        let restored = files[..marked].iter().rev().fold(true, |ok, file| {
+            set_delete_on_close(file, false).is_ok() && ok
+        });
+        return if restored {
+            Err(error)
+        } else {
+            Err(format!(
+                "{error} Windows could not restore every pending deletion. Run setup again to repair the installation."
+            ))
+        };
+    }
+    Ok(())
+}
+
+fn stop_detached(data: &Path) -> Result<(), String> {
+    if let Some(record) = crate::DetachedServers::load(data) {
+        for mut process in [
+            record
+                .comfy
+                .and_then(|server| crate::server_lifecycle::OwnedProcess::recover(server.identity)),
+            record
+                .attached
+                .and_then(|server| crate::server_lifecycle::OwnedProcess::recover(server.identity)),
+            record
+                .bridge
+                .and_then(crate::connection::RecoverableBridge::recover_process),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            process.stop().map_err(|_| IN_USE)?;
+        }
+        remove_owned_entry(data, &data.join(crate::DetachedServers::FILE), false)
+            .map_err(|_| REMOVE)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "uninstall_fixtures.rs"]
+mod fixtures;
 
 fn under_directory(image: &Path, directory: &Path) -> bool {
     // Both paths are case-insensitive Windows paths. Keep the component
@@ -557,8 +730,7 @@ mod tests {
         assert!(message.contains(rollback.to_str().unwrap()));
         drop(lock);
         let plan = installation(&data).unwrap();
-        plan.check_content().unwrap();
-        plan.remove_files().unwrap();
+        commit_removal(&plan.files_for_removal(&[]).unwrap(), || Ok(())).unwrap();
         assert!(!rollback.exists());
     }
 
@@ -573,7 +745,6 @@ mod tests {
         fs::write(runtime.join("comfy_mcp_server.py"), "runtime").unwrap();
         fs::write(runtime.join("settings.json"), "saved settings").unwrap();
         fs::write(runtime.join("keep.txt"), "user file").unwrap();
-        fs::write(data.join("token.txt"), "fixture token").unwrap();
         fs::write(data.join("active-runtime"), "app-owned").unwrap();
         fs::create_dir(data.join("app-unknown")).unwrap();
         fs::write(data.join("app-unknown/comfy_mcp_server.py"), "other").unwrap();
@@ -586,7 +757,8 @@ mod tests {
         let _parents = pin_local_directories(&data).unwrap();
         let plan = installation(&data).unwrap();
         assert_eq!(plan.app.as_deref(), Some(monitor.as_path()));
-        plan.remove_files().unwrap();
+        commit_removal(&plan.files_for_removal(&[]).unwrap(), || Ok(())).unwrap();
+        plan.remove_empty_folders();
         assert!(!monitor.exists());
         assert_eq!(
             fs::read_to_string(monitor_user_file).unwrap(),
@@ -608,10 +780,6 @@ mod tests {
             "saved settings"
         );
         assert_eq!(
-            fs::read_to_string(data.join("token.txt")).unwrap(),
-            "fixture token"
-        );
-        assert_eq!(
             fs::read_to_string(data.join("active-runtime")).unwrap(),
             "app-owned"
         );
@@ -620,7 +788,7 @@ mod tests {
             "other"
         );
         assert!(is_owned(&data));
-        assert!(installation(&data).unwrap().check_content().is_err());
+        assert!(installation(&data).unwrap().app.is_none());
     }
 
     #[test]
@@ -663,13 +831,14 @@ mod tests {
         mark_runtime(&runtime).unwrap();
         fs::write(runtime.join(".venv"), "unrelated file instead of a venv").unwrap();
         assert!(inspect(data).is_ok());
-        assert!(uninstall(data).is_err());
+        let registry = r"Software\BlackRune.RenderBridge.Tests\Absent";
+        assert!(uninstall_with(data, false, registry, |_, _| Ok(Vec::new())).is_err());
         assert_eq!(
             fs::read_to_string(runtime.join("comfy_mcp_server.py")).unwrap(),
             "original"
         );
         fs::remove_file(runtime.join(".venv")).unwrap();
-        assert!(uninstall(data).is_ok());
+        assert!(uninstall_with(data, false, registry, |_, _| Ok(Vec::new())).is_ok());
         assert!(!runtime.join("comfy_mcp_server.py").exists());
     }
 
@@ -695,5 +864,17 @@ mod tests {
         let error = remove_owned_entry(&root, &leaf, false).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert!(leaf.is_dir());
+    }
+
+    #[test]
+    fn rolls_back_pending_files_when_the_registry_change_fails() {
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("app");
+        fs::write(&path, "installed").unwrap();
+        let handle = open_regular(&path, false, true).unwrap();
+        let error =
+            commit_removal(&[handle], || Err("Registry update blocked".into())).unwrap_err();
+        assert_eq!(error, "Registry update blocked");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "installed");
     }
 }

@@ -18,7 +18,7 @@ use windows::core::HSTRING;
 
 use crate::shortcuts::windows_argument;
 
-const UNINSTALL_ROOT: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
+pub(crate) const UNINSTALL_ROOT: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall";
 const PUBLISHER: &str = "BlackRune LLC";
 const ABOUT_URL: &str = "https://github.com/BlackRune-LLC/render-mcp-bridge";
 const RELEASES_URL: &str = "https://github.com/BlackRune-LLC/render-mcp-bridge/releases";
@@ -29,13 +29,17 @@ const REGISTER_ERROR: &str = "Windows could not list Render Bridge in Installed 
 /// One entry per installation folder, so two installations do not replace
 /// each other's entry. The name is stable for a folder across versions.
 fn key_path(data: &Path) -> String {
+    key_path_in(UNINSTALL_ROOT, data)
+}
+
+pub(crate) fn key_path_in(root: &str, data: &Path) -> String {
     // FNV-1a over the case-folded path: Windows paths ignore case.
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in data.to_string_lossy().to_lowercase().bytes() {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
-    format!(r"{UNINSTALL_ROOT}\{KEY_PREFIX}{hash:016x}")
+    format!(r"{root}\{KEY_PREFIX}{hash:016x}")
 }
 
 struct Key(HKEY);
@@ -178,10 +182,14 @@ fn can_resume_empty_key(data: &Path, key: &str, empty: bool) -> Result<bool, Str
 
 /// Record the installed app at `executable` for the installation in `data`.
 pub(crate) fn register(data: &Path, executable: &Path) -> Result<(), String> {
+    register_in(UNINSTALL_ROOT, data, executable)
+}
+
+pub(crate) fn register_in(root: &str, data: &Path, executable: &Path) -> Result<(), String> {
     let (Some(data_text), Some(executable_text)) = (data.to_str(), executable.to_str()) else {
         return Err(REGISTER_ERROR.into());
     };
-    let name = key_path(data);
+    let name = key_path_in(root, data);
     let path = HSTRING::from(name.as_str());
     let mut preflight = HKEY::default();
     match unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &path, None, KEY_READ, &mut preflight) } {
@@ -225,7 +233,11 @@ pub(crate) fn register(data: &Path, executable: &Path) -> Result<(), String> {
         ("DisplayName", REG_SZ, text("Render Bridge")),
         ("DisplayVersion", REG_SZ, text(env!("CARGO_PKG_VERSION"))),
         ("Publisher", REG_SZ, text(PUBLISHER)),
-        ("DisplayIcon", REG_SZ, text(&format!("{executable_text},0"))),
+        (
+            "DisplayIcon",
+            REG_SZ,
+            text(&format!("{},0", windows_argument(executable_text))),
+        ),
         ("UninstallString", REG_SZ, text(&uninstall)),
         ("URLInfoAbout", REG_SZ, text(ABOUT_URL)),
         ("HelpLink", REG_SZ, text(RELEASES_URL)),
@@ -357,10 +369,25 @@ pub(crate) fn registered_folders() -> Vec<PathBuf> {
 
 /// Remove the entry for the installation in `data`, if there is one.
 pub(crate) fn unregister(data: &Path) -> Result<(), String> {
-    let path = HSTRING::from(key_path(data));
+    unregister_in(UNINSTALL_ROOT, data)
+}
+
+pub(crate) fn check_unregister_in(root: &str, data: &Path) -> Result<bool, String> {
+    use windows::Win32::Storage::FileSystem::DELETE;
+    use windows::Win32::System::Registry::REG_SAM_FLAGS;
+
+    let path = HSTRING::from(key_path_in(root, data));
     let mut handle = HKEY::default();
-    match unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &path, None, KEY_READ, &mut handle) } {
-        ERROR_FILE_NOT_FOUND => return Ok(()),
+    match unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            &path,
+            None,
+            KEY_READ | REG_SAM_FLAGS(DELETE.0),
+            &mut handle,
+        )
+    } {
+        ERROR_FILE_NOT_FOUND => return Ok(false),
         ERROR_SUCCESS => {}
         _ => return Err("Windows could not verify the Installed apps entry.".into()),
     }
@@ -368,8 +395,35 @@ pub(crate) fn unregister(data: &Path) -> Result<(), String> {
     if !key.belongs_to(data.to_str().ok_or(REGISTER_ERROR)?)? {
         return Err("A different Installed apps entry was kept.".into());
     }
-    drop(key);
-    let result = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(key_path(data))) };
+    let mut subkeys = 0;
+    let status = unsafe {
+        RegQueryInfoKeyW(
+            key.0,
+            None,
+            None,
+            None,
+            Some(&mut subkeys),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    if status != ERROR_SUCCESS || subkeys != 0 {
+        return Err("Windows could not remove Render Bridge from Installed apps.".into());
+    }
+    Ok(true)
+}
+
+pub(crate) fn unregister_in(root: &str, data: &Path) -> Result<(), String> {
+    if !check_unregister_in(root, data)? {
+        return Ok(());
+    }
+    let result =
+        unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, &HSTRING::from(key_path_in(root, data))) };
     if result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND {
         Ok(())
     } else {

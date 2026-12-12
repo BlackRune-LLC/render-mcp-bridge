@@ -241,34 +241,43 @@ pub(crate) fn legacy_monitor_marker(data: &Path) -> PathBuf {
 }
 
 #[cfg(windows)]
-pub(crate) fn remove_monitor_links(data: &Path, executable: &Path) -> Result<(), String> {
-    use std::ffi::OsString;
+pub(crate) fn monitor_links_for_removal(
+    data: &Path,
+    executables: &[&Path],
+) -> Result<Vec<std::fs::File>, String> {
     use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_Startup};
 
-    let mut arguments = vec![
-        OsString::from("--job-monitor"),
-        OsString::from("--data-dir"),
-        data.as_os_str().to_owned(),
-    ];
-    for (folder, name, starts_hidden) in [
-        (FOLDERID_Programs, MONITOR_LINK_NAME, false),
-        (FOLDERID_Desktop, DESKTOP_LINK_NAME, false),
-        (FOLDERID_Startup, MONITOR_LINK_NAME, true),
+    let folders = [FOLDERID_Programs, FOLDERID_Desktop, FOLDERID_Startup].map(|folder| {
+        windows_known_folder(&folder, "A Windows shortcut folder is unavailable.").ok()
+    });
+    monitor_links_for_removal_in(data, executables, folders.each_ref().map(Option::as_deref))
+}
+
+#[cfg(windows)]
+pub(crate) fn monitor_links_for_removal_in(
+    data: &Path,
+    executables: &[&Path],
+    [programs, desktop, startup]: [Option<&Path>; 3],
+) -> Result<Vec<std::fs::File>, String> {
+    use crate::startup::link_for_removal;
+    use crate::windows_migration::{LEGACY_STARTUP, legacy_startup_args, open_args};
+
+    let mut links = Vec::new();
+    for (folder, name, args) in [
+        (programs, MONITOR_LINK_NAME, open_args(data, false)),
+        (desktop, DESKTOP_LINK_NAME, open_args(data, false)),
+        (startup, MONITOR_LINK_NAME, open_args(data, true)),
+        (startup, LEGACY_STARTUP, legacy_startup_args(data)),
     ] {
-        let Ok(folder) =
-            windows_known_folder(&folder, "The per-user shortcut folder is unavailable.")
-        else {
+        let Some(folder) = folder else { continue };
+        if matches!(std::fs::symlink_metadata(folder), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
             continue;
-        };
-        let Ok(_parents) = crate::uninstall::pin_local_directories(&folder) else {
-            continue;
-        };
-        if starts_hidden {
-            arguments.push(OsString::from("--start-in-tray"));
         }
-        crate::startup::remove_matching_link(&folder.join(name), executable, &arguments)?;
+        let _pins = crate::uninstall::pin_local_directories(folder)?;
+        links.extend(link_for_removal(&folder.join(name), executables, &args)?);
     }
-    Ok(())
+    Ok(links)
 }
 
 /// Point the Render Bridge shortcuts of a moved installation at its new

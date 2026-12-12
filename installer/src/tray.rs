@@ -28,6 +28,7 @@ const ICON_ID: u32 = 1;
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const OPEN_MESSAGE: u32 = WM_APP + 2;
 const START_SILENT_MESSAGE: u32 = WM_APP + 3;
+const UNINSTALL_MESSAGE: u32 = WM_APP + 4;
 const IN_MENU_OPEN: usize = 1;
 const IN_MENU_EXIT: usize = 2;
 const IN_MENU_START_SERVER: usize = 3;
@@ -46,6 +47,7 @@ pub enum TrayEvent {
     Exit,
     CancelQuit,
     QuitNow,
+    Uninstall,
 }
 
 pub struct Tray {
@@ -197,6 +199,52 @@ pub fn start_existing(key: &str) -> bool {
             PostMessageW(Some(window), START_SILENT_MESSAGE, WPARAM(0), LPARAM(0)).is_ok()
         })
     }
+}
+
+pub(crate) fn close_for_uninstall(
+    key: &str,
+    executables: &[&std::path::Path],
+) -> Result<(), String> {
+    let Ok(window) = (unsafe { FindWindowW(WINDOW_CLASS, &window_title(key)) }) else {
+        return Ok(());
+    };
+    let error = "Render Bridge could not be closed. Exit it from the notification area and retry.";
+    let mut pid = 0;
+    if unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) } == 0 {
+        return Err(error.into());
+    }
+    let process = executables
+        .iter()
+        .find_map(|executable| crate::update_handoff::open_running_image(pid, executable).ok())
+        .ok_or(error)?;
+    unsafe { PostMessageW(Some(window), UNINSTALL_MESSAGE, WPARAM(0), LPARAM(0)) }
+        .map_err(|_| error)?;
+    process.wait()
+}
+
+#[cfg(test)]
+pub(crate) fn receive_uninstall_in_fixture(
+    key: &str,
+    ctx: egui::Context,
+    ready: impl FnOnce(),
+) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW};
+
+    let (sender, events) = mpsc::channel();
+    let tray = NativeTray::new(&window_title(key), ctx, sender, 0, false, Arc::default())?;
+    ready();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut message = MSG::default();
+    while std::time::Instant::now() < deadline {
+        if unsafe { PeekMessageW(&mut message, Some(tray.window), 0, 0, PM_REMOVE).as_bool() } {
+            unsafe { DispatchMessageW(&message) };
+            if events.try_recv() == Ok(TrayEvent::Uninstall) {
+                return Ok(());
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Err("The isolated app did not receive its uninstall request.".into())
 }
 
 fn owned_panel(raw: isize) -> Option<HWND> {
@@ -422,6 +470,10 @@ unsafe extern "system" fn window_proc(
             if state.server_controls {
                 state.emit(TrayEvent::StartSilently);
             }
+            return LRESULT(0);
+        }
+        if message == UNINSTALL_MESSAGE {
+            state.emit(TrayEvent::Uninstall);
             return LRESULT(0);
         }
         if message == state.taskbar_created && state.taskbar_created != 0 {

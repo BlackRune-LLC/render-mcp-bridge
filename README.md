@@ -100,7 +100,7 @@ Use **Settings → Advanced → Open configuration file** to review the saved Co
 
 Use **Settings → Diagnostics → Open crash logs** to find local Render Bridge crash reports on Windows. [Local crash logs](docs/configuration.md#local-crash-logs)
 
-To repair an existing Windows setup, run the setup wizard again. To uninstall, use **Settings → Apps → Installed apps** or the setup wizard. [Windows installation, repair, and removal](docs/configuration.md#windows-installation-repair-and-removal)
+To repair an existing Windows setup, run the setup wizard again. To uninstall, use Windows **Settings → Apps → Installed apps** or Render Bridge **Settings → Advanced → Uninstall Render Bridge**. [Windows installation, repair, and removal](docs/configuration.md#windows-installation-repair-and-removal)
 
 #### Build the desktop installer
 

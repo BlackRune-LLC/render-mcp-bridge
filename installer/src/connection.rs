@@ -122,6 +122,10 @@ pub(crate) struct RecoverableBridge {
 
 #[cfg(windows)]
 impl RecoverableBridge {
+    pub(crate) fn recover_process(self) -> Option<OwnedProcess> {
+        OwnedProcess::recover(self.identity)
+    }
+
     pub(crate) fn reopen(self, ctx: &egui::Context) -> Option<RunningBridge> {
         let process = OwnedProcess::recover(self.identity)?;
         let control = self

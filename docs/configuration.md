@@ -65,7 +65,9 @@ On Windows, setup looks for installations already on the computer: Installed app
 
 To repair Render Bridge, exit the tray app and stop that installation's Render Bridge server. Run the standard setup wizard again, select the same ComfyUI build, and choose the same Render Bridge installation folder. Setup checks a replacement runtime before activating it.
 
-To uninstall, open **Settings → Apps → Installed apps**, find **Render Bridge**, and choose **Uninstall**. You can also run the setup wizard from a location outside the installation folder, choose **Uninstall Render Bridge** on **Prerequisites**, select the installation folder, and confirm. Close the matching tray app and stop its Render Bridge server first. The uninstaller removes the runtime and tray files it can verify and the shortcuts that still point to that installation. It preserves saved settings, the private token, project records, job history, crash reports, and ComfyUI assets. If an older installation has no ownership information, repair it in place first. Older runtime files whose ownership cannot be verified stay in the selected folder.
+To uninstall, find **Render Bridge** under **Settings → Apps → Installed apps** or **Control Panel → Programs and Features**, and choose **Uninstall**. From the app, open **Settings → Advanced → Uninstall Render Bridge**. The setup wizard also has **Uninstall Render Bridge** under **Prerequisites**.
+
+Confirm to close Render Bridge, stop the servers it started, and remove its verified program files, Windows shortcuts, and sign-in entry. Jobs on those servers will stop. Saved settings and logs are kept by default. Select **Delete saved settings and logs** to remove them from the selected installation. Models, outputs, workflows, credentials, and ComfyUI folders stay available. If an older installation has no ownership information, repair it in place first.
 
 ### Finish the move by hand
 
