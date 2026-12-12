@@ -2,9 +2,9 @@
 
 ## Contact sheets
 
-The eight sheets contain 2,016 frames of 42 views. Each row shows the same view at its minimum, narrow, short, default, 4K, and ultrawide sizes. The labels below each image show the measured client size in pixels. Select a sheet to view it at full size.
+The eight sheets contain 2,016 frames of 42 views. Each row shows the same view at its minimum, narrow, short, default, 4K, and ultrawide sizes. The labels show the measured client size and the effective UI scale. Select a sheet to view it at full size.
 
-| Effective scale | B2 Dark | B4 Light |
+| Windows display scale | B2 Dark | B4 Light |
 | --- | --- | --- |
 | 100% | [Dark at 100%](dark-100.png) | [Light at 100%](light-100.png) |
 | 125% | [Dark at 125%](dark-125.png) | [Light at 125%](light-125.png) |
@@ -15,17 +15,19 @@ The review includes the Jobs sizes and queue states, workspace inventory and emp
 
 ## Large-window comparisons
 
-Jobs, Models, and Pipelines share the same fixture data on both sides of each comparison. The images show 100% effective scaling. The sheets above include all four scales.
+Each comparison shows Jobs, Models, Pipelines, Connect, and Settings with the same fixture data. The before images come from PR #44 at 100% Windows display scale. The after images use the same display scale and Render Bridge automatically draws at 2.25 pixels per point on 4K and 2.125 on ultrawide. Text, buttons, rows, and graph labels scale together.
 
 | Client size | B2 Dark | B4 Light |
 | --- | --- | --- |
 | 3840 × 2160 | [4K dark before and after](wide-dark-4k.png) | [4K light before and after](wide-light-4k.png) |
 | 3440 × 1440 | [Ultrawide dark before and after](wide-dark-ultrawide.png) | [Ultrawide light before and after](wide-light-ultrawide.png) |
 
-- Jobs keeps the running job readable alongside a wider queue. Large windows show up to 12 pending jobs in columns, using the existing queue response. The compact view still shows two pending jobs and the remaining count.
+- Jobs keeps the running job readable alongside a wider queue. 4K and ultrawide show up to 12 pending jobs in columns. The compact view shows two pending jobs and the remaining count.
 - Models uses up to three file columns and shows more rows in tall windows. Nodes lays out its inventory groups side by side when there is room.
 - Pipelines gives the graph more height and width while keeping the inspector readable.
-- Connect, Settings, and setup center their content and limit line length. The standalone agent confirmation and update progress group their details and actions in centered dialogs on large windows.
+- Connect, Settings, and setup center their content and limit line length. Each native window scales independently. A compact Settings or confirmation window keeps its own scale while the main workspace is maximized.
+
+The existing Ctrl+Plus and Ctrl+Minus shortcuts adjust scale in the focused window. Ctrl+0 resumes automatic scaling in that window.
 
 ## Findings and fixes
 
@@ -43,10 +45,12 @@ The standalone windows retain their native resize behavior. Embedded dialogs fol
 
 ## Verification
 
-The captures come from the native Windows client on private desktops, with programmatic window resizes and fixture data. The harness changes egui's effective pixels per point to exercise the four scaling factors. The operating system's display settings stay in place. 4K and ultrawide targets are 3840 × 2160 and 3440 × 1440 client pixels. Windows owns the file picker, elevation prompt, and notification layout.
+The captures come from the native Windows client on private desktops, with fixture data and programmatic client resizes. The harness simulates four Windows display scales and uses the same automatic scaling code as the app. 4K and ultrawide targets are 3840 × 2160 and 3440 × 1440 client pixels. Windows controls the file picker, elevation prompt, and notification layout.
 
-All 34 targeted tests passed. The layout test renders the same size matrix without a window and checks that selected headings and actions are visible and do not overlap. Separate checks cover wide queue and model columns, graph expansion, centered forms, and scrolling at minimum size while actions stay visible. The existing 4.5:1 contrast test covers the built-in text colors in both themes.
+All 2,016 native frames reached their requested client dimensions within two pixels. The 20 large-window frames captured again after the keyboard zoom fix matched the earlier Auto frames pixel for pixel.
+
+The layout test renders the same size matrix without a window and checks that selected headings and actions are visible and do not overlap. Separate checks cover wide queue and model columns, graph expansion, centered forms, and scrolling at minimum size while actions stay visible. The scale tests check the cap, the Windows display scale floor, and independent viewport and pointer coordinates. The existing 4.5:1 contrast test covers the built-in text colors in both themes.
 
 To reproduce the captures, build the test binary with `cargo test --locked --manifest-path installer/Cargo.toml --no-run`, then pass it to `tools/capture-responsive.ps1 -TestBinary <test-executable> -Out <captures>`. Assemble the sheets with `python tools/responsive-contact-sheets.py <captures> <review-output>`. Use `-Screen`, `-Size`, and `-FullSize` to capture specific client frames.
 
-For the large-window comparison sheets, capture `jobs-large`, `models`, and `pipelines` at `-Scale 100 -Size 4k,ultrawide -FullSize` from both versions with the same fixture jobs and models. Supply the two capture folders to the sheet script with `--compare-wide <before> <after>`.
+For the large-window comparison sheets, capture `jobs-large`, `models`, `pipelines`, `connect`, and `settings` at `-Scale 100 -Size 4k,ultrawide -FullSize` from both versions. Supply the two capture folders to the sheet script with `--compare-wide <before> <after>`.

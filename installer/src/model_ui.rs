@@ -818,8 +818,15 @@ impl ModelManager {
             } else {
                 preferred.clamp(128.0, 520.0)
             };
-            let columns = (ui.available_width() / 440.0) as usize;
-            let columns = columns.clamp(1, 3).min(raw_files.len());
+            let width = ui.available_width();
+            let columns = if width >= 990.0 {
+                3
+            } else if width >= 880.0 {
+                2
+            } else {
+                1
+            };
+            let columns = columns.min(raw_files.len());
             egui::ScrollArea::vertical()
                 .id_salt("workspace-model-files")
                 .max_height(list_height)

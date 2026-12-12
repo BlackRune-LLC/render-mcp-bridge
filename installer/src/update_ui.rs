@@ -332,6 +332,7 @@ struct ApplyWindow {
 
 impl ApplyWindow {
     fn new(ctx: &egui::Context, request: Result<UpdateRequest, String>) -> Self {
+        crate::ui_scale::install(ctx, APPLY_MIN_SIZE);
         let data_dir = request
             .as_ref()
             .ok()
