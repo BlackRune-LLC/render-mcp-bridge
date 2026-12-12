@@ -343,7 +343,7 @@ impl StartupSetting {
                 .with_title("Render Bridge Settings")
                 .with_icon(icons::window_icon())
                 .with_inner_size(size)
-                .with_min_inner_size(size.min(egui::vec2(340.0, 270.0)))
+                .with_min_inner_size(size.min(SETTINGS_MIN_SIZE))
                 .with_clamp_size_to_monitor_size(true),
             |viewport_ui, class| {
                 let ctx = viewport_ui.ctx();
@@ -363,80 +363,92 @@ impl StartupSetting {
                     });
                     return response.inner || response.should_close();
                 }
-
-                let fill = theme::color(ctx, RAIL);
-                egui::Panel::top("settings-title")
-                    .frame(
-                        Frame::new()
-                            .fill(fill)
-                            .inner_margin(egui::Margin::symmetric(14, 4)),
-                    )
-                    .show(ctx, |ui| {
-                        ui.horizontal(|ui| {
-                            bridge_mark(ui);
-                            ui.label(
-                                RichText::new("Render Bridge")
-                                    .size(17.0)
-                                    .strong()
-                                    .color(theme::on_fill(fill)),
-                            );
-                        });
-                    });
-                let surface = theme::color(ctx, SURFACE);
-                let roomy = ctx.content_rect().width() >= SETTINGS_RAIL_MIN_WIDTH;
-                if roomy {
-                    egui::Panel::left("settings-navigation")
-                        .exact_size(160.0)
-                        .resizable(false)
-                        .frame(
-                            Frame::new()
-                                .fill(fill)
-                                .stroke(Stroke::new(1.0_f32, theme::color(ctx, LINE)))
-                                .inner_margin(egui::Margin::symmetric(11, 15)),
-                        )
-                        .show(ctx, |ui| {
-                            ui.label(theme::strong("Settings", 22.0).color(theme::on_fill(fill)));
-                            ui.add_space(7.0);
-                            self.navigation(ui, true);
-                        });
-                } else {
-                    egui::Panel::top("settings-navigation")
-                        .frame(
-                            Frame::new()
-                                .fill(surface)
-                                .inner_margin(egui::Margin::symmetric(8, 5)),
-                        )
-                        .show(ctx, |ui| self.navigation(ui, false));
-                }
-                let done = egui::Panel::bottom("settings-actions")
-                    .frame(
-                        Frame::new()
-                            .fill(surface)
-                            .inner_margin(egui::Margin::symmetric(14, 8)),
-                    )
-                    .show(ctx, Self::actions)
-                    .inner;
-                egui::CentralPanel::default()
-                    .frame(
-                        Frame::new()
-                            .fill(theme::color(ctx, CREAM))
-                            .inner_margin(egui::Margin::same(14)),
-                    )
-                    .show(ctx, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt(self.selected.title())
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| self.contents(ui, appearance, data_dir, installed));
-                    });
-                done || ctx.input(|input| {
-                    input.viewport().close_requested() || input.key_pressed(egui::Key::Escape)
-                })
+                self.window_contents(ctx, appearance, data_dir, installed)
             },
         );
         if closed {
             self.open = false;
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
+    }
+
+    fn window_contents(
+        &mut self,
+        ctx: &egui::Context,
+        appearance: &mut egui::ThemePreference,
+        data_dir: Option<&Path>,
+        installed: Option<&Installed>,
+    ) -> bool {
+        let fill = theme::color(ctx, RAIL);
+        egui::Panel::top("settings-title")
+            .frame(
+                Frame::new()
+                    .fill(fill)
+                    .inner_margin(egui::Margin::symmetric(14, 4)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    bridge_mark(ui);
+                    ui.label(
+                        RichText::new("Render Bridge")
+                            .size(17.0)
+                            .strong()
+                            .color(theme::on_fill(fill)),
+                    );
+                });
+            });
+        let surface = theme::color(ctx, SURFACE);
+        let viewport = ctx.content_rect().size();
+        document_gutters(ctx, "settings-gutters", 1000.0);
+        let roomy = viewport.x >= SETTINGS_RAIL_MIN_WIDTH && viewport.y >= SETTINGS_RAIL_MIN_HEIGHT;
+        if roomy {
+            egui::Panel::left("settings-navigation")
+                .exact_size(160.0)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(
+                    Frame::new()
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0_f32, theme::color(ctx, LINE)))
+                        .inner_margin(egui::Margin::symmetric(11, 15)),
+                )
+                .show(ctx, |ui| {
+                    ui.label(theme::strong("Settings", 22.0).color(theme::on_fill(fill)));
+                    ui.add_space(7.0);
+                    self.navigation(ui, true);
+                });
+        } else {
+            egui::Panel::top("settings-navigation")
+                .frame(
+                    Frame::new()
+                        .fill(surface)
+                        .inner_margin(egui::Margin::symmetric(8, 5)),
+                )
+                .show(ctx, |ui| self.navigation(ui, false));
+        }
+        let done = egui::Panel::bottom("settings-actions")
+            .frame(
+                Frame::new()
+                    .fill(surface)
+                    .inner_margin(egui::Margin::symmetric(14, 8)),
+            )
+            .show(ctx, Self::actions)
+            .inner;
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(theme::color(ctx, CREAM))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(self.selected.title())
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.contents(ui, appearance, data_dir, installed));
+            });
+        done || ctx.input(|input| {
+            input.viewport().close_requested() || input.key_pressed(egui::Key::Escape)
+        })
     }
 
     fn navigation(&mut self, ui: &mut Ui, rail: bool) {
@@ -906,12 +918,8 @@ impl SettingsDiagnostics {
 
 #[cfg(windows)]
 fn settings_choice(ui: &mut Ui, label: &str, selected: bool, width: f32) -> egui::Response {
-    let fill = theme::color(ui.ctx(), if selected { LIME } else { SURFACE });
-    let text = if selected {
-        theme::on_fill(fill)
-    } else {
-        theme::color(ui.ctx(), INK)
-    };
+    let fill = theme::color(ui.ctx(), if selected { RAIL_ACTIVE } else { SURFACE });
+    let text = theme::color(ui.ctx(), INK);
     ui.add(
         egui::Button::new(RichText::new(label).color(text).strong())
             .selected(selected)
@@ -935,15 +943,20 @@ fn settings_rail_choice(
     });
     let fill = theme::color(
         ui.ctx(),
-        if selected {
-            LIME
-        } else if response.hovered() {
+        if selected || response.hovered() {
             RAIL_ACTIVE
         } else {
             RAIL
         },
     );
-    let ink = theme::on_fill(fill);
+    let ink = theme::color(
+        ui.ctx(),
+        if selected || response.hovered() {
+            INK
+        } else {
+            RAIL_TEXT
+        },
+    );
     let focus = if response.has_focus() {
         Stroke::new(2.0_f32, theme::color(ui.ctx(), VIOLET))
     } else {
@@ -1113,6 +1126,10 @@ fn theme_preview(ui: &mut Ui) {
 
 #[cfg(windows)]
 const SETTINGS_RAIL_MIN_WIDTH: f32 = 520.0;
+#[cfg(windows)]
+const SETTINGS_RAIL_MIN_HEIGHT: f32 = 420.0;
+#[cfg(windows)]
+const SETTINGS_MIN_SIZE: Vec2 = Vec2::new(340.0, 320.0);
 
 #[cfg(windows)]
 fn settings_viewport_id() -> egui::ViewportId {
@@ -2015,17 +2032,17 @@ impl Installer {
                 #[cfg(windows)]
                 QueueAction::StopAttached => "Stop Render Bridge?",
             };
-            ui.heading(RichText::new(title).size(25.0).strong());
-            let footer_space = if action == QueueAction::Inspect { 116.0 } else { 164.0 };
-            egui::ScrollArea::vertical()
-                .id_salt("jobs-dialog-body")
-                .auto_shrink([false, true])
-                .max_height((ctx.content_rect().height() - footer_space).max(72.0))
-                .show(ui, |ui| dialog.queue.show(ui));
+            let rows = if action == QueueAction::Inspect { 1 } else { 2 };
+            utility_ui::scroll_body(ui, "jobs-dialog-body", rows, |ui| {
+                ui.heading(RichText::new(title).size(25.0).strong());
+                dialog.queue.show(ui);
+                if action != QueueAction::Inspect {
+                    caption(ui, "Stopping Render Bridge disconnects agents and can interrupt job tracking. ComfyUI and its queue keep running.");
+                }
+            });
             if action == QueueAction::Inspect {
                 return (secondary(ui, "Close", true).clicked(), false);
             }
-            caption(ui, "Stopping Render Bridge disconnects agents and can interrupt job tracking. ComfyUI and its queue keep running.");
             let (stop_label, force_label) = if in_panel {
                 ("Stop server", "Stop server anyway")
             } else {
@@ -2727,12 +2744,12 @@ impl Installer {
                 for (step, label) in STEPS {
                     let selected = step == self.step;
                     let fill = if selected {
-                        theme::color(ctx, LIME)
+                        theme::color(ctx, RAIL_ACTIVE)
                     } else {
                         Color32::TRANSPARENT
                     };
                     let foreground = if selected {
-                        theme::on_fill(fill)
+                        theme::color(ctx, INK)
                     } else {
                         theme::color(ctx, RAIL_TEXT)
                     };
@@ -4582,53 +4599,53 @@ impl Installer {
                     .inner_margin(egui::Margin::symmetric(14, 6)),
             )
             .show(ctx, |ui| {
-                monitor_header(ui, |ui| {
-                    let (close_label, hint) = if self.panel_is_tray() {
-                        ("Hide", "Hide Render Bridge to the tray")
-                    } else {
-                        ("Close", "Close Render Bridge")
-                    };
-                    if monitor_button(ui, close_label, true, RAIL)
-                        .on_hover_text(hint)
-                        .clicked()
-                    {
-                        self.hide_or_close_controls(ctx);
-                    }
-                    #[cfg(windows)]
-                    if let Some(setting) = &mut self.startup_setting
-                        && monitor_button(ui, "Settings", true, RAIL).clicked()
-                    {
-                        setting.open(ctx, self.installed.as_ref());
-                    }
-                    #[cfg(windows)]
-                    self.monitor_update_action(ui);
-                });
-                if self.workspace_tab != WorkspaceTab::Jobs {
-                    ui.label(RichText::new(APP_DESCRIPTION).color(theme::color(ctx, RAIL_TEXT)));
-                    ui.add_space(3.0);
-                }
-                let compact = ui.available_width() < COMPACT_MONITOR_WIDTH;
-                ui.horizontal_wrapped(|ui| {
-                    if compact {
-                        compact_monitor_spacing(ui);
-                    }
-                    let has_installation = self
-                        .controls
-                        .as_ref()
-                        .is_some_and(|controls| controls.data_dir.is_some());
-                    let jobs_screen = self.workspace_tab == WorkspaceTab::Jobs;
-                    for (tab, label) in WORKSPACE_TABS {
-                        let enabled = tab != WorkspaceTab::Connect || has_installation;
-                        let selected = self.workspace_tab == tab;
-                        let clicked = if jobs_screen {
-                            jobs_navigation_button(ui, label, selected, enabled).clicked()
+                centered_content(ui, 2520.0, |ui| {
+                    monitor_header(ui, |ui| {
+                        let (close_label, hint) = if self.panel_is_tray() {
+                            ("Hide", "Hide Render Bridge to the tray")
                         } else {
-                            connect_option(ui, label, selected, enabled, RAIL)
+                            ("Close", "Close Render Bridge")
                         };
-                        if clicked {
-                            self.select_workspace(ctx, tab);
+                        if monitor_button(ui, close_label, true, RAIL)
+                            .on_hover_text(hint)
+                            .clicked()
+                        {
+                            self.hide_or_close_controls(ctx);
                         }
+                        #[cfg(windows)]
+                        if let Some(setting) = &mut self.startup_setting
+                            && monitor_button(ui, "Settings", true, RAIL).clicked()
+                        {
+                            setting.open(ctx, self.installed.as_ref());
+                        }
+                        #[cfg(windows)]
+                        self.monitor_update_action(ui);
+                    });
+                    if self.workspace_tab != WorkspaceTab::Jobs
+                        && ctx.content_rect().height() >= 480.0
+                    {
+                        ui.label(
+                            RichText::new(APP_DESCRIPTION).color(theme::color(ctx, RAIL_TEXT)),
+                        );
+                        ui.add_space(3.0);
                     }
+                    let compact = ui.available_width() < COMPACT_MONITOR_WIDTH;
+                    ui.horizontal_wrapped(|ui| {
+                        if compact {
+                            compact_monitor_spacing(ui);
+                        }
+                        let has_installation = self
+                            .controls
+                            .as_ref()
+                            .is_some_and(|controls| controls.data_dir.is_some());
+                        for (tab, label) in WORKSPACE_TABS {
+                            let enabled = tab != WorkspaceTab::Connect || has_installation;
+                            let selected = self.workspace_tab == tab;
+                            if jobs_navigation_button(ui, label, selected, enabled).clicked() {
+                                self.select_workspace(ctx, tab);
+                            }
+                        }
+                    });
                 });
             });
         if self.workspace_tab == WorkspaceTab::Jobs && self.installed.is_some() {
@@ -4639,12 +4656,23 @@ impl Installer {
                         .fill(theme::color(ctx, SURFACE))
                         .inner_margin(egui::Margin::symmetric(14, 6)),
                 )
-                .show(ctx, |ui| self.jobs_footer(ui));
+                .show(ctx, |ui| {
+                    centered_content(ui, 2060.0, |ui| self.jobs_footer(ui))
+                });
         }
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::color(ctx, CREAM)).inner_margin(egui::Margin::symmetric(14, 9)))
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().id_salt(self.workspace_tab).show(ui, |ui| {
+                let max_width = match self.workspace_tab {
+                    WorkspaceTab::Connect => 1040.0,
+                    WorkspaceTab::Jobs => 2060.0,
+                    WorkspaceTab::Nodes => 2100.0,
+                    WorkspaceTab::Models | WorkspaceTab::Pipelines => 2520.0,
+                };
+                egui::ScrollArea::vertical()
+                    .id_salt(self.workspace_tab)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| centered_content(ui, max_width, |ui| {
                     ui.spacing_mut().item_spacing.y = if self.workspace_tab == WorkspaceTab::Jobs { 4.0 } else { 7.0 };
                     #[cfg(windows)]
                     if let Some(message) = &self.handoff_notice {
@@ -4714,7 +4742,7 @@ impl Installer {
                     if let Some(error) = &self.tray_error {
                         status(ui, "Tray icon unavailable", error, CAUTION);
                     }
-                });
+                }));
             });
         #[cfg(windows)]
         if let Some(setting) = &mut self.startup_setting {
@@ -4876,6 +4904,10 @@ impl Installer {
 }
 
 impl eframe::App for Installer {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
         // egui uses this limit as its initial font atlas width. The panel's
         // textures fit within 4096 pixels, even when the GPU advertises more.
@@ -5083,6 +5115,7 @@ impl Installer {
         }
         #[cfg(windows)]
         if quit::Quit::show(self, ctx) {
+            egui::CentralPanel::default().show(ctx, |_| {});
             return;
         }
         if !ctx.input(|input| input.viewport().close_requested()) {
@@ -5101,6 +5134,7 @@ impl Installer {
             return;
         }
         self.setup_titlebar(ctx);
+        document_gutters(ctx, "setup-gutters", 1100.0);
         self.rail(ctx);
         self.actions(ctx);
         egui::CentralPanel::default()
@@ -5542,6 +5576,31 @@ fn card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
         });
 }
 
+fn centered_content<R>(ui: &mut Ui, max_width: f32, show: impl FnOnce(&mut Ui) -> R) -> R {
+    let area = ui.available_rect_before_wrap();
+    let gutter = (area.width() - max_width) * 0.5;
+    if gutter <= 0.0 {
+        return show(ui);
+    }
+    let column = area.shrink2(egui::vec2(gutter, 0.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(column), show)
+        .inner
+}
+
+fn document_gutters(ctx: &egui::Context, id: &'static str, content_width: f32) {
+    let gutter = (ctx.content_rect().width() - content_width) * 0.5;
+    if gutter > 0.0 {
+        egui::Panel::left(egui::Id::new((id, "left")))
+            .exact_size(gutter)
+            .frame(Frame::NONE)
+            .show(ctx, |_| {});
+        egui::Panel::right(egui::Id::new((id, "right")))
+            .exact_size(gutter)
+            .frame(Frame::NONE)
+            .show(ctx, |_| {});
+    }
+}
+
 fn panel_modal(ctx: &egui::Context, id: &'static str) -> egui::Modal {
     egui::Modal::new(egui::Id::new(id)).frame(
         Frame::popup(&ctx.style())
@@ -5693,16 +5752,14 @@ fn connect_option(
     enabled: bool,
     background: Color32,
 ) -> bool {
-    let fill = theme::color(ui.ctx(), if selected { LIME } else { background });
+    let fill = theme::color(ui.ctx(), if selected { RAIL_ACTIVE } else { background });
+    let ink = theme::color(ui.ctx(), INK);
     ui.add_enabled(
         enabled,
-        egui::Button::selectable(
-            selected,
-            RichText::new(label).strong().color(theme::on_fill(fill)),
-        )
-        .min_size(egui::vec2(0.0, 34.0))
-        .fill(fill)
-        .corner_radius(10),
+        egui::Button::selectable(selected, RichText::new(label).strong().color(ink))
+            .min_size(egui::vec2(0.0, 34.0))
+            .fill(fill)
+            .corner_radius(10),
     )
     .clicked()
 }

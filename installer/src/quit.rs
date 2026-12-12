@@ -372,6 +372,31 @@ pub(crate) struct Quit {
 }
 
 impl Quit {
+    #[cfg(all(test, windows))]
+    pub(crate) fn review_fixture(screen: &str) -> Self {
+        let state = match screen {
+            "quit-unknown" => State::Prompt(Sample::new(Queue::Unknown)),
+            "quit-download" => State::Download { stop_now: false },
+            "quit-pausing" => State::Pausing { stop_now: false },
+            "quit-finishing" => State::Finishing {
+                deadline: Instant::now() + MAX_WAIT,
+                check: None,
+            },
+            "quit-notice" => State::LeavingNotice {
+                message: "Servers started outside Render Bridge keep running.".into(),
+                until: Instant::now() + NOTICE_DURATION,
+            },
+            "quit" => State::Prompt(Sample::new(Queue::Busy {
+                running: 1,
+                queued: 2,
+            })),
+            _ => unreachable!("Unknown quit review state"),
+        };
+        Self {
+            state,
+            ..Self::default()
+        }
+    }
     pub(crate) fn watch_window(&mut self, window: isize) -> bool {
         self.window = Some(window);
         watch_session(window, self.ending_session.clone())
@@ -723,7 +748,7 @@ impl Quit {
             State::Finishing { .. } if app.tray_panel.is_none() => {
                 let dialog = crate::panel_modal(ctx, "quit-finishing").show(ctx, |ui| {
                     ui.heading("Quitting after the queue is empty");
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         (
                             ui.button("Don't quit").clicked(),
                             ui.button("Stop jobs and quit now").clicked(),
@@ -743,13 +768,15 @@ impl Quit {
         let first = !std::mem::replace(&mut app.quit.focused, true);
         let modal = crate::panel_modal(ctx, "quit-render-bridge").show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 40.0).clamp(250.0, 460.0));
-            ui.heading(prompt.title);
-            if app.quit.timed_out {
-                ui.label("The one-hour wait ended. Render Bridge is still running.");
-            }
-            for line in details {
-                ui.label(line);
-            }
+            crate::utility_ui::scroll_body(ui, "quit-dialog-body", 2, |ui| {
+                ui.heading(prompt.title);
+                if app.quit.timed_out {
+                    ui.label("The one-hour wait ended. Render Bridge is still running.");
+                }
+                for line in details {
+                    crate::caption(ui, &line);
+                }
+            });
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 let mut answer = None;

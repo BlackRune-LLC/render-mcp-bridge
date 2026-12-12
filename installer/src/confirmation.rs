@@ -36,6 +36,111 @@ struct Pending {
     requested_focus: bool,
 }
 
+fn prompt_details(ui: &mut egui::Ui, prompt: &Prompt, who: &str) {
+    ui.heading(prompt.title);
+    crate::caption(ui, &format!("Asked by {who}, through the agent connection"));
+    egui::Frame::group(ui.style())
+        .fill(crate::theme::color(ui.ctx(), crate::SURFACE))
+        .show(ui, |ui| {
+            for (label, value) in &prompt.facts {
+                ui.label(egui::RichText::new(label).strong());
+                ui.label(value);
+                ui.add_space(5.0);
+            }
+        });
+    if let Some(warning) = prompt.warning {
+        ui.colored_label(crate::theme::color(ui.ctx(), crate::CAUTION), warning);
+    }
+}
+
+fn prompt_actions(
+    ui: &mut egui::Ui,
+    prompt: &Prompt,
+    first_frame: bool,
+    countdown: u64,
+) -> (bool, bool) {
+    let answer = ui
+        .horizontal_wrapped(|ui| {
+            let deny = crate::secondary(ui, "Don't allow", true);
+            if first_frame {
+                deny.request_focus();
+            }
+            (
+                deny.clicked(),
+                crate::secondary(ui, prompt.button, !first_frame).clicked(),
+            )
+        })
+        .inner;
+    ui.label(
+        egui::RichText::new(format!(
+            "Nothing happens until you answer. No answer means no. {}:{:02}",
+            countdown / 60,
+            countdown % 60
+        ))
+        .small()
+        .weak(),
+    );
+    answer
+}
+
+fn prompt_window(
+    ctx: &egui::Context,
+    prompt: &Prompt,
+    who: &str,
+    first_frame: bool,
+    countdown: u64,
+) -> (bool, bool) {
+    if crate::utility_ui::room_for_centered_dialog(ctx) {
+        egui::CentralPanel::default().show(ctx, |_| {});
+        return crate::panel_modal(ctx, "agent-confirmation")
+            .show(ctx, |ui| {
+                ui.set_width(600.0);
+                crate::utility_ui::scroll_body(ui, "agent-confirmation-details", 2, |ui| {
+                    prompt_details(ui, prompt, who);
+                });
+                prompt_actions(ui, prompt, first_frame, countdown)
+            })
+            .inner;
+    }
+    let answer = egui::Panel::bottom("agent-confirmation-actions")
+        .frame(
+            egui::Frame::new()
+                .fill(crate::theme::color(ctx, crate::SURFACE))
+                .inner_margin(egui::Margin::same(10)),
+        )
+        .show(ctx, |ui| prompt_actions(ui, prompt, first_frame, countdown))
+        .inner;
+    egui::CentralPanel::default().show(ctx, |ui| {
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        egui::ScrollArea::vertical().show(ui, |ui| prompt_details(ui, prompt, who));
+    });
+    answer
+}
+
+#[cfg(all(test, windows))]
+pub(crate) fn review_fixture(ctx: &egui::Context) {
+    let prompt = Prompt {
+        title: "Download model?",
+        button: "Allow download",
+        facts: vec![
+            ("Model".into(), "Example image model".into()),
+            ("Download size".into(), "2.4 GB".into()),
+            (
+                "Destination".into(),
+                "The model library on the render computer".into(),
+            ),
+            ("Source".into(), "Example model catalog".into()),
+            (
+                "Requested use".into(),
+                "Make the model available for later workflows.".into(),
+            ),
+        ],
+        warning: Some("This download uses disk space on the render computer."),
+        run: Box::new(|_, _| Err("Review fixture".into())),
+    };
+    prompt_window(ctx, &prompt, "Example agent", false, 299);
+}
+
 impl Pending {
     fn reject(self, reason: String) {
         self.cancelled.store(true, Ordering::Relaxed);
@@ -278,48 +383,17 @@ impl Queue {
                 .with_active(true),
             |viewport_ui, class| {
                 let ctx = viewport_ui.ctx();
-                let contents = |ui: &mut egui::Ui| {
-                    ui.heading(prompt.title);
-                    ui.label(format!("Asked by {who}, through the agent connection"));
-                    egui::Frame::group(ui.style()).show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .max_height((ui.available_height() - 115.0).max(65.0))
-                            .show(ui, |ui| {
-                                for (label, value) in &prompt.facts {
-                                    ui.label(egui::RichText::new(label).strong());
-                                    ui.label(value);
-                                    ui.add_space(5.0);
-                                }
-                            });
-                    });
-                    if let Some(warning) = prompt.warning {
-                        ui.colored_label(crate::theme::color(ctx, crate::CAUTION), warning);
-                    }
-                    let (deny, allow) = ui
-                        .horizontal(|ui| {
-                            let deny = ui.button("Don't allow");
-                            if first_frame {
-                                deny.request_focus();
-                            }
-                            (
-                                deny.clicked(),
-                                ui.add_enabled(!first_frame, egui::Button::new(prompt.button))
-                                    .clicked(),
-                            )
-                        })
-                        .inner;
-                    ui.small(format!(
-                        "Nothing happens until you answer. No answer means no. {}:{:02}",
-                        countdown / 60,
-                        countdown % 60
-                    ));
-                    (deny, allow)
-                };
                 let (deny, allow, close) = if class == egui::ViewportClass::EmbeddedWindow {
-                    let dialog = crate::panel_modal(ctx, "agent-confirmation").show(ctx, contents);
+                    let dialog = crate::panel_modal(ctx, "agent-confirmation").show(ctx, |ui| {
+                        ui.set_width((ctx.content_rect().width() - 48.0).clamp(120.0, 460.0));
+                        crate::utility_ui::scroll_body(ui, "agent-confirmation-details", 2, |ui| {
+                            prompt_details(ui, prompt, who);
+                        });
+                        prompt_actions(ui, prompt, first_frame, countdown)
+                    });
                     (dialog.inner.0, dialog.inner.1, dialog.should_close())
                 } else {
-                    let (deny, allow) = egui::CentralPanel::default().show(ctx, contents).inner;
+                    let (deny, allow) = prompt_window(ctx, prompt, who, first_frame, countdown);
                     (
                         deny,
                         allow,

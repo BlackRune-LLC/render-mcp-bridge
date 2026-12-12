@@ -29,6 +29,29 @@ pub struct UpdateDialog {
 }
 
 impl UpdateDialog {
+    #[cfg(test)]
+    pub(crate) fn review_fixture(screen: &str) -> Self {
+        let result = match screen {
+            "update" => Some(Ok(Some(Release::review_fixture()))),
+            "update-current" => Some(Ok(None)),
+            "update-error" => Some(Err(
+                "The release service did not answer. Check the connection and try again.".into(),
+            )),
+            "update-checking" | "update-downloading" | "update-cancelling" => None,
+            _ => unreachable!("Unknown update review state"),
+        };
+        Self {
+            open: true,
+            result,
+            cancel_download: match screen {
+                "update-downloading" => Some(Arc::new(AtomicBool::new(false))),
+                "update-cancelling" => Some(Arc::new(AtomicBool::new(true))),
+                _ => None,
+            },
+            ..Self::default()
+        }
+    }
+
     pub fn check(&mut self, ctx: &egui::Context) {
         if self.open {
             return;
@@ -132,7 +155,8 @@ impl UpdateDialog {
         let cancelling = self.cancelling();
         let response = panel_modal(ctx, "render-bridge-update").show(ctx, |ui| {
             let viewport = ctx.content_rect();
-            ui.set_width((viewport.width() - 48.0).clamp(120.0, 394.0));
+            let cap = if utility_ui::room_for_centered_dialog(ctx) { 530.0 } else { 394.0 };
+            ui.set_width((viewport.width() - 48.0).clamp(120.0, cap));
             let detail = if cancelling {
                 "Cancelling the download".to_owned()
             } else if downloading {
@@ -148,8 +172,8 @@ impl UpdateDialog {
                     None => "Check for the latest release".to_owned(),
                 }
             };
-            utility_ui::heading(ui, UtilityIcon::Download, "Render Bridge Update", Some(&detail));
-            utility_ui::scroll_body(ui, "update-dialog-body", |ui| {
+            utility_ui::scroll_body(ui, "update-dialog-body", 2, |ui| {
+                    utility_ui::heading(ui, UtilityIcon::Download, "Render Bridge Update", Some(&detail));
                     caption(ui, concat!("Installed version ", env!("CARGO_PKG_VERSION")));
                     if cancelling {
                         activity(ui, "Waiting for the transfer to stop…");
@@ -262,8 +286,8 @@ impl Completion {
         panel_modal(ctx, "render-bridge-update-complete")
             .show(ctx, |ui| {
                 ui.set_width((ctx.content_rect().width() - 48.0).clamp(120.0, 394.0));
-                utility_ui::heading(ui, UtilityIcon::Download, "Updated", None);
-                utility_ui::scroll_body(ui, "update-completion-body", |ui| {
+                utility_ui::scroll_body(ui, "update-completion-body", 1, |ui| {
+                    utility_ui::heading(ui, UtilityIcon::Download, "Updated", None);
                     caption(ui, "✓ Settings, token and pipelines kept");
                     if self.start_entry {
                         caption(ui, "✓ One Start menu entry");
@@ -406,6 +430,10 @@ impl ApplyWindow {
 }
 
 impl eframe::App for ApplyWindow {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         while let Some(worker) = &self.worker {
             match worker.try_recv() {
@@ -459,7 +487,12 @@ impl eframe::App for ApplyWindow {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        let ctx = ui.ctx();
+        self.contents(ui.ctx());
+    }
+}
+
+impl ApplyWindow {
+    fn contents(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("update-banner")
             .show_separator_line(false)
             .frame(
@@ -479,27 +512,25 @@ impl eframe::App for ApplyWindow {
                 });
             });
         let cancelling = self.cancel.load(Ordering::Relaxed);
+        if utility_ui::room_for_centered_dialog(ctx) {
+            egui::CentralPanel::default().show(ctx, |_| {});
+            panel_modal(ctx, "update-apply-dialog").show(ctx, |ui| {
+                ui.set_width(560.0);
+                utility_ui::scroll_body(ui, "update-apply-details", 1, |ui| {
+                    self.apply_details(ui, cancelling);
+                });
+                utility_ui::footer(ui);
+                self.apply_actions(ui, cancelling);
+            });
+            return;
+        }
         egui::TopBottomPanel::bottom("update-apply-actions")
             .frame(
                 egui::Frame::new()
                     .fill(theme::color(ctx, crate::SURFACE))
                     .inner_margin(egui::Margin::symmetric(16, 8)),
             )
-            .show(ctx, |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if self.error.is_some() || self.finished {
-                        if self.target.is_some() {
-                            if secondary(ui, "Open Render Bridge", true).clicked() {
-                                self.reopen(ctx);
-                            }
-                        } else if secondary(ui, "Close", true).clicked() {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    } else if secondary(ui, "Cancel", !cancelling).clicked() {
-                        self.cancel.store(true, Ordering::Relaxed);
-                    }
-                });
-            });
+            .show(ctx, |ui| self.apply_actions(ui, cancelling));
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -507,29 +538,64 @@ impl eframe::App for ApplyWindow {
                     .inner_margin(egui::Margin::symmetric(20, 12)),
             )
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    utility_ui::heading(ui, UtilityIcon::Download, "Updating Render Bridge", None);
-                    if let Some(error) = &self.error {
-                        status(ui, "Update could not finish", error, CAUTION);
-                    }
-                    for warning in &self.warnings {
-                        status(ui, "Check after the update", warning, CAUTION);
-                    }
-                    if self.error.is_none() && !self.finished {
-                        crate::card(ui, |ui| {
-                            activity(
-                                ui,
-                                if cancelling {
-                                    "Cancelling the update…"
-                                } else {
-                                    &self.progress
-                                },
-                            );
-                        });
-                    }
-                });
+                egui::ScrollArea::vertical().show(ui, |ui| self.apply_details(ui, cancelling));
             });
     }
+
+    fn apply_actions(&mut self, ui: &mut egui::Ui, cancelling: bool) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if self.error.is_some() || self.finished {
+                if self.target.is_some() {
+                    if secondary(ui, "Open Render Bridge", true).clicked() {
+                        self.reopen(ui.ctx());
+                    }
+                } else if secondary(ui, "Close", true).clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            } else if secondary(ui, "Cancel", !cancelling).clicked() {
+                self.cancel.store(true, Ordering::Relaxed);
+            }
+        });
+    }
+
+    fn apply_details(&self, ui: &mut egui::Ui, cancelling: bool) {
+        if ui.ctx().content_rect().height() < 300.0 && ui.available_width() < 380.0 {
+            theme::heading(ui, "Updating Render Bridge", 22.0);
+        } else {
+            utility_ui::heading(ui, UtilityIcon::Download, "Updating Render Bridge", None);
+        }
+        if let Some(error) = &self.error {
+            status(ui, "Update could not finish", error, CAUTION);
+        }
+        for warning in &self.warnings {
+            status(ui, "Check after the update", warning, CAUTION);
+        }
+        if self.error.is_none() && !self.finished {
+            crate::card(ui, |ui| {
+                let message = if cancelling {
+                    "Cancelling the update…"
+                } else {
+                    &self.progress
+                };
+                activity(ui, message);
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn review_apply(ctx: &egui::Context) {
+    ApplyWindow {
+        worker: None,
+        target: None,
+        progress: "Preparing the Render Bridge runtime…".into(),
+        error: None,
+        warnings: Vec::new(),
+        finished: false,
+        reopened: false,
+        cancel: Arc::new(AtomicBool::new(false)),
+    }
+    .contents(ctx);
 }
 
 pub fn apply(request: Result<UpdateRequest, String>) -> eframe::Result {
@@ -539,12 +605,14 @@ pub fn apply(request: Result<UpdateRequest, String>) -> eframe::Result {
             viewport: egui::ViewportBuilder::default()
                 .with_icon(crate::icons::window_icon())
                 .with_inner_size(egui::vec2(500.0, 270.0))
-                .with_min_inner_size(egui::vec2(340.0, 210.0)),
+                .with_min_inner_size(APPLY_MIN_SIZE),
             ..Default::default()
         },
         Box::new(move |creation| Ok(Box::new(ApplyWindow::new(&creation.egui_ctx, request)))),
     )
 }
+
+pub(crate) const APPLY_MIN_SIZE: egui::Vec2 = egui::Vec2::new(340.0, 260.0);
 
 #[cfg(test)]
 mod tests {

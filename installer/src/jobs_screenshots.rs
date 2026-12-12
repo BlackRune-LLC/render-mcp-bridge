@@ -28,15 +28,19 @@ fn jobs_fixture(ctx: &egui::Context, data_dir: PathBuf, state: &str) -> Installe
 }
 
 struct Capture {
-    installer: Installer,
+    draw: Box<dyn FnMut(&mut Ui)>,
     output: PathBuf,
-    frames: usize,
+    capture_after: Option<Instant>,
 }
 
 impl eframe::App for Capture {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        (self.draw)(ui);
         let ctx = ui.ctx();
-        self.installer.controls_screen(ctx);
         if let Some(screenshot) = ctx.input(|input| {
             input.events.iter().find_map(|event| match event {
                 egui::Event::Screenshot { image, .. } => Some(image.clone()),
@@ -55,8 +59,11 @@ impl eframe::App for Capture {
             return;
         }
 
-        self.frames += 1;
-        if self.frames == 3 {
+        if self
+            .capture_after
+            .is_some_and(|after| Instant::now() >= after)
+        {
+            self.capture_after = None;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
         }
         ctx.request_repaint();
@@ -101,10 +108,203 @@ fn capture_jobs_client_area() {
         "Render Bridge Jobs fixture",
         options,
         Box::new(move |creation| {
+            let mut installer = jobs_fixture(&creation.egui_ctx, data_dir, &state);
             Ok(Box::new(Capture {
-                installer: jobs_fixture(&creation.egui_ctx, data_dir, &state),
+                draw: Box::new(move |ui| installer.controls_screen(ui.ctx())),
                 output,
-                frames: 0,
+                capture_after: Some(Instant::now() + Duration::from_millis(250)),
+            }))
+        }),
+    )
+    .unwrap();
+}
+
+fn draw_screen(
+    screen: &str,
+    preference: egui::ThemePreference,
+    ctx: &egui::Context,
+    data_dir: PathBuf,
+) -> Box<dyn FnMut(&mut Ui)> {
+    let state = match screen {
+        "jobs-compact" => "running",
+        "jobs-large" => "running-wide",
+        "jobs-error" => "error",
+        _ => "empty",
+    };
+    let mut app = jobs_fixture(ctx, data_dir.clone(), state);
+    app.appearance = preference;
+    let installed = app.installed.as_mut().unwrap();
+    installed.mcp_url = "http://127.0.0.1:8189/mcp".into();
+    let render: fn(&mut Installer, &mut Ui) = match screen {
+        "jobs-compact" | "jobs-large" | "jobs-empty" | "jobs-error" => {
+            |app: &mut Installer, ui: &mut Ui| app.controls_screen(ui.ctx())
+        }
+        "jobs-details" | "jobs-stop" => {
+            app.queue_dialog = Some(QueueDialog {
+                queue: QueueView::screenshot_fixture("running"),
+                action: if screen == "jobs-stop" {
+                    QueueAction::StopBridge
+                } else {
+                    QueueAction::Inspect
+                },
+                attached: None,
+            });
+            |app: &mut Installer, ui: &mut Ui| app.desktop_ui(ui)
+        }
+        "models" | "models-empty" | "pipelines" | "nodes" | "nodes-empty" | "connect"
+        | "connect-error" => {
+            app.workspace_tab = match screen {
+                "models" => {
+                    let backend = "http://127.0.0.1:8188";
+                    app.model_manager = model_ui::ModelManager::review_fixture(backend, &data_dir);
+                    app.controls.as_mut().unwrap().backend_url = Some(backend.into());
+                    WorkspaceTab::Models
+                }
+                "models-empty" => WorkspaceTab::Models,
+                "pipelines" => WorkspaceTab::Pipelines,
+                "nodes" => {
+                    let backend = "http://127.0.0.1:8188";
+                    app.nodes = node_view::NodePanel::review_fixture(backend);
+                    app.controls.as_mut().unwrap().backend_url = Some(backend.into());
+                    WorkspaceTab::Nodes
+                }
+                "nodes-empty" => WorkspaceTab::Nodes,
+                "connect-error" => {
+                    app.installed = None;
+                    WorkspaceTab::Connect
+                }
+                _ => WorkspaceTab::Connect,
+            };
+            |app: &mut Installer, ui: &mut Ui| app.controls_screen(ui.ctx())
+        }
+        "quit" | "quit-unknown" | "quit-download" | "quit-pausing" | "quit-finishing"
+        | "quit-notice" => {
+            app.quit = quit::Quit::review_fixture(screen);
+            |app: &mut Installer, ui: &mut Ui| app.desktop_ui(ui)
+        }
+        "first-run" | "setup-python" | "setup-comfy" | "setup-models" | "setup-install"
+        | "setup-connect" => {
+            app.controls = None;
+            app.installed = None;
+            app.installation_dir = Some(PathBuf::from(r"C:\Apps\Render Bridge fixture"));
+            app.settings.comfy_root = r"C:\Apps\ComfyUI fixture".into();
+            app.step = match screen {
+                "setup-comfy" => Step::Comfy,
+                "setup-models" => Step::Models,
+                "setup-install" => Step::Install,
+                "setup-connect" => Step::Connect,
+                _ => Step::Prerequisites,
+            };
+            app.python_install_offer = screen == "setup-python";
+            app.python = Some(PythonReadiness::Ready {
+                executable: PathBuf::from(r"C:\Apps\Python\python.exe"),
+                version: "3.13.0".into(),
+            });
+            |app: &mut Installer, ui: &mut Ui| app.desktop_ui(ui)
+        }
+        "workflow-add" | "workflow-test" => {
+            let test = screen == "workflow-test";
+            let mut panel = workflow_ui::WorkflowPanel::default();
+            return Box::new(move |ui| {
+                egui::CentralPanel::default().show(ui.ctx(), |ui| panel.review_dialog(ui, test));
+            });
+        }
+        "first-render" => |app: &mut Installer, ui: &mut Ui| {
+            egui::CentralPanel::default().show(ui.ctx(), |ui| {
+                app.first_render
+                    .show_current(ui, app.installed.as_ref().unwrap(), true);
+            });
+        },
+        "settings" => {
+            return Box::new(move |ui| {
+                app.startup_setting.as_mut().unwrap().window_contents(
+                    ui.ctx(),
+                    &mut app.appearance,
+                    Some(&data_dir),
+                    app.installed.as_ref(),
+                );
+            });
+        }
+        "confirm" => return Box::new(|ui| confirmation::review_fixture(ui.ctx())),
+        "uninstall" | "uninstall-error" | "uninstall-removing" | "uninstall-done" => {
+            let mut dialog = uninstall_ui::UninstallDialog::review_fixture(screen);
+            return Box::new(move |ui| {
+                egui::CentralPanel::default().show(ui.ctx(), |_| {});
+                dialog.show(ui.ctx());
+            });
+        }
+        "update" | "update-error" | "update-current" | "update-checking" | "update-downloading"
+        | "update-cancelling" => {
+            app.update = update_ui::UpdateDialog::review_fixture(screen);
+            |app: &mut Installer, ui: &mut Ui| app.controls_screen(ui.ctx())
+        }
+        "update-apply" => return Box::new(|ui| update_ui::review_apply(ui.ctx())),
+        "update-complete" => {
+            app.update_completion = Some(update_ui::Completion {
+                start_entry: true,
+                monitor_removed: true,
+                download_removed: true,
+                cleanup_warning: None,
+            });
+            |app: &mut Installer, ui: &mut Ui| app.desktop_ui(ui)
+        }
+        _ => panic!("unknown screen: {screen}"),
+    };
+    Box::new(move |ui| render(&mut app, ui))
+}
+
+#[path = "responsive_review.rs"]
+mod responsive_review;
+
+#[test]
+#[ignore = "launch through tools/capture-screens.ps1 on a private Windows desktop"]
+fn capture_screen_client_area() {
+    let output = PathBuf::from(std::env::var_os("RENDER_BRIDGE_SCREEN_CAPTURE").unwrap());
+    let (mode, screen) = output
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split_once('-')
+        .unwrap();
+    let preference = match mode {
+        "dark" => egui::ThemePreference::Dark,
+        "light" => egui::ThemePreference::Light,
+        _ => panic!("choose dark or light"),
+    };
+    let size = match screen {
+        "settings" => settings_window_size(None),
+        "confirm" => egui::vec2(520.0, 410.0),
+        "first-run" => egui::vec2(920.0, 740.0),
+        "first-render" => egui::vec2(520.0, 240.0),
+        "nodes" => egui::vec2(1000.0, 740.0),
+        "update-apply" => egui::vec2(500.0, 270.0),
+        "quit" | "update" | "update-complete" => egui::vec2(520.0, 410.0),
+        _ => egui::vec2(1000.0, 680.0),
+    };
+    let screen = screen.to_owned();
+    let directory = tempfile::tempdir().unwrap();
+    let data_dir = directory.path().to_path_buf();
+    theme::save(Some(&data_dir), preference).unwrap();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size(size)
+            .with_active(false),
+        event_loop_builder: Some(Box::new(|builder| {
+            builder.with_any_thread(true);
+        })),
+        vsync: false,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Render Bridge screen fixture",
+        options,
+        Box::new(move |creation| {
+            let draw = draw_screen(&screen, preference, &creation.egui_ctx, data_dir);
+            Ok(Box::new(Capture {
+                draw,
+                output,
+                capture_after: Some(Instant::now() + Duration::from_millis(250)),
             }))
         }),
     )

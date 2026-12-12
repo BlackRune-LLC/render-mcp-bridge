@@ -124,11 +124,16 @@ impl QueueView {
             pending_ids: Vec::new(),
         };
         let snapshot = match state {
-            "running" => {
+            "running" | "running-wide" => {
                 queue.running = 1;
-                queue.queued = 2;
                 queue.running_ids.push("14b2c827-a".into());
                 queue.pending_ids = vec!["7f62a19c-b".into(), "329d5a11-c".into()];
+                if state == "running-wide" {
+                    queue.pending_ids.extend(
+                        (3..=jobs::PANEL_PENDING_JOBS).map(|index| format!("a92d{index:04}-q")),
+                    );
+                }
+                queue.queued = queue.pending_ids.len();
                 view.progress = Some(Observer::screenshot_fixture(&queue.running_ids[0]));
                 Ok(queue)
             }
@@ -193,7 +198,7 @@ impl QueueView {
                     };
                     snapshot.checking = true;
                     drop(snapshot);
-                    let result = jobs::check(&url);
+                    let result = jobs::check_for_panel(&url);
                     let changed = state
                         .lock()
                         .is_ok_and(|mut state| state.finish(result, explicit));
@@ -350,18 +355,30 @@ impl QueueView {
         // Jobs uses the same queue and controls as the compact panel when resized.
         // The confirmation dialog always uses the compact summary by itself.
         if dashboard && !queue.is_idle() && ui.available_width() >= 720.0 {
-            ui.columns(2, |columns| {
-                self.queue_summary(&mut columns[0], queue, true);
-                self.show_cancel_status(&mut columns[0]);
-                queue_frame(&mut columns[1], 12, |ui| {
-                    theme::heading(ui, "Queued jobs", 19.0);
-                    if queue.queued == 0 {
-                        caption(ui, "No jobs waiting.");
-                    } else if queue.pending_ids.is_empty() {
-                        caption(ui, "Job details are unavailable.");
-                    } else {
-                        self.queued_jobs(ui, queue);
-                    }
+            let available = ui.available_width();
+            ui.horizontal_top(|ui| {
+                let gap = ui.spacing().item_spacing.x;
+                let summary = ((available - gap) * 0.5).min(610.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(summary, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(summary);
+                        self.queue_summary(ui, queue, true);
+                        self.show_cancel_status(ui);
+                    },
+                );
+                ui.vertical(|ui| {
+                    queue_frame(ui, 12, |ui| {
+                        theme::heading(ui, "Queued jobs", 19.0);
+                        if queue.queued == 0 {
+                            caption(ui, "No jobs waiting.");
+                        } else if queue.pending_ids.is_empty() {
+                            caption(ui, "Job details are unavailable.");
+                        } else {
+                            self.queued_jobs(ui, queue);
+                        }
+                    });
                 });
             });
             return;
@@ -415,23 +432,31 @@ impl QueueView {
     }
 
     fn queued_jobs(&self, ui: &mut Ui, queue: &QueueStatus) {
-        for id in &queue.pending_ids {
-            queue_frame(ui, 3, |ui| {
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        queue_tag(ui, "Queued", VIOLET);
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            queue_glyph(ui, QueueGlyph::Layers, VIOLET, 18.0);
-                            let short: String = id.chars().take(10).collect();
-                            let title = theme::strong(format!("Job {short}"), 13.0);
-                            ui.add(egui::Label::new(title).truncate()).on_hover_text(id);
-                        });
-                    });
+        let roomy = ui.available_width() >= 700.0 && ui.clip_rect().height() >= 560.0;
+        let limit = if roomy {
+            jobs::PANEL_PENDING_JOBS
+        } else {
+            jobs::COMPACT_PENDING_JOBS
+        };
+        let displayed = &queue.pending_ids[..queue.pending_ids.len().min(limit)];
+        let columns = ((ui.available_width() / 360.0) as usize)
+            .clamp(1, 3)
+            .min(displayed.len().max(1));
+        if columns == 1 {
+            for id in displayed {
+                queued_job(ui, id, roomy);
+            }
+        } else {
+            for row in displayed.chunks(columns) {
+                ui.columns(columns, |cells| {
+                    for (id, cell) in row.iter().zip(cells) {
+                        queued_job(cell, id, roomy);
+                    }
                 });
-            });
+            }
         }
-        let unlisted = queue.queued.saturating_sub(queue.pending_ids.len());
-        if unlisted > 0 && !queue.pending_ids.is_empty() {
+        let unlisted = queue.queued.saturating_sub(displayed.len());
+        if unlisted > 0 && !displayed.is_empty() {
             caption(ui, &format!("{unlisted} more queued"));
         }
     }
@@ -634,6 +659,28 @@ fn identified_running_job(queue: &QueueStatus) -> Option<&str> {
 
 fn short_job_id(id: &str) -> Option<&str> {
     jobs::valid_prompt_id(id).then(|| &id[..id.len().min(10)])
+}
+
+fn queued_job(ui: &mut Ui, id: &str, roomy: bool) {
+    queue_frame(ui, if roomy { 12 } else { 3 }, |ui| {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                queue_tag(ui, "Queued", VIOLET);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    queue_glyph(
+                        ui,
+                        QueueGlyph::Layers,
+                        VIOLET,
+                        if roomy { 26.0 } else { 18.0 },
+                    );
+                    let short: String = id.chars().take(10).collect();
+                    let title =
+                        theme::strong(format!("Job {short}"), if roomy { 17.0 } else { 13.0 });
+                    ui.add(egui::Label::new(title).truncate()).on_hover_text(id);
+                });
+            });
+        });
+    });
 }
 
 fn queue_frame(ui: &mut Ui, margin: i8, content: impl FnOnce(&mut Ui)) {

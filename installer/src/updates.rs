@@ -26,6 +26,19 @@ pub struct Release {
 }
 
 impl Release {
+    #[cfg(all(test, windows))]
+    pub(crate) fn review_fixture() -> Self {
+        Self {
+            version: "0.5.0".into(),
+            url: RELEASES_URL.into(),
+            installer: ReleaseAsset {
+                url: String::new(),
+                size: 0,
+                sha256: [0; 32],
+            },
+        }
+    }
+
     pub fn is_installed_version(&self) -> bool {
         self.version == INSTALLED_VERSION
     }

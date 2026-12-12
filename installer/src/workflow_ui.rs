@@ -91,6 +91,17 @@ impl WorkflowPanel {
         }
     }
 
+    #[cfg(all(test, windows))]
+    pub(crate) fn review_dialog(&mut self, ui: &mut Ui, test: bool) {
+        if test {
+            self.confirm_run = true;
+            self.review(ui, None);
+        } else {
+            self.begin_add();
+            self.show_add_pipeline(ui);
+        }
+    }
+
     pub fn offer_model(&mut self, backend: String, category: String, name: String) {
         self.model = Some(ModelSelection {
             backend,
@@ -319,6 +330,7 @@ impl WorkflowPanel {
         let mut close = false;
         let mut create = false;
         let modal = crate::panel_modal(ui.ctx(), "workflow-add").show(ui.ctx(), |ui| {
+            ui.set_max_width((ui.ctx().content_rect().width() - 48.0).clamp(120.0, 460.0));
             ui.heading("Add pipeline");
             if add.graph.is_none() {
                 caption(ui, "Start with a ComfyUI workflow exported in API Format, or duplicate the current graph.");
@@ -876,6 +888,7 @@ impl WorkflowPanel {
         }
         if self.confirm_run {
             let response = crate::panel_modal(ui.ctx(), "workflow-confirm-test").show(ui.ctx(), |ui| {
+                ui.set_max_width((ui.ctx().content_rect().width() - 48.0).clamp(120.0, 460.0));
                 ui.heading("Queue a workflow test?");
                 caption(ui, "The selected local build will run this graph and can write new outputs. Tests require built-in local nodes. Only run a workflow you trust.");
                 if let Some(backend) = &self.backend {

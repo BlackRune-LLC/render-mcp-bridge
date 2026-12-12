@@ -73,6 +73,32 @@ pub struct ModelManager {
 }
 
 impl ModelManager {
+    #[cfg(all(test, windows))]
+    pub(crate) fn review_fixture(backend: &str, data_dir: &Path) -> Self {
+        let mut library = Library::default();
+        for (category, family) in [
+            ("diffusion_models", "image"),
+            ("loras", "motion"),
+            ("vae", "vae"),
+        ] {
+            library.files.insert(
+                category.into(),
+                (1..=18)
+                    .map(|index| format!("example-{family}-{index:02}.safetensors"))
+                    .collect(),
+            );
+        }
+        Self {
+            connection: Some(Connection {
+                url: backend.into(),
+                default_root: PathBuf::new(),
+                data_dir: Some(data_dir.into()),
+            }),
+            library: Some(library),
+            ..Self::default()
+        }
+    }
+
     #[cfg(windows)]
     pub(crate) fn quit_progress(&self) -> (String, u64, u64) {
         if let Some(transfer) = &self.transfer {
@@ -787,16 +813,37 @@ impl ModelManager {
             } else {
                 viewport * 0.55
             };
-            let list_height = preferred.clamp(128.0, 520.0);
+            let list_height = if viewport >= 760.0 {
+                (ui.clip_rect().bottom() - ui.next_widget_position().y - 12.0).max(128.0)
+            } else {
+                preferred.clamp(128.0, 520.0)
+            };
+            let columns = (ui.available_width() / 440.0) as usize;
+            let columns = columns.clamp(1, 3).min(raw_files.len());
             egui::ScrollArea::vertical()
                 .id_salt("workspace-model-files")
                 .max_height(list_height)
                 .min_scrolled_height(128.0)
-                .show_rows(ui, FILE_ROW_HEIGHT, raw_files.len(), |ui, rows| {
-                    for index in rows {
-                        self.workspace_item_row(ui, &raw_files[index]);
-                    }
-                });
+                .show_rows(
+                    ui,
+                    FILE_ROW_HEIGHT,
+                    raw_files.len().div_ceil(columns),
+                    |ui, rows| {
+                        for row in rows {
+                            let first = row * columns;
+                            if columns == 1 {
+                                self.workspace_item_row(ui, &raw_files[first]);
+                            } else {
+                                let end = (first + columns).min(raw_files.len());
+                                ui.columns(columns, |cells| {
+                                    for (item, cell) in raw_files[first..end].iter().zip(cells) {
+                                        self.workspace_item_row(cell, item);
+                                    }
+                                });
+                            }
+                        }
+                    },
+                );
         }
     }
 
