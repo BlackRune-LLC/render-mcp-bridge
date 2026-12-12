@@ -27,7 +27,7 @@ Each comparison shows Jobs, Models, Pipelines, Connect, and Settings with the sa
 - Pipelines gives the graph more height and width while keeping the inspector readable.
 - Connect, Settings, and setup center their content and limit line length. Each native window scales independently. A compact Settings or confirmation window keeps its own scale while the main workspace is maximized.
 
-The existing Ctrl+Plus and Ctrl+Minus shortcuts adjust the UI scale within the space available. Ctrl+0 resumes automatic scaling.
+The existing Ctrl+Plus and Ctrl+Minus shortcuts adjust scale in the focused window. Ctrl+0 resumes automatic scaling in that window.
 
 ## Findings and fixes
 

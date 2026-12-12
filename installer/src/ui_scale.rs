@@ -15,7 +15,6 @@ pub(crate) fn install(ctx: &egui::Context, minimum: Vec2) {
 
 pub(crate) struct WindowScale {
     root_minimum: Vec2,
-    keyboard_scale: Option<f32>,
     windows: egui::ViewportIdMap<WindowInput>,
     output_ratio: f32,
     #[cfg(test)]
@@ -28,6 +27,8 @@ struct WindowInput {
     system_scale: f32,
     backend_scale: f32,
     pixels_per_point: f32,
+    keyboard_scale: Option<f32>,
+    max_manual_scale: f32,
     pointer_pixels: Option<Vec2>,
 }
 
@@ -35,7 +36,6 @@ impl WindowScale {
     pub(crate) fn new(root_minimum: Vec2) -> Self {
         Self {
             root_minimum,
-            keyboard_scale: None,
             windows: Default::default(),
             output_ratio: 1.0,
             #[cfg(test)]
@@ -72,22 +72,19 @@ impl Plugin for WindowScale {
             .map_or(Vec2::ZERO, |rect| rect.size());
         window.system_scale = system_scale;
         window.backend_scale = backend_scale;
-        let scale = match self.keyboard_scale {
-            None => auto_pixels_per_point(client_pixels, system_scale),
-            Some(factor) => {
-                // The two child windows are Settings and agent confirmation.
-                let minimum = if input.viewport_id == ViewportId::ROOT {
-                    self.root_minimum
-                } else {
-                    Vec2::new(340.0, 330.0)
-                };
-                let upper = (client_pixels / minimum)
-                    .min_elem()
-                    .min(MAX_PIXELS_PER_POINT)
-                    .max(system_scale);
-                (factor * system_scale).clamp(system_scale, upper)
-            }
+        // The two child windows are Settings and agent confirmation.
+        let minimum = if input.viewport_id == ViewportId::ROOT {
+            self.root_minimum
+        } else {
+            Vec2::new(340.0, 330.0)
         };
+        window.max_manual_scale = (client_pixels / minimum)
+            .min_elem()
+            .clamp(system_scale, MAX_PIXELS_PER_POINT.max(system_scale));
+        let scale = window.keyboard_scale.map_or_else(
+            || auto_pixels_per_point(client_pixels, system_scale),
+            |factor| (factor * system_scale).min(window.max_manual_scale),
+        );
         let ratio = backend_scale / scale;
 
         // The shared Context uses the current viewport's input density for drawing and
@@ -134,28 +131,35 @@ impl Plugin for WindowScale {
         use egui::gui_zoom::kb_shortcuts::*;
 
         let ctx = ui.ctx();
-        let Some(window) = self.windows.get(&ctx.viewport_id()) else {
+        let Some(window) = self.windows.get_mut(&ctx.viewport_id()) else {
             self.output_ratio = 1.0;
             return;
         };
         self.output_ratio = window.pixels_per_point / window.backend_scale;
-        let current = window.pixels_per_point / window.system_scale;
-        let next = ctx.input_mut(|input| {
-            if input.consume_shortcut(&ZOOM_RESET) {
-                Some(None)
-            } else if input.consume_shortcut(&ZOOM_IN) || input.consume_shortcut(&ZOOM_IN_SECONDARY)
-            {
-                Some(Some((current + 0.1).min(MAX_PIXELS_PER_POINT)))
+        if ctx.input_mut(|input| input.consume_shortcut(&ZOOM_RESET)) {
+            if window.keyboard_scale.take().is_some() {
+                ctx.request_repaint();
+            }
+            return;
+        }
+        let step = ctx.input_mut(|input| {
+            if input.consume_shortcut(&ZOOM_IN) || input.consume_shortcut(&ZOOM_IN_SECONDARY) {
+                0.1
             } else if input.consume_shortcut(&ZOOM_OUT) {
-                Some(Some((current - 0.1).max(1.0)))
+                -0.1
             } else {
-                None
+                0.0
             }
         });
-        if let Some(next) = next {
-            self.keyboard_scale = next;
-            ctx.request_repaint_of(ViewportId::ROOT);
-            ctx.request_repaint();
+        if step != 0.0 {
+            // Keep the existing keyboard zoom-out range for explicit user adjustments.
+            let current = window.pixels_per_point / window.system_scale;
+            let factor = (current + step).max(0.2);
+            let effective = (factor * window.system_scale).min(window.max_manual_scale);
+            if (effective - window.pixels_per_point).abs() > 0.001 {
+                window.keyboard_scale = Some(factor);
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -240,5 +244,52 @@ mod tests {
             native.events,
             vec![Event::PointerMoved(egui::pos2(225.0, 450.0))]
         );
+    }
+
+    #[test]
+    fn keyboard_zoom_preserves_auto_and_adjusts_only_the_active_window() {
+        let ctx = egui::Context::default();
+        install(&ctx, Vec2::new(408.0, 360.0));
+        let root = ViewportId::ROOT;
+        let child = ViewportId::from_hash_of("settings");
+        let large = Vec2::new(3840.0, 2160.0);
+        let compact = Vec2::new(660.0, 560.0);
+        let render = |id, size, key| {
+            let mut input = egui::RawInput {
+                viewport_id: id,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            for id in [root, child] {
+                let viewport = input.viewports.entry(id).or_default();
+                viewport.native_pixels_per_point = Some(1.0);
+                viewport.parent = (id == child).then_some(root);
+            }
+            if let Some(key) = key {
+                let modifiers = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+                input.modifiers = modifiers;
+                input.events.push(Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                });
+            }
+            ctx.run_ui(input, |_| {}).pixels_per_point
+        };
+
+        assert_eq!(render(root, large, Some(egui::Key::Plus)), 2.25);
+        assert_eq!(render(root, Vec2::new(1800.0, 1000.0), None), 1.5);
+        assert_eq!(render(child, compact, Some(egui::Key::Plus)), 1.0);
+        assert_eq!(render(child, compact, None), 1.1);
+        assert_eq!(render(root, large, None), 2.25);
+        render(child, compact, Some(egui::Key::Num0));
+        assert_eq!(render(child, compact, None), 1.0);
+        render(root, compact, Some(egui::Key::Minus));
+        assert_eq!(render(root, compact, None), 0.9);
+        assert_eq!(render(child, compact, None), 1.0);
+        render(root, compact, Some(egui::Key::Num0));
+        assert_eq!(render(root, large, None), 2.25);
     }
 }
