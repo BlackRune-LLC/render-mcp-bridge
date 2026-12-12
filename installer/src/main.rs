@@ -4454,7 +4454,9 @@ impl Installer {
                 .as_ref()
                 .is_some_and(|controls| controls.attached_controls);
             let width = ui.available_width();
-            let compact = width < 620.0;
+            // Below this width, the full server labels and both GPU controls
+            // cannot share a row without clipping the second control.
+            let compact = width < 740.0;
             let server_actions = |app: &mut Self, ui: &mut Ui| {
                 if let Some(installed) = app.installed.as_ref()
                     && !installed.may_manage_server()
@@ -4592,8 +4594,8 @@ impl Installer {
                 });
                 if self.workspace_tab != WorkspaceTab::Jobs {
                     ui.label(RichText::new(APP_DESCRIPTION).color(theme::color(ctx, RAIL_TEXT)));
+                    ui.add_space(3.0);
                 }
-                ui.add_space(3.0);
                 let compact = ui.available_width() < COMPACT_MONITOR_WIDTH;
                 ui.horizontal_wrapped(|ui| {
                     if compact {
@@ -4632,7 +4634,7 @@ impl Installer {
             .frame(Frame::new().fill(theme::color(ctx, CREAM)).inner_margin(egui::Margin::symmetric(14, 9)))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().id_salt(self.workspace_tab).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = if self.workspace_tab == WorkspaceTab::Jobs { 5.0 } else { 7.0 };
+                    ui.spacing_mut().item_spacing.y = if self.workspace_tab == WorkspaceTab::Jobs { 4.0 } else { 7.0 };
                     #[cfg(windows)]
                     if let Some(message) = &self.handoff_notice {
                         status(ui, "Check the setup files", message, CAUTION);
