@@ -9,7 +9,7 @@ Run Render Bridge and ComfyUI on the render host. Run your MCP client on that ma
 1. In the Windows installer, open **Connect**. If setup manages the server, select **Start & Verify**. Select **Copy agent setup prompt**.
 2. Paste the prompt into the client you want to configure. For a server managed by setup, the prompt includes the exact local MCP URL and the path to the private token file. The agent can use the file through its private client settings. If you attached to an existing listener, replace the placeholders with the MCP URL and private credential reference that the client can use.
 3. Approve any requested edit to your user-scope client config. If the client needs to reload its configuration, reopen it and ask it to call `server_status`.
-4. For a managed installation, use **First render** for an optional PNG test. **Finish and keep running** leaves the server active in the installed Windows panel. For an attached server, select **Close setup**.
+4. For a managed installation, use **First render** for an optional PNG test. **Finish setup** stops the server processes the wizard started. In the installed Windows panel, select **Start server** to reconnect your agent. For an attached server, select **Close setup**.
 
 ### Connect after installation
 
