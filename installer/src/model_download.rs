@@ -28,18 +28,74 @@ const CHANGED: &str = "The original model changed. Verify the file again before 
 
 #[derive(Clone)]
 pub struct Target {
-    file: ModelFile,
+    file: DownloadFile,
     pub path: PathBuf,
     original: Option<[u8; 32]>,
 }
 
+#[derive(Clone)]
+struct DownloadFile {
+    filename: String,
+    folder: String,
+    download: String,
+    size: u64,
+    sha256: String,
+}
+
 impl Target {
     pub fn new(file: ModelFile, path: PathBuf) -> Self {
+        Self::from_download(
+            file.filename.into(),
+            file.folder.into(),
+            file.download.into(),
+            file.size,
+            file.sha256.into(),
+            path,
+        )
+    }
+
+    pub(crate) fn from_download(
+        filename: String,
+        folder: String,
+        download: String,
+        size: u64,
+        sha256: String,
+        path: PathBuf,
+    ) -> Self {
         Self {
-            file,
+            file: DownloadFile {
+                filename,
+                folder,
+                download,
+                size,
+                sha256,
+            },
             path,
             original: None,
         }
+    }
+
+    pub(crate) fn confirmation_facts(&self) -> Result<(String, String), String> {
+        let parent = self.check()?;
+        let (_, free) = storage_at(parent)?;
+        let url = catalog_url(&self.file.download).ok_or(BAD_CATALOG)?;
+        Ok((
+            self.file.filename.clone(),
+            format!(
+                "{}{}
+{} bytes · {} bytes free
+{} · {}",
+                url.host_str().ok_or(BAD_CATALOG)?,
+                url.path(),
+                self.file.size,
+                free,
+                self.file
+                    .folder
+                    .trim_start_matches("models/")
+                    .trim_end_matches('/'),
+                parent.display(),
+            ),
+        ))
     }
 
     pub fn bytes(&self) -> u64 {
@@ -109,7 +165,7 @@ pub fn verify(
             .as_ref()
             .try_into()
             .map_err(|_| BAD_FILE)?;
-        if size == target.file.size && Some(digest) == checksum(target.file.sha256) {
+        if size == target.file.size && Some(digest) == checksum(&target.file.sha256) {
             report.verified += 1;
         } else {
             let mut repair = target.clone();
@@ -131,8 +187,31 @@ pub struct InstallOutcome {
 pub fn install(
     targets: &[Target],
     cancelled: &AtomicBool,
-    mut on_progress: impl FnMut(u64, u64),
+    on_progress: impl FnMut(u64, u64),
 ) -> Result<InstallOutcome, String> {
+    install_with_progress(targets, cancelled, on_progress, None)
+}
+
+pub(crate) type FileProgress = std::sync::Mutex<Option<(String, u64, u64)>>;
+
+pub(crate) fn install_with_progress(
+    targets: &[Target],
+    cancelled: &AtomicBool,
+    on_progress: impl FnMut(u64, u64),
+    file_progress: Option<&FileProgress>,
+) -> Result<InstallOutcome, String> {
+    let mut outcome = InstallOutcome::default();
+    install_into(targets, cancelled, on_progress, &mut outcome, file_progress)?;
+    Ok(outcome)
+}
+
+pub(crate) fn install_into(
+    targets: &[Target],
+    cancelled: &AtomicBool,
+    mut on_progress: impl FnMut(u64, u64),
+    outcome: &mut InstallOutcome,
+    file_progress: Option<&FileProgress>,
+) -> Result<(), String> {
     check_cancel(cancelled)?;
     let mut pending = Vec::new();
     let mut total = 0_u64;
@@ -178,7 +257,6 @@ pub fn install(
         .timeout_per_read(Some(Duration::from_secs(15)))
         .build()
         .into();
-    let mut outcome = InstallOutcome::default();
     let mut finished = 0;
     let mut next_update = Instant::now();
     for entry in pending {
@@ -192,6 +270,13 @@ pub fn install(
             part.try_lock()
                 .map_err(|_| "This model download is open in another Render Bridge window.")?;
             let size = entry.target.file.size;
+            let report_file = |bytes| {
+                if let Some(progress) = file_progress {
+                    let mut progress = progress.lock().unwrap_or_else(|error| error.into_inner());
+                    *progress = Some((entry.target.file.filename.clone(), bytes, size));
+                }
+            };
+            report_file(part.metadata().map_err(|_| BAD_FILE)?.len().min(size));
             let mut state = if part.metadata().map_err(|_| BAD_FILE)?.len() > size {
                 reset_partial(&mut part)?
             } else {
@@ -211,13 +296,22 @@ pub fn install(
                     preflight(std::slice::from_ref(&entry), storage_at)?;
                 }
                 progress(&mut on_progress, &mut next_update, finished + offset, total);
+                report_file(offset);
                 let reader = response
                     .body_mut()
                     .with_config()
                     .limit(size - offset + 1)
                     .reader();
                 write_partial(reader, &mut part, state, &entry, cancelled, |bytes| {
-                    progress(&mut on_progress, &mut next_update, finished + bytes, total);
+                    progress(
+                        &mut |done, total| {
+                            on_progress(done, total);
+                            report_file(bytes);
+                        },
+                        &mut next_update,
+                        finished + bytes,
+                        total,
+                    );
                 })?;
             }
             if let Some(backup) = publish(&entry, &part, cancelled)? {
@@ -230,7 +324,7 @@ pub fn install(
         finished += entry.target.file.size;
         on_progress(finished, total);
     }
-    Ok(outcome)
+    Ok(())
 }
 
 struct Pending<'a> {
@@ -243,8 +337,8 @@ struct Pending<'a> {
 impl<'a> Pending<'a> {
     fn new(target: &'a Target) -> Result<Self, &'static str> {
         let file = &target.file;
-        let url = catalog_url(file.download).ok_or(BAD_CATALOG)?;
-        let digest = checksum(file.sha256).ok_or(BAD_CATALOG)?;
+        let url = catalog_url(&file.download).ok_or(BAD_CATALOG)?;
+        let digest = checksum(&file.sha256).ok_or(BAD_CATALOG)?;
         if file.size == 0 {
             return Err(BAD_CATALOG);
         }
@@ -269,13 +363,20 @@ impl<'a> Pending<'a> {
     }
 }
 
-fn validate_catalog_file(file: &ModelFile) -> Result<(), &'static str> {
+fn validate_catalog_file(file: &DownloadFile) -> Result<(), &'static str> {
     let category = file
         .folder
         .strip_prefix("models/")
         .and_then(|name| name.strip_suffix('/'))
         .ok_or(BAD_CATALOG)?;
-    if !matches!(
+    if !supported_category(category) || !supported_filename(&file.filename) {
+        return Err(BAD_CATALOG);
+    }
+    Ok(())
+}
+
+pub(crate) fn supported_category(category: &str) -> bool {
+    matches!(
         category,
         "checkpoints"
             | "diffusion_models"
@@ -287,16 +388,16 @@ fn validate_catalog_file(file: &ModelFile) -> Result<(), &'static str> {
             | "loras"
             | "upscale_models"
             | "controlnet"
-    ) || !file.filename.ends_with(".safetensors")
-        || file.filename.starts_with('.')
-        || !file
-            .filename
+    )
+}
+
+pub(crate) fn supported_filename(filename: &str) -> bool {
+    filename.len() <= 160
+        && filename.ends_with(".safetensors")
+        && !filename.starts_with('.')
+        && filename
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-    {
-        return Err(BAD_CATALOG);
-    }
-    Ok(())
 }
 
 fn check_root(path: &Path) -> Result<(), &'static str> {
@@ -631,17 +732,18 @@ fn request_file(
                 request
             }
         };
-        let mut response = request().call().map_err(|_| DOWNLOAD_ERROR)?;
+        let response = request().call();
+        check_cancel(cancelled)?;
+        let mut response = response.map_err(|_| DOWNLOAD_ERROR)?;
         if hop == 0
             && matches!(response.status().as_u16(), 401 | 403)
             && let Some(header) = auth_header()
         {
             drop(response);
             check_cancel(cancelled)?;
-            response = request()
-                .header("Authorization", header)
-                .call()
-                .map_err(|_| DOWNLOAD_ERROR)?;
+            let authenticated = request().header("Authorization", header).call();
+            check_cancel(cancelled)?;
+            response = authenticated.map_err(|_| DOWNLOAD_ERROR)?;
         }
         match response.status().as_u16() {
             status @ (200 | 206) => {
@@ -782,7 +884,9 @@ fn write_partial(
     let mut buffer = [0; 64 * 1024];
     loop {
         check_cancel(cancelled)?;
-        let count = reader.read(&mut buffer).map_err(|_| INTERRUPTED)?;
+        let read = reader.read(&mut buffer);
+        check_cancel(cancelled)?;
+        let count = read.map_err(|_| INTERRUPTED)?;
         if count == 0 {
             break;
         }
@@ -936,6 +1040,16 @@ fn save_backup(
 
 fn restore_backup(target: &Path, backup: &Path, error: &str) -> String {
     let restored = existing_model(backup).unwrap_or(false) && fs::hard_link(backup, target).is_ok();
+    // The transfer controller can resume a stopped repair only after its
+    // original is back in place. Keep an actionable error if rollback failed.
+    if restored && error == ABORTED {
+        if fs::remove_file(backup).is_ok()
+            && let Some(directory) = backup.parent()
+        {
+            let _ = fs::remove_dir(directory);
+        }
+        return ABORTED.into();
+    }
     let action = if restored {
         "The original was restored."
     } else {
@@ -990,7 +1104,7 @@ mod tests {
 
     #[test]
     fn uses_only_catalog_categories_and_plain_model_file_names() {
-        assert!(validate_catalog_file(&FIXTURE).is_ok());
+        assert!(validate_catalog_file(&Target::new(FIXTURE, PathBuf::new()).file).is_ok());
         for file in [
             ModelFile {
                 filename: "../fixture.safetensors",
@@ -1009,7 +1123,7 @@ mod tests {
                 ..FIXTURE
             },
         ] {
-            assert!(validate_catalog_file(&file).is_err());
+            assert!(validate_catalog_file(&Target::new(file, PathBuf::new()).file).is_err());
         }
     }
 
@@ -1114,6 +1228,24 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_repair_restores_the_original_and_preserves_the_partial_for_resume() {
+        let folder = tempfile::tempdir().unwrap();
+        let target = Target::new(FIXTURE.clone(), folder.path().join(FIXTURE.filename));
+        fs::write(&target.path, b"old model").unwrap();
+        let pending = Pending::new(&target).unwrap();
+        fs::write(&pending.partial, b"abc").unwrap();
+        let cancelled = AtomicBool::new(true);
+        let expected = [0; 32];
+        assert_eq!(
+            save_backup(&pending, expected, &cancelled).unwrap_err(),
+            ABORTED
+        );
+        assert_eq!(fs::read(&target.path).unwrap(), b"old model");
+        assert_eq!(fs::read(&pending.partial).unwrap(), b"abc");
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 2);
+    }
+
+    #[test]
     fn repair_verifies_the_expected_original_and_preserves_a_backup() {
         let temp = tempfile::tempdir().unwrap();
         let target = target(&temp);
@@ -1162,8 +1294,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let first = target(&temp);
         let mut second = first.clone();
-        second.file.filename = "other.safetensors";
-        second.path.set_file_name(second.file.filename);
+        second.file.filename = "other.safetensors".into();
+        second.path.set_file_name(&second.file.filename);
         let first = Pending::new(&first).unwrap();
         let second = Pending::new(&second).unwrap();
         let error = preflight(&[first, second], |_| Ok((1, 5))).unwrap_err();

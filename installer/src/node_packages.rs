@@ -319,6 +319,62 @@ pub struct StagedPack {
     pub review: Review,
 }
 
+impl StagedPack {
+    pub(crate) fn action(
+        current: &mut Option<Self>,
+        target: &Target,
+        discard: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        use serde_json::json;
+
+        let stage = current
+            .as_ref()
+            .filter(|stage| &stage.target == target)
+            .ok_or("No node pack is staged for the active installation.")?;
+        let parent = stage
+            .stage
+            .path()
+            .parent()
+            .ok_or("The staged pack has no storage folder.")?;
+        let _pins = pin_directories(&[parent])?;
+        checked_local_directory(stage.stage.path())?;
+        let id = stage
+            .stage
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("The staged pack has no identifier.")?;
+        if let Some(expected) = discard {
+            if expected != id {
+                return Err("The staged pack changed. Inspect the current stage first.".into());
+            }
+            current
+                .take()
+                .unwrap()
+                .stage
+                .close()
+                .map_err(|_| "Could not remove the staged node pack.")?;
+            return Ok(json!({"stage_id": expected, "status": "discarded"}));
+        }
+        let source = &stage.source;
+        let links = |names: &[String]| {
+            names
+                .iter()
+                .map(|name| {
+                    json!({
+                        "file": name, "upstream": source.file(name).map(|url| url.to_string())
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        Ok(json!({
+            "stage_id": id, "repository": source.repository(), "revision": source.commit,
+            "tree": source.tree(), "files": stage.review.files,
+            "dependencies": links(&stage.review.dependencies), "startup_hooks": links(&stage.review.startup_hooks),
+        }))
+    }
+}
+
 #[derive(Clone)]
 pub struct ManagedPack {
     pub source: Source,
@@ -673,6 +729,47 @@ mod tests {
                 assert!(active.is_dir());
             });
         }
+    }
+
+    #[test]
+    fn inspect_and_discard_only_the_matching_owned_stage() {
+        let temp = tempdir().unwrap();
+        let target = Target {
+            root: temp.path().to_owned(),
+            origin: "http://127.0.0.1:9".into(),
+            python: PathBuf::new(),
+        };
+        let stage = tempfile::Builder::new()
+            .prefix(".review-")
+            .tempdir_in(temp.path())
+            .unwrap();
+        let path = stage.path().to_owned();
+        let neighbor = temp.path().join("keep");
+        fs::create_dir(&neighbor).unwrap();
+        let mut staged = Some(StagedPack {
+            stage,
+            target: target.clone(),
+            source: Source::parse("https://github.com/owner/pack", REVISION).unwrap(),
+            review: Review {
+                files: 3,
+                dependencies: vec!["requirements.txt".into()],
+                startup_hooks: vec!["__init__.py".into()],
+            },
+        });
+        let review = StagedPack::action(&mut staged, &target, None).unwrap();
+        assert_eq!(review["revision"], REVISION);
+        assert_eq!(review["dependencies"][0]["file"], "requirements.txt");
+        assert!(StagedPack::action(&mut staged, &target, Some("../keep")).is_err());
+        let mut other = target.clone();
+        other.origin = "http://127.0.0.1:10".into();
+        let id = review["stage_id"].as_str().unwrap();
+        assert!(StagedPack::action(&mut staged, &other, Some(id)).is_err());
+        assert!(path.is_dir());
+        assert_eq!(
+            StagedPack::action(&mut staged, &target, Some(id)).unwrap()["status"],
+            "discarded"
+        );
+        assert!(staged.is_none() && !path.exists() && neighbor.is_dir());
     }
 
     #[test]

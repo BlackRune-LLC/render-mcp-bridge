@@ -128,9 +128,8 @@ function Is-Regular([string]$Path) {
 try {
     $port = [int]$env:RB_ATTACHED_PORT
     $launcher = $env:RB_ATTACHED_LAUNCHER
-    $operation = $env:RB_ATTACHED_OPERATION
     $wait = [int]$env:RB_ATTACHED_WAIT_SECONDS
-    if ($port -lt 1 -or $port -gt 65535 -or $operation -notin @('start', 'stop') -or $wait -lt 1 -or $wait -gt 600 -or
+    if ($port -lt 1 -or $port -gt 65535 -or $wait -lt 1 -or $wait -gt 600 -or
         -not [IO.Path]::IsPathRooted($launcher) -or [IO.Path]::GetFileName($launcher) -ne 'start_mcp_server.bat') {
         exit 1
     }
@@ -151,25 +150,17 @@ try {
     if ($rows.Count -ne 0) {
         $owned = Select-Owned $rows $launcher $shim $server $cmd $lookup
         if ($null -eq $owned) { exit 2 }
-        if ($operation -eq 'start') { exit 0 }
-
-        $fresh = Select-Owned @(Find-Listener $port) $launcher $shim $server $cmd $lookup
-        if ($null -eq $fresh -or -not (Test-Same $owned.Listener $fresh.Listener) -or
-            -not (Test-Same $owned.Wrapper $fresh.Wrapper)) { exit 2 }
-        try {
-            Stop-Identity $fresh.Listener
-        } catch {
-            exit 4
-        }
-        # The batch may be paused after Python exits. Never stop its process tree.
-        try { Stop-Identity $fresh.Wrapper } catch {}
-        if (@(Find-Listener $port).Count -ne 0) { exit 4 }
         exit 0
     }
 
-    if ($operation -eq 'stop') { exit 0 }
     $env:MCP_PORT = [string]$port
-    $started = Start-Process -FilePath $cmd -WorkingDirectory $root -ArgumentList '/d /c start_mcp_server.bat' -WindowStyle Hidden -PassThru
+    $launch = New-Object System.Diagnostics.ProcessStartInfo
+    $launch.FileName = $cmd
+    $launch.WorkingDirectory = $root
+    $launch.Arguments = '/d /c start_mcp_server.bat'
+    $launch.UseShellExecute = $false
+    $launch.CreateNoWindow = $true
+    $started = [System.Diagnostics.Process]::Start($launch)
     $wrapper = $null
     $ready = $false
     try {

@@ -113,6 +113,25 @@ fn inspect(backend: &str) -> Result<Vec<Node>, String> {
     parse_inventory(value)
 }
 
+pub(crate) fn inventory_page(backend: &str, offset: usize) -> Result<Value, String> {
+    let nodes = inspect(backend)?;
+    let page: Vec<_> = nodes
+        .iter()
+        .skip(offset)
+        .take(200)
+        .map(|node| {
+            serde_json::json!({
+                "name": node.id, "title": node.title, "origin": node.origin.label(),
+                "category": node.category, "module": node.module, "version": node.version
+            })
+        })
+        .collect();
+    let next = offset.saturating_add(page.len());
+    Ok(serde_json::json!({
+        "nodes": page, "total": nodes.len(), "next_offset": (next < nodes.len()).then_some(next)
+    }))
+}
+
 #[derive(Default)]
 pub struct NodePanel {
     backend: Option<String>,
@@ -127,6 +146,30 @@ pub struct NodePanel {
 }
 
 impl NodePanel {
+    #[cfg(all(test, windows))]
+    pub(crate) fn review_fixture(backend: &str) -> Self {
+        let nodes = parse_inventory(serde_json::json!({
+            "LoadImage": {
+                "display_name": "Load Image", "python_module": "nodes", "category": "image"
+            },
+            "KSampler": {
+                "display_name": "KSampler", "python_module": "nodes", "category": "sampling"
+            },
+            "ExampleMotion": {
+                "display_name": "Motion Adapter", "python_module": "custom_nodes.example",
+                "category": "motion", "description": "Adapts motion inputs for animation workflows.",
+                "source": "Example pack", "version": "1.0"
+            }
+        })).expect("valid node screenshot fixture");
+        let selected = nodes.iter().position(|node| node.id == "ExampleMotion");
+        Self {
+            backend: Some(backend.into()),
+            nodes,
+            selected,
+            ..Self::default()
+        }
+    }
+
     fn refresh(&mut self, ctx: &egui::Context) {
         let Some(backend) = self.backend.clone() else {
             return;
@@ -312,23 +355,33 @@ impl NodePanel {
                     .iter()
                     .find_map(|(_, indices)| indices.first().copied())
             });
-        let visible_rows =
-            ((ui.clip_rect().height() - 250.0) / NODE_ROW_HEIGHT).clamp(4.0, 9.0) as usize;
-        let shared_rows = (visible_rows / group_count).max(2);
-        for (origin, indices) in groups {
-            if !indices.is_empty() {
-                let row_limit = if origin == Origin::Custom {
-                    visible_rows
+        let visible_groups = groups
+            .into_iter()
+            .filter(|(_, indices)| !indices.is_empty());
+        let height = ui.clip_rect().height();
+        if ui.available_width() >= 1280.0 {
+            let rows = ((height - 250.0) / NODE_ROW_HEIGHT).clamp(4.0, 44.0) as usize;
+            ui.columns(group_count, |columns| {
+                for ((origin, indices), column) in visible_groups.zip(columns) {
+                    node_group(column, &self.nodes, origin, &indices, rows, &mut selected);
+                }
+            });
+        } else {
+            let rows = ((height - 250.0) / NODE_ROW_HEIGHT).clamp(4.0, 9.0) as usize;
+            let shared_rows = (rows / group_count).max(2);
+            for (origin, indices) in visible_groups {
+                let limit = if origin == Origin::Custom {
+                    rows
                 } else {
                     shared_rows
                 };
-                node_group(ui, &self.nodes, origin, &indices, row_limit, &mut selected);
+                node_group(ui, &self.nodes, origin, &indices, limit, &mut selected);
             }
         }
 
         self.selected = selected;
         if let Some(node) = selected.map(|index| &self.nodes[index]) {
-            self.details(ui, node);
+            crate::centered_content(ui, 850.0, |ui| self.details(ui, node));
         }
     }
 
@@ -394,8 +447,8 @@ impl NodePanel {
             if node.origin == Origin::Custom {
                 let warning = theme::color(ui.ctx(), CAUTION);
                 egui::Frame::new()
-                    .fill(warning.gamma_multiply(0.09))
-                    .stroke(egui::Stroke::new(1.0_f32, warning.gamma_multiply(0.5)))
+                    .fill(theme::color(ui.ctx(), SURFACE))
+                    .stroke(egui::Stroke::new(1.0_f32, theme::color(ui.ctx(), LINE)))
                     .corner_radius(8)
                     .inner_margin(egui::Margin::symmetric(10, 7))
                     .show(ui, |ui| {
@@ -584,6 +637,20 @@ struct ManagementPanel {
     worker: Option<Receiver<Result<ManagementResult, String>>>,
     activity: &'static str,
     message: Option<(bool, String)>,
+}
+
+impl NodePanel {
+    pub(crate) fn stage_action(
+        &mut self,
+        target: &Target,
+        discard: Option<&str>,
+    ) -> Result<Value, String> {
+        let result = StagedPack::action(&mut self.management.staged, target, discard);
+        if self.management.staged.is_none() {
+            self.management.trusted = false;
+        }
+        result
+    }
 }
 
 enum ManagementResult {

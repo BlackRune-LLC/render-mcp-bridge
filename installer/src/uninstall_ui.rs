@@ -16,16 +16,40 @@ pub(crate) struct UninstallDialog {
 }
 
 enum State {
-    Confirm(PathBuf),
+    Confirm {
+        folder: PathBuf,
+        delete_preferences: bool,
+    },
     Removing(Receiver<Result<(), String>>),
     Finished(Result<(), String>),
 }
 
 impl UninstallDialog {
+    #[cfg(test)]
+    pub(crate) fn review_fixture(screen: &str) -> Self {
+        let state = match screen {
+            "uninstall-error" => State::Finished(Err(
+                "Windows could not verify the Installed apps entry. Open Render Bridge and retry."
+                    .into(),
+            )),
+            "uninstall-removing" => State::Removing(mpsc::channel().1),
+            "uninstall-done" => State::Finished(Ok(())),
+            "uninstall" => State::Confirm {
+                folder: PathBuf::from(r"C:\Apps\Render Bridge"),
+                delete_preferences: false,
+            },
+            _ => unreachable!("Unknown uninstall review state"),
+        };
+        Self { state: Some(state) }
+    }
+
     /// Open the confirmation for a known installation folder.
     pub(crate) fn confirm(&mut self, folder: PathBuf) {
         self.state = Some(match uninstall::inspect(&folder) {
-            Ok(()) => State::Confirm(folder),
+            Ok(()) => State::Confirm {
+                folder,
+                delete_preferences: false,
+            },
             Err(message) => State::Finished(Err(message)),
         });
     }
@@ -39,10 +63,7 @@ impl UninstallDialog {
             .set_title("Choose a Render Bridge installation to uninstall")
             .pick_folder()
         {
-            self.state = Some(match uninstall::inspect(&folder) {
-                Ok(()) => State::Confirm(folder),
-                Err(message) => State::Finished(Err(message)),
-            });
+            self.confirm(folder);
         }
     }
 
@@ -50,43 +71,54 @@ impl UninstallDialog {
         matches!(self.state, Some(State::Removing(_)))
     }
 
-    pub(crate) fn show(&mut self, ctx: &egui::Context) {
-        let Some(state) = self.state.take() else {
+    pub(crate) fn poll(&mut self) {
+        let Some(State::Removing(receiver)) = &self.state else {
             return;
         };
-        let state = match state {
-            State::Removing(receiver) => match receiver.try_recv() {
-                Ok(result) => State::Finished(result),
-                Err(TryRecvError::Disconnected) => State::Finished(Err(
-                    "Uninstall did not finish. Open the installation again to retry.".into(),
-                )),
-                Err(TryRecvError::Empty) => State::Removing(receiver),
-            },
-            other => other,
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => {
+                Err("Uninstall did not finish. Open the installation again to retry.".into())
+            }
+            Err(TryRecvError::Empty) => return,
+        };
+        self.state = Some(State::Finished(result));
+    }
+
+    pub(crate) fn show(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.state.take() else {
+            return;
         };
         let response = panel_modal(ctx, "uninstall-render-bridge").show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 48.0).clamp(120.0, 394.0));
+            let cap = if utility_ui::room_for_centered_dialog(ctx) { 530.0 } else { 394.0 };
+            ui.set_width((ctx.content_rect().width() - 48.0).clamp(120.0, cap));
             let detail = match &state {
-                State::Confirm(_) => "Review the selected installation",
+                State::Confirm { .. } => "Review what will be removed",
                 State::Removing(_) => "Removing program files",
                 State::Finished(Ok(())) => "Program files removed",
                 State::Finished(Err(_)) => "Uninstall could not finish",
             };
-            utility_ui::heading(ui, UtilityIcon::Maintenance, "Uninstall Render Bridge", Some(detail));
-            utility_ui::scroll_body(ui, "uninstall-dialog-body", |ui| match &state {
-                State::Confirm(folder) => {
+            utility_ui::scroll_body(ui, "uninstall-dialog-body", 1, |ui| {
+                utility_ui::heading(ui, UtilityIcon::Maintenance, "Uninstall Render Bridge", Some(detail));
+                match &mut state {
+                State::Confirm { folder, delete_preferences } => {
                     field_label(ui, "Installation folder");
                     code_label(ui, &folder.to_string_lossy());
                     ui.separator();
-                    caption(ui, "Exit Render Bridge from the tray and stop its server first. Uninstall removes verified program files and matching shortcuts. Your saved settings, token, project records, and ComfyUI assets stay on disk.");
+                    caption(ui, "Render Bridge will close, stop the servers it started, and remove its program files, Windows shortcuts, and sign-in entry. Jobs on those servers will stop.");
+                    ui.add_space(6.0);
+                    ui.checkbox(delete_preferences, "Delete saved settings and logs");
+                    ui.add_space(6.0);
+                    caption(ui, "Your models, outputs, workflows, credentials, and ComfyUI folders will stay.");
                 }
                 State::Removing(_) => activity(ui, "Removing the selected installation…"),
-                State::Finished(Ok(())) => caption(ui, "Your saved data is available for reinstalling."),
+                State::Finished(Ok(())) => caption(ui, "Render Bridge has been removed. Your models, outputs, workflows, and ComfyUI folders are still available."),
                 State::Finished(Err(message)) => status(ui, "Check the installation", message, CAUTION),
+                }
             });
             utility_ui::footer(ui);
             match &state {
-                State::Confirm(_) => ui
+                State::Confirm { .. } => ui
                     .horizontal_wrapped(|ui| {
                         let cancel = secondary(ui, "Cancel", true).clicked();
                         let confirm = destructive(ui, "Uninstall", true).clicked();
@@ -98,7 +130,10 @@ impl UninstallDialog {
             }
         });
         self.state = match state {
-            State::Confirm(folder) if response.inner.1 => Some(start(ctx, folder)),
+            State::Confirm {
+                folder,
+                delete_preferences,
+            } if response.inner.1 => Some(start(ctx, folder, delete_preferences)),
             State::Removing(_) => Some(state),
             _ if response.inner.0 || response.should_close() => None,
             _ => Some(state),
@@ -106,13 +141,13 @@ impl UninstallDialog {
     }
 }
 
-fn start(ctx: &egui::Context, folder: PathBuf) -> State {
+fn start(ctx: &egui::Context, folder: PathBuf, delete_preferences: bool) -> State {
     let (sender, receiver) = mpsc::channel();
     let ctx = ctx.clone();
     match thread::Builder::new()
         .name("uninstall-render-bridge".into())
         .spawn(move || {
-            let _ = sender.send(uninstall::uninstall(&folder));
+            let _ = sender.send(uninstall::uninstall(&folder, delete_preferences));
             ctx.request_repaint();
         }) {
         Ok(_) => State::Removing(receiver),
@@ -149,92 +184,68 @@ pub(crate) fn run_from_installed_apps(
     } else {
         start_temporary_copy(&data)
     };
-    if result.is_ok() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            crate::setup_cleanup::show_warning(&error);
+            ExitCode::FAILURE
+        }
     }
 }
 
-fn start_temporary_copy(data: &std::path::Path) -> Result<(), String> {
+pub(crate) fn start_temporary_copy(data: &std::path::Path) -> Result<(), String> {
     let error = "Could not start the Render Bridge uninstaller.";
+    uninstall::inspect(data)?;
     let current = std::env::current_exe().map_err(|_| error)?;
+    let installed = crate::shortcuts::installed_or_legacy_app(data)?;
+    if !crate::update_handoff::same_image(&current, &installed) {
+        return Err(error.into());
+    }
+    let args = format!(
+        "--uninstall --data-dir {} {HANDOFF_FLAG}",
+        crate::shortcuts::windows_argument(data.to_str().ok_or(error)?)
+    );
+    stage_copy(&current, args, &std::env::temp_dir()).map(|_| ())
+}
+
+fn stage_copy(
+    current: &std::path::Path,
+    args: String,
+    temp_root: &std::path::Path,
+) -> Result<(std::process::Child, PathBuf), String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    let error = "Could not start the Render Bridge uninstaller.";
+    let system = crate::python_install::system_dir().ok_or(error)?;
     let folder = tempfile::Builder::new()
         .prefix(HANDOFF_PREFIX)
-        .tempdir()
+        .tempdir_in(temp_root)
         .map_err(|_| error)?;
     let copy = folder.path().join("RenderBridgeUninstall.exe");
-    std::fs::copy(&current, &copy).map_err(|_| error)?;
-    crate::setup::quiet_command(&copy)
-        .arg("--uninstall")
-        .arg("--data-dir")
-        .arg(data)
-        .arg(HANDOFF_FLAG)
-        .current_dir(folder.path())
+    std::fs::copy(current, &copy).map_err(|_| error)?;
+    let identity = crate::app_image::open_image(&copy, FILE_SHARE_READ.0)
+        .and_then(|file| crate::setup_cleanup::Identity::read(&file))
+        .map_err(|_| error)?;
+    let script = include_str!("uninstall_cleanup.ps1");
+    let encoded = STANDARD.encode(
+        script
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>(),
+    );
+    let process = crate::setup::quiet_command(system.join("WindowsPowerShell/v1.0/powershell.exe"))
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
+        .arg(encoded)
+        .env("RENDER_BRIDGE_UNINSTALL_IMAGE", &copy)
+        .env("RENDER_BRIDGE_UNINSTALL_ID", identity.encode())
+        .env("RENDER_BRIDGE_UNINSTALL_ARGS", args)
+        .current_dir(system)
         .spawn()
         .map_err(|_| error)?;
-    // The copy removes this folder when it closes.
-    let _ = folder.keep();
-    Ok(())
-}
-
-/// Remove the temporary folder of this copy after the process exits. Only a
-/// folder directly in the temporary directory with the handoff prefix is removed.
-fn remove_temporary_copy() {
-    let Ok(current) = std::env::current_exe() else {
-        return;
-    };
-    let Some(folder) = current.parent() else {
-        return;
-    };
-    let temporary = std::env::temp_dir();
-    let expected = folder.parent().is_some_and(|parent| {
-        parent
-            .to_string_lossy()
-            .trim_end_matches('\\')
-            .to_lowercase()
-            == temporary
-                .to_string_lossy()
-                .trim_end_matches('\\')
-                .to_lowercase()
-    }) && folder
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| {
-            name.starts_with(HANDOFF_PREFIX)
-                && name.chars().all(|character| {
-                    character.is_ascii_alphanumeric() || character == '-' || character == '_'
-                })
-        });
-    if !expected {
-        return;
-    }
-    // Inside quotes, cmd reads every character literally except a quote and a
-    // percent sign, which a Windows user name can hold.
-    let Some(folder) = folder.to_str().filter(|path| !path.contains(['"', '%'])) else {
-        return;
-    };
-    // Run from the Windows system folder, by full path: cmd keeps its working
-    // directory open, so a cleanup started inside the folder could never
-    // remove it, and %TEMP% could hold a planted program named like ping.
-    let Some(system) = crate::python_install::system_dir() else {
-        return;
-    };
-    let Some(system_text) = system
-        .to_str()
-        .filter(|path| !path.contains(['"', '%', ' ', '&']))
-    else {
-        return;
-    };
-    use std::os::windows::process::CommandExt;
-    // raw_arg keeps the quoting cmd expects; Rust's own quoting would escape
-    // the inner quotes with backslashes, which cmd does not understand.
-    let _ = crate::setup::quiet_command(system.join("cmd.exe"))
-        .current_dir(&system)
-        .raw_arg(format!(
-            "/d /c \"{system_text}\\PING.EXE -n 3 127.0.0.1 >nul & rmdir /s /q \"{folder}\"\""
-        ))
-        .spawn();
+    // The Windows helper waits for the copy and removes the verified file
+    // and its directory when it is empty.
+    Ok((process, folder.keep()))
 }
 
 struct UninstallWindow {
@@ -242,10 +253,15 @@ struct UninstallWindow {
 }
 
 impl eframe::App for UninstallWindow {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.dialog.poll();
         if self.dialog.is_running() && ctx.input(|input| input.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx();
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(crate::theme::color(ctx, crate::CREAM)))
             .show(ctx, |_| {});
@@ -259,14 +275,9 @@ impl eframe::App for UninstallWindow {
 fn show_window(data: PathBuf) -> Result<(), String> {
     let result = eframe::run_native(
         "Uninstall Render Bridge",
-        eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_icon(crate::icons::window_icon())
-                .with_inner_size(egui::vec2(460.0, 340.0))
-                .with_min_inner_size(egui::vec2(340.0, 260.0)),
-            ..Default::default()
-        },
+        window_options(),
         Box::new(move |creation| {
+            crate::ui_scale::install(&creation.egui_ctx, MIN_SIZE);
             crate::theme::configure_for(
                 &creation.egui_ctx,
                 crate::theme::load(Some(data.as_path())),
@@ -277,6 +288,119 @@ fn show_window(data: PathBuf) -> Result<(), String> {
             Ok(Box::new(UninstallWindow { dialog }))
         }),
     );
-    remove_temporary_copy();
     result.map_err(|_| "The uninstaller window could not open.".into())
+}
+
+const MIN_SIZE: egui::Vec2 = egui::Vec2::new(340.0, 330.0);
+
+fn window_options() -> eframe::NativeOptions {
+    eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_icon(crate::icons::window_icon())
+            .with_inner_size(egui::vec2(460.0, 400.0))
+            .with_min_inner_size(MIN_SIZE),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+
+    #[test]
+    #[ignore = "launch through tools/test-uninstall.ps1 on a private Windows desktop"]
+    fn temporary_uninstaller_removes_itself() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut helper, stage) = stage_copy(
+            &std::env::current_exe().unwrap(),
+            "--ignored --exact uninstall_ui::tests::temporary_child".to_owned(),
+            temp.path(),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        let status = loop {
+            if let Some(status) = helper.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                helper.kill().unwrap();
+                let _ = helper.wait();
+                panic!("Temporary uninstaller cleanup timed out.");
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        assert!(status.success());
+        assert!(!stage.exists());
+    }
+
+    #[test]
+    #[ignore = "child of the isolated self-cleanup test"]
+    fn temporary_child() {}
+
+    struct Capture {
+        window: UninstallWindow,
+        output: PathBuf,
+        frames: usize,
+    }
+
+    impl eframe::App for Capture {
+        fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+            self.window.ui(ui, frame);
+            let ctx = ui.ctx();
+            if let Some(screenshot) = ctx.input(|input| {
+                input.events.iter().find_map(|event| match event {
+                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            }) {
+                image::save_buffer(
+                    &self.output,
+                    screenshot.as_raw(),
+                    screenshot.width() as u32,
+                    screenshot.height() as u32,
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                return;
+            }
+            self.frames += 1;
+            if self.frames == 3 {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    #[test]
+    #[ignore = "launch through tools/test-uninstall.ps1 on a private Windows desktop"]
+    fn capture_confirmation() {
+        let output = PathBuf::from(std::env::var_os("RB_UNINSTALL_CAPTURE").unwrap());
+        let mut options = window_options();
+        options.event_loop_builder = Some(Box::new(|builder| {
+            builder.with_any_thread(true);
+        }));
+        eframe::run_native(
+            "Uninstall Render Bridge",
+            options,
+            Box::new(move |creation| {
+                crate::theme::configure_for(&creation.egui_ctx, egui::ThemePreference::Dark, None);
+                Ok(Box::new(Capture {
+                    window: UninstallWindow {
+                        dialog: UninstallDialog {
+                            state: Some(State::Confirm {
+                                folder: PathBuf::from(r"C:\Apps\Render Bridge"),
+                                delete_preferences: false,
+                            }),
+                        },
+                    },
+                    output,
+                    frames: 0,
+                }))
+            }),
+        )
+        .unwrap();
+    }
 }

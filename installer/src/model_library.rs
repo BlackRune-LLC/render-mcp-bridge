@@ -62,18 +62,71 @@ pub fn inspect(url: &str) -> Result<Library, String> {
 }
 
 impl Library {
+    pub(crate) fn inventory_page(&self, offset: usize) -> Value {
+        const PAGE_SIZE: usize = 100;
+        let mut entries = self
+            .files
+            .iter()
+            .flat_map(|(category, names)| names.iter().map(move |name| (category, name)))
+            .skip(offset);
+        let mut models = Vec::new();
+        let mut folders = BTreeMap::new();
+        for (category, id) in entries.by_ref().take(PAGE_SIZE) {
+            let basename = id.rsplit(['/', '\\']).next();
+            let catalog_links: std::collections::BTreeSet<_> = crate::models::DOWNLOAD_PIPELINES
+                .iter()
+                .flat_map(|pack| pack.files)
+                .filter(|file| {
+                    model_category(file) == Some(category) && basename == Some(file.filename)
+                })
+                .map(|file| file.source)
+                .collect();
+            folders.entry(category).or_insert_with(|| {
+                self.category_paths(category)
+                    .map(|paths| paths.iter().take(16).collect::<Vec<_>>())
+            });
+            models.push(
+                serde_json::json!({"category": category, "id": id, "catalog_links": catalog_links}),
+            );
+        }
+        serde_json::json!({
+            "models": models,
+            "registered_folders": folders,
+            "next_offset": entries.next().and_then(|_| offset.checked_add(PAGE_SIZE)),
+        })
+    }
+
+    pub(crate) fn require_registered_folders(&mut self) -> Result<(), String> {
+        let paths = self
+            .paths
+            .as_mut()
+            .ok_or("ComfyUI must report its registered model folders for agent transfers.")?;
+        for directories in paths.values_mut() {
+            directories.retain(|path| {
+                existing_local_directory(path).is_some_and(|path| external_folder_allowed(&path))
+            });
+        }
+        Ok(())
+    }
+
     pub fn reports_category(&self, file: &ModelFile) -> bool {
         model_category(file).is_some_and(|category| self.files.contains_key(category))
     }
 
     pub fn has(&self, file: &ModelFile) -> bool {
-        model_category(file)
-            .and_then(|category| self.files.get(category))
-            .is_some_and(|names| {
-                names
-                    .iter()
-                    .any(|name| name.rsplit(['/', '\\']).next() == Some(file.filename))
-            })
+        model_category(file).is_some_and(|category| self.has_filename(category, file.filename))
+    }
+
+    pub(crate) fn has_filename(&self, category: &str, filename: &str) -> bool {
+        self.files.get(category).is_some_and(|names| {
+            names
+                .iter()
+                .any(|name| name.rsplit(['/', '\\']).next() == Some(filename))
+        })
+    }
+
+    pub(crate) fn has_category(&self, category: &str) -> bool {
+        self.files.contains_key(category)
     }
 
     pub fn paths_reported(&self) -> bool {
@@ -88,6 +141,15 @@ impl Library {
     ) -> Result<PathBuf, String> {
         let category =
             model_category(file).ok_or("This download has an invalid model category.")?;
+        self.destination_in_category(requested, fallback, category)
+    }
+
+    pub(crate) fn destination_in_category(
+        &self,
+        requested: Option<&Path>,
+        fallback: &Path,
+        category: &str,
+    ) -> Result<PathBuf, String> {
         let Some(paths) = self.category_paths(category) else {
             return category_location(&requested.unwrap_or(fallback).join(category))
                 .ok_or_else(|| "Choose the model folder used by this ComfyUI build.".into());
@@ -432,6 +494,61 @@ mod tests {
 
     fn pack() -> &'static [ModelFile] {
         crate::models::STARTER_PIPELINES[0].files
+    }
+
+    #[test]
+    fn inventory_pages_keep_registered_folders_and_match_only_catalog_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = &pack()[0];
+        let category = model_category(file).unwrap().to_owned();
+        let first = format!("a/{}", file.filename);
+        let mut names = vec![first.clone()];
+        names.extend((0..100).map(|i| format!("custom-{i:03}.safetensors")));
+        let library = Library {
+            files: BTreeMap::from([(category.clone(), names)]),
+            paths: Some(BTreeMap::from([(
+                category.clone(),
+                vec![temp.path().to_path_buf()],
+            )])),
+        };
+        let page = library.inventory_page(0);
+        assert_eq!(page["models"].as_array().unwrap().len(), 100);
+        assert_eq!(page["models"][0]["id"], first);
+        assert_eq!(page["models"][0]["catalog_links"], json!([file.source]));
+        assert_eq!(page["registered_folders"][&category], json!([temp.path()]));
+        assert_eq!(page["next_offset"], 100);
+        let page = library.inventory_page(100);
+        assert_eq!(page["models"][0]["id"], "custom-099.safetensors");
+        assert_eq!(page["models"][0]["catalog_links"], json!([]));
+        assert!(page["next_offset"].is_null());
+    }
+
+    #[test]
+    fn agent_transfers_require_reported_existing_local_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let fallback = root.join("models");
+        let unregistered = fallback.join("diffusion_models");
+        fs::create_dir_all(&unregistered).unwrap();
+        let mut library = Library::default();
+        assert!(library.require_registered_folders().is_err());
+        // Path::join normalizes parent segments on Windows verbatim paths.
+        let separator = std::path::MAIN_SEPARATOR;
+        let traversal = format!(
+            "{}{separator}other{separator}..{separator}models{separator}diffusion_models",
+            root.display()
+        );
+        library.paths = reported_paths(&json!({
+            "diffusion_models": [root.join("missing").to_string_lossy(), traversal]
+        }));
+        library.require_registered_folders().unwrap();
+        assert!(library.destination(None, &fallback, &pack()[0]).is_err());
+        library.paths = reported_paths(&json!({"diffusion_models": [unregistered]}));
+        library.require_registered_folders().unwrap();
+        assert_eq!(
+            library.destination(None, &fallback, &pack()[0]).unwrap(),
+            unregistered
+        );
     }
 
     #[test]

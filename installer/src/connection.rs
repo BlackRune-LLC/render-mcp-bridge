@@ -1,8 +1,14 @@
-use crate::setup::{self, Installed};
+use crate::server_lifecycle::OwnedProcess;
+use crate::{
+    host_control,
+    setup::{self, Installed},
+};
+use eframe::egui;
 use std::ffi::OsStr;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, TcpListener};
-use std::process::{Child, Command, Stdio};
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -31,13 +37,21 @@ impl Client {
 }
 
 pub struct RunningBridge {
-    child: Child,
-    marker: tempfile::NamedTempFile,
+    pub(crate) process: OwnedProcess,
+    pub(crate) mcp_url: String,
+    _marker: Option<tempfile::NamedTempFile>,
+    id: String,
+    app_dir: PathBuf,
     settings: setup::Settings,
+    pub(crate) control: Option<host_control::Channel>,
 }
 
 impl RunningBridge {
-    fn start(installed: &Installed, settings: &setup::Settings) -> Result<Self, String> {
+    fn start(
+        installed: &Installed,
+        settings: &setup::Settings,
+        panel: Option<&egui::Context>,
+    ) -> Result<Self, String> {
         require_managed_server(installed)?;
         let port = available_port(installed)?;
         let marker = tempfile::NamedTempFile::new_in(&installed.app_dir)
@@ -46,31 +60,87 @@ impl RunningBridge {
             .path()
             .file_name()
             .ok_or("Could not prepare a Bridge session ID.")?;
-        let child = managed_server_command(installed, settings, id, port)
-            .spawn()
+        let mut command = managed_server_command(installed, settings, id, port);
+        let control = if let Some(ctx) = panel {
+            let (channel, config) = host_control::Channel::open(ctx.clone())
+                .map_err(|_| "Could not open the desktop app's local control channel.")?;
+            command.env(host_control::CONTROL_ENV, config);
+            Some(channel)
+        } else {
+            None
+        };
+        let process = OwnedProcess::spawn(&mut command)
             .map_err(|_| "Could not start Render Bridge. Run the copied start command in a terminal for details.")?;
         Ok(Self {
-            child,
-            marker,
+            process,
+            mcp_url: installed.mcp_url.clone(),
+            id: id.to_string_lossy().into_owned(),
+            _marker: Some(marker),
+            app_dir: installed.app_dir.clone(),
             settings: settings.clone(),
+            control,
         })
     }
 
     pub fn id(&self) -> String {
-        self.marker
-            .path()
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned()
+        self.id.clone()
     }
 
     pub fn is_running(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+        self.process.is_running()
     }
 
     pub fn backend_url(&self) -> &str {
         &self.settings.comfy_url
+    }
+
+    pub(crate) fn matches_settings(&self, settings: &setup::Settings) -> bool {
+        &self.settings == settings
+    }
+
+    pub(crate) fn matches_installation(
+        &self,
+        installed: &Installed,
+        settings: &setup::Settings,
+    ) -> bool {
+        self.app_dir == installed.app_dir
+            && self.mcp_url == installed.mcp_url
+            && self.matches_settings(settings)
+    }
+}
+
+#[cfg(windows)]
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct RecoverableBridge {
+    identity: crate::server_lifecycle::JobKeeper,
+    mcp_url: String,
+    app_dir: PathBuf,
+    settings: setup::Settings,
+    id: String,
+    control: Option<host_control::ChannelCredentials>,
+}
+
+#[cfg(windows)]
+impl RecoverableBridge {
+    pub(crate) fn recover_process(self) -> Option<OwnedProcess> {
+        OwnedProcess::recover(self.identity)
+    }
+
+    pub(crate) fn reopen(self, ctx: &egui::Context) -> Option<RunningBridge> {
+        let process = OwnedProcess::recover(self.identity)?;
+        let control = self
+            .control
+            .clone()
+            .and_then(|credentials| host_control::Channel::restore(ctx.clone(), credentials).ok());
+        Some(RunningBridge {
+            process,
+            mcp_url: self.mcp_url,
+            _marker: None,
+            id: self.id,
+            app_dir: self.app_dir,
+            settings: self.settings,
+            control,
+        })
     }
 }
 
@@ -103,13 +173,14 @@ fn managed_server_command(
             "RENDER_BRIDGE_PANEL_MANAGED",
             if cfg!(windows) { "1" } else { "0" },
         )
+        .env_remove(host_control::CONTROL_ENV)
         .env_remove(PIPELINE_DATA_DIR);
     // The installation's server.json decides where a managed server listens.
     for variable in SERVER_VARIABLES {
         command.env_remove(variable);
     }
     #[cfg(windows)]
-    if crate::shortcuts::existing_monitor_executable(&installed.data_dir).is_ok() {
+    if crate::shortcuts::installed_or_legacy_app(&installed.data_dir).is_ok() {
         command.env(PIPELINE_DATA_DIR, &installed.data_dir);
     }
     command
@@ -117,15 +188,20 @@ fn managed_server_command(
 
 impl Drop for RunningBridge {
     fn drop(&mut self) {
-        drop(self.child.stdin.take());
+        if !self.process.owns_shutdown() {
+            return;
+        }
+        if let Some(child) = &mut self.process.child {
+            drop(child.stdin.take());
+        } else {
+            let _ = self.process.stop();
+            return;
+        }
         let deadline = Instant::now() + Duration::from_secs(3);
         while self.is_running() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(40));
         }
-        if self.is_running() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+        let _ = self.process.stop();
     }
 }
 
@@ -143,7 +219,7 @@ fn available_port(installed: &Installed) -> Result<u16, String> {
         .ok_or("The Bridge port is missing.")?;
     TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|error| {
         if error.kind() == ErrorKind::AddrInUse {
-            format!("Port {port} is already in use. Stop the other listener or reopen setup with a different MCP_PORT.")
+            format!("Another program is using Render Bridge's port {port}. Close that program or reopen setup with a different MCP_PORT.")
         } else {
             format!("Could not listen on port {port}. Check your permissions or reopen setup with a different MCP_PORT.")
         }
@@ -165,11 +241,26 @@ pub fn bridge_is_listening(installed: &Installed) -> bool {
     })
 }
 
+pub(crate) fn jobs_active(endpoint: &str) -> Result<bool, String> {
+    let origin = endpoint
+        .strip_suffix("/mcp")
+        .ok_or("The Bridge MCP URL is invalid.")?;
+    let origin = setup::validate_comfy_url(origin)?;
+    let agent = setup::loopback_agent(Duration::from_secs(2));
+    let health = setup::fetch_json(&agent, &origin, "/health")
+        .filter(|health| health["mcp"] == "ok")
+        .ok_or("Could not check the Bridge job status.")?;
+    health["jobs_active"]
+        .as_bool()
+        .ok_or_else(|| "The Bridge runtime did not report active job status.".into())
+}
+
 pub fn start_and_verify(
     installed: &Installed,
     running: &mut Option<RunningBridge>,
     clients: &[Client],
     codex_profile: &str,
+    panel: Option<&egui::Context>,
 ) -> Result<serde_json::Value, String> {
     require_managed_server(installed)?;
     validate_client_options(clients, codex_profile)?;
@@ -186,7 +277,7 @@ pub fn start_and_verify(
         .is_some_and(|bridge| bridge.settings == settings && bridge.is_running())
     {
         *running = None;
-        *running = Some(RunningBridge::start(installed, &settings)?);
+        *running = Some(RunningBridge::start(installed, &settings, panel)?);
     }
     let bridge = running.as_ref().ok_or("Render Bridge did not start.")?;
     let mut result =
@@ -358,7 +449,8 @@ mod tests {
         };
 
         assert_eq!(pipeline_target(), Some(None));
-        crate::shortcuts::install_current_monitor(state.path()).unwrap();
+        crate::uninstall::mark_install(state.path()).unwrap();
+        crate::shortcuts::install_current_app(state.path()).unwrap();
         assert_eq!(
             pipeline_target(),
             Some(Some(state.path().as_os_str().to_os_string()))

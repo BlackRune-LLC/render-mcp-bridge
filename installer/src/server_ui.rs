@@ -123,7 +123,10 @@ impl ServerEditor {
 
     /// The options as typed, or why they cannot be saved.
     pub(crate) fn edited(&self) -> Result<ServerOptions, String> {
-        let mut options = ServerOptions::default();
+        let mut options = ServerOptions {
+            idle_stop_min: self.options.idle_stop_min,
+            ..ServerOptions::default()
+        };
         for (index, (name, ..)) in LIMITS.iter().enumerate() {
             let text = self.numbers[index].trim();
             if text.is_empty() {
@@ -137,7 +140,11 @@ impl ServerEditor {
             }
         }
         options.unload_local_llms = self.unload_local_llms;
-        options.ram_fallback = (!self.ram_fallback).then_some(false);
+        options.ram_fallback = if self.ram_fallback {
+            self.options.ram_fallback.filter(|enabled| *enabled)
+        } else {
+            Some(false)
+        };
         if self.network {
             options.network_address = self.address.trim().to_owned();
             if options.network_address.is_empty() {
@@ -152,6 +159,11 @@ impl ServerEditor {
     pub(crate) fn changed(&self) -> bool {
         self.edited()
             .map_or(true, |options| options != self.options)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn has_unsaved_changes(&self) -> bool {
+        self.loaded.is_some() && self.changed()
     }
 
     /// Save the typed options to `data`.
@@ -394,7 +406,7 @@ impl ServerEditor {
         caption(
             ui,
             if self.ram_fallback {
-                "The job runs slower and the agent is told why. It is refused when system RAM is below its floor too."
+                "ComfyUI can offload weights if its mode supports it. The Bridge estimates spill above the RAM reserve."
             } else {
                 "A job is refused when the GPU is still short, and the agent is told why."
             },

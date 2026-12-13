@@ -30,6 +30,7 @@ struct Transfer {
     cancel: Arc<AtomicBool>,
     bytes: Arc<AtomicU64>,
     total: Arc<AtomicU64>,
+    file_progress: Arc<model_download::FileProgress>,
     name: &'static str,
     verifying: bool,
     resume: Vec<Target>,
@@ -51,6 +52,7 @@ enum ModelTab {
 
 #[derive(Default)]
 pub struct ModelManager {
+    pub(crate) catalog: crate::catalog_control::Catalog,
     connection: Option<Connection>,
     selected: Option<PathBuf>,
     destination_changed: bool,
@@ -71,14 +73,93 @@ pub struct ModelManager {
 }
 
 impl ModelManager {
+    #[cfg(all(test, windows))]
+    pub(crate) fn review_fixture(backend: &str, data_dir: &Path) -> Self {
+        let mut library = Library::default();
+        for (category, family) in [
+            ("diffusion_models", "image"),
+            ("loras", "motion"),
+            ("vae", "vae"),
+        ] {
+            library.files.insert(
+                category.into(),
+                (1..=18)
+                    .map(|index| format!("example-{family}-{index:02}.safetensors"))
+                    .collect(),
+            );
+        }
+        Self {
+            connection: Some(Connection {
+                url: backend.into(),
+                default_root: PathBuf::new(),
+                data_dir: Some(data_dir.into()),
+            }),
+            library: Some(library),
+            ..Self::default()
+        }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn quit_progress(&self) -> (String, u64, u64) {
+        if let Some(transfer) = &self.transfer {
+            if let Some(file) = transfer
+                .file_progress
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+            {
+                return file;
+            }
+            return (
+                transfer.name.into(),
+                transfer.bytes.load(Ordering::Relaxed),
+                transfer.total.load(Ordering::Relaxed),
+            );
+        }
+        self.catalog
+            .quit_progress()
+            .unwrap_or_else(|| ("Model download".into(), 0, 0))
+    }
+
     pub fn downloading(&self) -> bool {
-        self.transfer.is_some()
+        self.transfer.is_some() || self.catalog.downloading()
     }
 
     pub fn cancel(&self) {
+        self.catalog.cancel();
         if let Some(transfer) = &self.transfer {
             transfer.cancel.store(true, Ordering::Relaxed);
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn pause_for_quit(&mut self) {
+        self.catalog.pause_for_quit();
+        if let Some(transfer) = &self.transfer {
+            transfer.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn desktop_transfer_active(&self) -> bool {
+        self.transfer.is_some()
+    }
+
+    pub(crate) fn handle_catalog(
+        &mut self,
+        operation: crate::catalog_control::Operation,
+        installed: crate::setup::Installed,
+        settings: crate::setup::Settings,
+        ctx: &egui::Context,
+        reply: crate::host_control::Reply,
+    ) {
+        self.catalog.handle(
+            operation,
+            installed,
+            settings,
+            self.transfer.is_some(),
+            ctx,
+            reply,
+        );
     }
 
     pub fn destination_change(&self) -> Option<Option<&Path>> {
@@ -129,6 +210,9 @@ impl ModelManager {
     }
 
     pub fn update(&mut self, ctx: &egui::Context) {
+        if self.catalog.update() {
+            self.refresh(ctx);
+        }
         if let Some(scan) = &self.scan {
             match scan.try_recv() {
                 Ok(Ok(library)) => {
@@ -220,6 +304,8 @@ impl ModelManager {
         let worker_cancel = Arc::clone(&cancel);
         let worker_bytes = Arc::clone(&bytes);
         let worker_total = Arc::clone(&total);
+        let file_progress = Arc::new(model_download::FileProgress::default());
+        let worker_file = file_progress.clone();
         let (sender, result) = mpsc::channel();
         let ctx = ctx.clone();
         if thread::Builder::new()
@@ -232,7 +318,13 @@ impl ModelManager {
                 let outcome = if verifying {
                     model_download::verify(&targets, &worker_cancel, progress).map(Work::Verified)
                 } else {
-                    model_download::install(&targets, &worker_cancel, progress).map(Work::Installed)
+                    model_download::install_with_progress(
+                        &targets,
+                        &worker_cancel,
+                        progress,
+                        Some(&worker_file),
+                    )
+                    .map(Work::Installed)
                 };
                 let _ = sender.send(outcome);
                 ctx.request_repaint();
@@ -244,6 +336,7 @@ impl ModelManager {
                 cancel,
                 bytes,
                 total,
+                file_progress,
                 name,
                 verifying,
                 resume,
@@ -322,7 +415,7 @@ impl ModelManager {
         if self.connection.is_none() {
             caption(
                 ui,
-                "Choose a running ComfyUI build in Render Bridge Setup to manage its models.",
+                "Choose a running ComfyUI build in setup to manage its models.",
             );
             return;
         }
@@ -454,7 +547,7 @@ impl ModelManager {
             ui.heading("Model library");
             caption(
                 ui,
-                "Choose a running ComfyUI build in Render Bridge Setup to manage its models.",
+                "Choose a running ComfyUI build in setup to manage its models.",
             );
             return;
         }
@@ -720,16 +813,44 @@ impl ModelManager {
             } else {
                 viewport * 0.55
             };
-            let list_height = preferred.clamp(128.0, 520.0);
+            let list_height = if viewport >= 760.0 {
+                (ui.clip_rect().bottom() - ui.next_widget_position().y - 12.0).max(128.0)
+            } else {
+                preferred.clamp(128.0, 520.0)
+            };
+            let width = ui.available_width();
+            let columns = if width >= 990.0 {
+                3
+            } else if width >= 880.0 {
+                2
+            } else {
+                1
+            };
+            let columns = columns.min(raw_files.len());
             egui::ScrollArea::vertical()
                 .id_salt("workspace-model-files")
                 .max_height(list_height)
                 .min_scrolled_height(128.0)
-                .show_rows(ui, FILE_ROW_HEIGHT, raw_files.len(), |ui, rows| {
-                    for index in rows {
-                        self.workspace_item_row(ui, &raw_files[index]);
-                    }
-                });
+                .show_rows(
+                    ui,
+                    FILE_ROW_HEIGHT,
+                    raw_files.len().div_ceil(columns),
+                    |ui, rows| {
+                        for row in rows {
+                            let first = row * columns;
+                            if columns == 1 {
+                                self.workspace_item_row(ui, &raw_files[first]);
+                            } else {
+                                let end = (first + columns).min(raw_files.len());
+                                ui.columns(columns, |cells| {
+                                    for (item, cell) in raw_files[first..end].iter().zip(cells) {
+                                        self.workspace_item_row(cell, item);
+                                    }
+                                });
+                            }
+                        }
+                    },
+                );
         }
     }
 
@@ -751,7 +872,7 @@ impl ModelManager {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.search)
                             .desired_width(ui.available_width())
-                            .frame(false)
+                            .frame(egui::Frame::NONE)
                             .hint_text("Search models or filenames"),
                     );
                 });
@@ -1764,6 +1885,7 @@ mod tests {
                     cancel: Arc::new(AtomicBool::new(true)),
                     bytes: Arc::new(AtomicU64::new(1)),
                     total: Arc::new(AtomicU64::new(2)),
+                    file_progress: Arc::default(),
                     name: "Fixture pack",
                     verifying: false,
                     resume: vec![Target::new(
@@ -1817,7 +1939,8 @@ mod tests {
         let input = egui::RawInput {
             events: vec![egui::Event::AccessKitActionRequest(ActionRequest {
                 action: Action::Click,
-                target: *target,
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: *target,
                 data: None,
             })],
             ..Default::default()

@@ -210,13 +210,14 @@ pub(crate) fn check_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Serialize)]
 pub struct CopySummary {
     library: Option<usize>,
     backup: Option<usize>,
     existing: usize,
     links: usize,
     problems: usize,
+    #[serde(skip_serializing)]
     first_problem: Option<String>,
 }
 
@@ -262,6 +263,16 @@ pub fn copy_generated(
     input_dir: &Path,
     data_dir: &Path,
     folders: &AssetFolders,
+) -> Result<CopySummary, String> {
+    copy_generated_with_progress(output_dir, input_dir, data_dir, folders, |_| {})
+}
+
+pub(crate) fn copy_generated_with_progress(
+    output_dir: &Path,
+    input_dir: &Path,
+    data_dir: &Path,
+    folders: &AssetFolders,
+    mut progress: impl FnMut(&CopySummary),
 ) -> Result<CopySummary, String> {
     if folders.library.is_none() && folders.backup.is_none() {
         return Err(
@@ -322,6 +333,7 @@ pub fn copy_generated(
                 Ok(_) => summary.links += 1,
                 Err(error) => summary.issue(&child, &error),
             }
+            progress(&summary);
         }
     }
     Ok(summary)
@@ -459,7 +471,12 @@ mod tests {
         };
         validate(&output, &input, &data, &folders).unwrap();
         assert!(!data.exists());
-        let summary = copy_generated(&output, &input, &data, &folders).unwrap();
+        let mut progress = None;
+        let summary = copy_generated_with_progress(&output, &input, &data, &folders, |current| {
+            progress = Some((current.library, current.backup, current.existing));
+        })
+        .unwrap();
+        assert_eq!(progress, Some((Some(0), Some(1), 1)));
         assert_eq!(
             (summary.library, summary.backup, summary.existing),
             (Some(0), Some(1), 1)

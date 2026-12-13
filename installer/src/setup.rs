@@ -158,7 +158,7 @@ fn home_dir() -> Option<PathBuf> {
     environment_path(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
 }
 
-fn resolve_path(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn resolve_path(path: &Path) -> io::Result<PathBuf> {
     if let (Ok(suffix), Some(home)) = (path.strip_prefix("~"), home_dir()) {
         return absolute(home.join(suffix));
     }
@@ -280,10 +280,18 @@ pub(crate) fn relocate_legacy_install(data: &Path, mut report: impl FnMut(&str))
     // Only an app that was already listed understands --uninstall: one from
     // before 0.3.0 stays unlisted until the update installs the new app.
     let monitor = crate::shortcuts::monitor_executable(&current);
-    if crate::app_registration::is_registered(&legacy) && monitor.is_file() {
-        let _ = crate::app_registration::register(&current, &monitor);
+    if crate::app_registration::is_registered(&legacy)
+        && monitor.is_file()
+        && let Err(error) = crate::app_registration::register(&current, &monitor)
+    {
+        report(&error);
     }
-    let _ = crate::app_registration::unregister(&legacy);
+    // The old folder has moved, so an entry for it would name a missing
+    // program. Without the new entry the app is unlisted until setup or the
+    // update registers it.
+    if let Err(error) = crate::app_registration::unregister(&legacy) {
+        report(&error);
+    }
     current
 }
 
@@ -689,12 +697,56 @@ fn model_available(data: &Value, node: &str, field: &str, filename: &str) -> Opt
 }
 
 pub(crate) fn loopback_agent(timeout: Duration) -> ureq::Agent {
-    ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(0)
         .timeout_global(Some(timeout))
-        .build()
-        .into()
+        .build();
+    ureq::Agent::with_parts(
+        config,
+        ureq::unversioned::transport::DefaultConnector::new(),
+        LoopbackResolver,
+    )
+}
+
+/// Resolves loopback hosts on the calling thread and refuses every other host.
+///
+/// ureq's default resolver starts a new thread for each request that has a
+/// timeout, so every queue check and status probe started one. In this OpenGL
+/// app each new thread can leave graphics driver memory behind, which made the
+/// monitor grow for as long as it ran. A loopback name resolves without the
+/// network, so it needs no timeout and no thread.
+#[derive(Debug)]
+struct LoopbackResolver;
+
+impl ureq::unversioned::resolver::Resolver for LoopbackResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        if !uri.host().is_some_and(is_loopback_host) {
+            return Err(ureq::Error::HostNotFound);
+        }
+        // The default resolver resolves on this thread when no timeout applies.
+        let timeout = ureq::unversioned::transport::NextTimeout {
+            after: ureq::unversioned::transport::time::Duration::NotHappening,
+            ..timeout
+        };
+        ureq::unversioned::resolver::DefaultResolver::default().resolve(uri, config, timeout)
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let address = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    address.eq_ignore_ascii_case("localhost")
+        || address
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
 pub struct Probe {
@@ -1139,7 +1191,7 @@ pub(crate) fn saved_mcp_port(data_dir: &Path) -> u16 {
     mcp_port_with_env(data_dir, None).unwrap_or(DEFAULT_MCP_PORT)
 }
 
-fn mcp_port(data_dir: &Path) -> Result<u16, String> {
+pub(crate) fn mcp_port(data_dir: &Path) -> Result<u16, String> {
     let raw_port = env::var("MCP_PORT").ok();
     mcp_port_with_env(data_dir, raw_port.as_deref())
 }
@@ -1185,6 +1237,21 @@ fn save_mcp_port(data_dir: &Path, port: u16) -> Result<(), String> {
     Ok(())
 }
 
+pub(crate) fn mcp_token_path(data_dir: &Path) -> Result<PathBuf, String> {
+    if let Some(path) = environment_path("MCP_TOKEN_FILE") {
+        let path = if path.is_absolute() || path.starts_with("~") {
+            path
+        } else {
+            // A relative override used to resolve inside the legacy app.
+            data_dir.join("app").join(path)
+        };
+        resolve_path(&path)
+            .map_err(|_| "The configured MCP token path could not be resolved.".into())
+    } else {
+        Ok(data_dir.join("token.txt"))
+    }
+}
+
 fn installation(
     data_dir: &Path,
     app_dir: PathBuf,
@@ -1192,17 +1259,7 @@ fn installation(
     settings: &Settings,
 ) -> Result<Installed, String> {
     let python = venv_python(&app_dir);
-    let token_path = if let Some(path) = environment_path("MCP_TOKEN_FILE") {
-        let path = if path.is_absolute() || path.starts_with("~") {
-            path
-        } else {
-            // A relative override used to resolve inside the legacy app.
-            data_dir.join("app").join(path)
-        };
-        resolve_path(&path).map_err(|_| "The configured MCP token path could not be resolved.")?
-    } else {
-        data_dir.join("token.txt")
-    };
+    let token_path = mcp_token_path(data_dir)?;
     let pause_flag = effective_pause_flag(
         data_dir,
         &app_dir,
@@ -1591,9 +1648,14 @@ pub fn install(
         }
         save_mcp_port(&data_dir, port)?;
         #[cfg(windows)]
-        activate_windows_runtime(&data_dir, staging, &settings, || {
-            crate::update_handoff::replace_monitor(&installed)
-        })?;
+        {
+            let mut migration_warnings = Vec::new();
+            activate_windows_runtime(&data_dir, staging, &settings, || {
+                migration_warnings = crate::update_handoff::replace_monitor(&installed)?;
+                Ok(())
+            })?;
+            installed.warnings.extend(migration_warnings);
+        }
         #[cfg(not(windows))]
         activate_runtime(&data_dir, staging, &settings)
             .map_err(|_| "Could not activate the verified runtime. Retry setup.")?;
@@ -1694,12 +1756,32 @@ pub fn upgrade_existing(
     Ok(installed)
 }
 
+#[cfg(all(test, windows))]
+mod upgrade_fixtures;
+
+#[cfg(all(test, windows))]
+mod migration_faults;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
     use std::thread;
+
+    #[test]
+    fn loopback_agent_resolves_only_loopback_hosts() {
+        for host in ["localhost", "LocalHost", "127.0.0.1", "127.8.9.10", "[::1]"] {
+            assert!(is_loopback_host(host), "{host}");
+        }
+        for host in ["example.com", "localhost.example", "10.0.0.1", "[::2]", ""] {
+            assert!(!is_loopback_host(host), "{host}");
+        }
+        let refused = loopback_agent(Duration::from_secs(2))
+            .get("http://example.com/")
+            .call();
+        assert!(matches!(refused, Err(ureq::Error::HostNotFound)));
+    }
 
     #[test]
     fn moved_paths_replace_only_whole_folder_prefixes() {
@@ -1839,8 +1921,8 @@ mod tests {
         fs::write(data.path().join(ATTACH_ONLY), "").unwrap();
         assert!(!installed.may_manage_server());
         let mut running = None;
-        let error =
-            crate::connection::start_and_verify(&installed, &mut running, &[], "").unwrap_err();
+        let error = crate::connection::start_and_verify(&installed, &mut running, &[], "", None)
+            .unwrap_err();
         assert!(error.contains("external server"));
         assert!(running.is_none());
         #[cfg(windows)]

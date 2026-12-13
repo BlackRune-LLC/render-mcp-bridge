@@ -1,21 +1,33 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod app_image;
+mod app_preferences;
+#[cfg(windows)]
 mod app_registration;
 mod artwork;
 mod asset_folders;
 mod asset_ui;
 #[cfg(windows)]
 mod attached_mcp;
+mod catalog_control;
+mod cli;
+mod confirmation;
 mod connection;
+mod desktop_actions;
 mod diagnostics;
 mod discovery;
+mod engine_idle;
+mod external_model;
 mod first_render;
+mod host_control;
 mod icons;
 #[cfg(windows)]
 mod job_progress;
 mod jobs;
 mod jobs_panel;
+#[cfg(all(test, windows))]
+mod jobs_screenshots;
 mod model_apps;
 mod model_download;
 mod model_library;
@@ -28,16 +40,24 @@ mod pipeline_command;
 mod pipeline_ui;
 #[cfg(windows)]
 mod python_install;
+#[cfg(windows)]
+mod quit;
+#[cfg(windows)]
+mod quit_notice;
+mod server_lifecycle;
 mod server_options;
 #[cfg(windows)]
 mod server_ui;
 mod setup;
+#[cfg(windows)]
+mod setup_cleanup;
 mod shortcuts;
 #[cfg(windows)]
 mod startup;
 #[cfg(windows)]
 mod tailscale;
 mod theme;
+mod ui_scale;
 #[cfg(windows)]
 mod theme_ui;
 #[cfg(windows)]
@@ -54,6 +74,8 @@ mod update_ui;
 mod updates;
 #[cfg(windows)]
 mod utility_ui;
+#[cfg(windows)]
+mod windows_migration;
 mod workflow_editor;
 mod workflow_ui;
 
@@ -67,6 +89,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
+
+const APP_DESCRIPTION: &str = "Images, video and 3D for your AI agents, made on your own PC";
 
 const RAIL: Color32 = Color32::from_rgb(48, 36, 80);
 const RAIL_ACTIVE: Color32 = Color32::from_rgb(224, 212, 249);
@@ -138,7 +162,12 @@ enum Event {
     ),
     GamingModeChanged(Result<(), String>),
     #[cfg(windows)]
-    AttachedMcpChanged(VerificationTarget, attached_mcp::Action, Result<(), String>),
+    AttachedMcpChanged(
+        VerificationTarget,
+        attached_mcp::Action,
+        Option<TrackedServer>,
+        Result<(), String>,
+    ),
     TokenRotated(Result<(), String>),
     Progress(String),
     Finished(Result<Installed, String>),
@@ -156,7 +185,6 @@ enum QueueAction {
     StopBridge,
     #[cfg(windows)]
     StopAttached,
-    CloseWindow,
 }
 
 struct QueueDialog {
@@ -195,6 +223,9 @@ enum ServerAction {
     StartSilently,
     Stop,
     Exit,
+    CancelQuit,
+    QuitNow,
+    Uninstall,
 }
 
 #[cfg(windows)]
@@ -277,16 +308,23 @@ impl StartupSetting {
             self.assets.load(&installed.data_dir);
             self.server.reload(&installed.data_dir);
         }
-        match startup::enabled(&self.executable, &self.arguments) {
-            Ok(enabled) => {
-                self.enabled = Some(enabled);
-                self.error = None;
-            }
-            Err(message) => {
-                self.enabled = None;
-                self.error = Some(message);
-            }
+        let _ = self.refresh_startup_enabled();
+    }
+
+    fn refresh_startup_enabled(&mut self) -> Result<bool, String> {
+        let result = startup::enabled(&self.executable, &self.arguments);
+        self.enabled = result.as_ref().ok().copied();
+        self.error = result.as_ref().err().cloned();
+        result
+    }
+
+    fn set_startup_enabled(&mut self, enabled: bool) -> Result<(), String> {
+        let result = startup::set_enabled(&self.executable, &self.arguments, enabled);
+        if result.is_ok() {
+            self.enabled = Some(enabled);
         }
+        self.error = result.as_ref().err().cloned();
+        result
     }
 
     fn show(
@@ -306,10 +344,11 @@ impl StartupSetting {
                 .with_title("Render Bridge Settings")
                 .with_icon(icons::window_icon())
                 .with_inner_size(size)
-                .with_min_inner_size(size.min(egui::vec2(340.0, 270.0)))
+                .with_min_inner_size(size.min(SETTINGS_MIN_SIZE))
                 .with_clamp_size_to_monitor_size(true),
-            |ctx, class| {
-                if class == egui::ViewportClass::Embedded {
+            |viewport_ui, class| {
+                let ctx = viewport_ui.ctx();
+                if class == egui::ViewportClass::EmbeddedWindow {
                     let response = panel_modal(ctx, "render-bridge-settings").show(ctx, |ui| {
                         let viewport = ctx.content_rect();
                         ui.set_width((viewport.width() - 54.0).clamp(120.0, 500.0));
@@ -325,80 +364,92 @@ impl StartupSetting {
                     });
                     return response.inner || response.should_close();
                 }
-
-                let fill = theme::color(ctx, RAIL);
-                egui::TopBottomPanel::top("settings-title")
-                    .frame(
-                        Frame::new()
-                            .fill(fill)
-                            .inner_margin(egui::Margin::symmetric(14, 4)),
-                    )
-                    .show(ctx, |ui| {
-                        ui.horizontal(|ui| {
-                            bridge_mark(ui);
-                            ui.label(
-                                RichText::new("Render Bridge")
-                                    .size(17.0)
-                                    .strong()
-                                    .color(theme::on_fill(fill)),
-                            );
-                        });
-                    });
-                let surface = theme::color(ctx, SURFACE);
-                let roomy = ctx.content_rect().width() >= SETTINGS_RAIL_MIN_WIDTH;
-                if roomy {
-                    egui::SidePanel::left("settings-navigation")
-                        .exact_width(160.0)
-                        .resizable(false)
-                        .frame(
-                            Frame::new()
-                                .fill(fill)
-                                .stroke(Stroke::new(1.0_f32, theme::color(ctx, LINE)))
-                                .inner_margin(egui::Margin::symmetric(11, 15)),
-                        )
-                        .show(ctx, |ui| {
-                            ui.label(theme::strong("Settings", 22.0).color(theme::on_fill(fill)));
-                            ui.add_space(7.0);
-                            self.navigation(ui, true);
-                        });
-                } else {
-                    egui::TopBottomPanel::top("settings-navigation")
-                        .frame(
-                            Frame::new()
-                                .fill(surface)
-                                .inner_margin(egui::Margin::symmetric(8, 5)),
-                        )
-                        .show(ctx, |ui| self.navigation(ui, false));
-                }
-                let done = egui::TopBottomPanel::bottom("settings-actions")
-                    .frame(
-                        Frame::new()
-                            .fill(surface)
-                            .inner_margin(egui::Margin::symmetric(14, 8)),
-                    )
-                    .show(ctx, Self::actions)
-                    .inner;
-                egui::CentralPanel::default()
-                    .frame(
-                        Frame::new()
-                            .fill(theme::color(ctx, CREAM))
-                            .inner_margin(egui::Margin::same(14)),
-                    )
-                    .show(ctx, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt(self.selected.title())
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| self.contents(ui, appearance, data_dir, installed));
-                    });
-                done || ctx.input(|input| {
-                    input.viewport().close_requested() || input.key_pressed(egui::Key::Escape)
-                })
+                self.window_contents(ctx, appearance, data_dir, installed)
             },
         );
         if closed {
             self.open = false;
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
+    }
+
+    fn window_contents(
+        &mut self,
+        ctx: &egui::Context,
+        appearance: &mut egui::ThemePreference,
+        data_dir: Option<&Path>,
+        installed: Option<&Installed>,
+    ) -> bool {
+        let fill = theme::color(ctx, RAIL);
+        egui::Panel::top("settings-title")
+            .frame(
+                Frame::new()
+                    .fill(fill)
+                    .inner_margin(egui::Margin::symmetric(14, 4)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    bridge_mark(ui);
+                    ui.label(
+                        RichText::new("Render Bridge")
+                            .size(17.0)
+                            .strong()
+                            .color(theme::on_fill(fill)),
+                    );
+                });
+            });
+        let surface = theme::color(ctx, SURFACE);
+        let viewport = ctx.content_rect().size();
+        document_gutters(ctx, "settings-gutters", 1000.0);
+        let roomy = viewport.x >= SETTINGS_RAIL_MIN_WIDTH && viewport.y >= SETTINGS_RAIL_MIN_HEIGHT;
+        if roomy {
+            egui::Panel::left("settings-navigation")
+                .exact_size(160.0)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(
+                    Frame::new()
+                        .fill(fill)
+                        .stroke(Stroke::new(1.0_f32, theme::color(ctx, LINE)))
+                        .inner_margin(egui::Margin::symmetric(11, 15)),
+                )
+                .show(ctx, |ui| {
+                    ui.label(theme::strong("Settings", 22.0).color(theme::on_fill(fill)));
+                    ui.add_space(7.0);
+                    self.navigation(ui, true);
+                });
+        } else {
+            egui::Panel::top("settings-navigation")
+                .frame(
+                    Frame::new()
+                        .fill(surface)
+                        .inner_margin(egui::Margin::symmetric(8, 5)),
+                )
+                .show(ctx, |ui| self.navigation(ui, false));
+        }
+        let done = egui::Panel::bottom("settings-actions")
+            .frame(
+                Frame::new()
+                    .fill(surface)
+                    .inner_margin(egui::Margin::symmetric(14, 8)),
+            )
+            .show(ctx, Self::actions)
+            .inner;
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(theme::color(ctx, CREAM))
+                    .inner_margin(egui::Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(self.selected.title())
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.contents(ui, appearance, data_dir, installed));
+            });
+        done || ctx.input(|input| {
+            input.viewport().close_requested() || input.key_pressed(egui::Key::Escape)
+        })
     }
 
     fn navigation(&mut self, ui: &mut Ui, rail: bool) {
@@ -465,15 +516,8 @@ impl StartupSetting {
                     if settings_choice(ui, label, *appearance == preference, 70.0).clicked()
                         && *appearance != preference
                     {
-                        match theme::save(data_dir, preference) {
-                            Ok(()) => {
-                                *appearance = preference;
-                                self.appearance_error = None;
-                                ui.ctx().set_theme(preference);
-                                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
-                            }
-                            Err(error) => self.appearance_error = Some(error),
-                        }
+                        self.appearance_error =
+                            apply_appearance(ui.ctx(), appearance, data_dir, preference).err();
                     }
                 }
             });
@@ -496,13 +540,7 @@ impl StartupSetting {
                 )
                 .changed()
             {
-                match startup::set_enabled(&self.executable, &self.arguments, enabled) {
-                    Ok(()) => {
-                        self.enabled = Some(enabled);
-                        self.error = None;
-                    }
-                    Err(message) => self.error = Some(message),
-                }
+                let _ = self.set_startup_enabled(enabled);
             }
             caption(
                 ui,
@@ -609,6 +647,25 @@ impl StartupSetting {
         });
 
         card(ui, |ui| {
+            field_label(ui, "Repair");
+            caption(
+                ui,
+                "Stop the server and exit the tray app before applying a repair.",
+            );
+            if secondary(ui, "Open setup", true).clicked() {
+                self.message = Some(app_image::installed(&installed.data_dir).and_then(|app| {
+                    setup::quiet_command(app)
+                        .arg("--data-dir")
+                        .arg(&installed.data_dir)
+                        .current_dir(&installed.data_dir)
+                        .spawn()
+                        .map(|_| "Setup opened.")
+                        .map_err(|_| "Could not open setup. Try again.".to_owned())
+                }));
+            }
+        });
+
+        card(ui, |ui| {
             field_label(ui, "Configuration file");
             caption(
                 ui,
@@ -632,6 +689,11 @@ impl StartupSetting {
             });
             ui.hyperlink_to("Server and model settings", SETTINGS_GUIDE);
         });
+        if secondary(ui, "Uninstall Render Bridge", true).clicked() {
+            self.message = uninstall_ui::start_temporary_copy(&installed.data_dir)
+                .err()
+                .map(Err);
+        }
     }
 
     fn server(&mut self, ui: &mut Ui, installed: Option<&Installed>) {
@@ -698,6 +760,20 @@ impl StartupSetting {
         })
         .inner
     }
+}
+
+#[cfg(windows)]
+fn apply_appearance(
+    ctx: &egui::Context,
+    appearance: &mut egui::ThemePreference,
+    data_dir: Option<&Path>,
+    preference: egui::ThemePreference,
+) -> Result<(), String> {
+    theme::save(data_dir, preference)?;
+    *appearance = preference;
+    ctx.set_theme(preference);
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -843,12 +919,8 @@ impl SettingsDiagnostics {
 
 #[cfg(windows)]
 fn settings_choice(ui: &mut Ui, label: &str, selected: bool, width: f32) -> egui::Response {
-    let fill = theme::color(ui.ctx(), if selected { LIME } else { SURFACE });
-    let text = if selected {
-        theme::on_fill(fill)
-    } else {
-        theme::color(ui.ctx(), INK)
-    };
+    let fill = theme::color(ui.ctx(), if selected { RAIL_ACTIVE } else { SURFACE });
+    let text = theme::color(ui.ctx(), INK);
     ui.add(
         egui::Button::new(RichText::new(label).color(text).strong())
             .selected(selected)
@@ -872,15 +944,20 @@ fn settings_rail_choice(
     });
     let fill = theme::color(
         ui.ctx(),
-        if selected {
-            LIME
-        } else if response.hovered() {
+        if selected || response.hovered() {
             RAIL_ACTIVE
         } else {
             RAIL
         },
     );
-    let ink = theme::on_fill(fill);
+    let ink = theme::color(
+        ui.ctx(),
+        if selected || response.hovered() {
+            INK
+        } else {
+            RAIL_TEXT
+        },
+    );
     let focus = if response.has_focus() {
         Stroke::new(2.0_f32, theme::color(ui.ctx(), VIOLET))
     } else {
@@ -1050,6 +1127,10 @@ fn theme_preview(ui: &mut Ui) {
 
 #[cfg(windows)]
 const SETTINGS_RAIL_MIN_WIDTH: f32 = 520.0;
+#[cfg(windows)]
+const SETTINGS_RAIL_MIN_HEIGHT: f32 = 420.0;
+#[cfg(windows)]
+const SETTINGS_MIN_SIZE: Vec2 = Vec2::new(340.0, 320.0);
 
 #[cfg(windows)]
 fn settings_viewport_id() -> egui::ViewportId {
@@ -1072,7 +1153,7 @@ impl TrayPanel {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
-    fn update(&mut self, ctx: &egui::Context, guard_exit: bool) -> bool {
+    fn update(&mut self, ctx: &egui::Context) -> bool {
         while let Some(event) = self.icon.try_recv() {
             match event {
                 event @ (tray::TrayEvent::Open
@@ -1093,16 +1174,14 @@ impl TrayPanel {
                 tray::TrayEvent::StartSilently if !self.exiting && self.server_action.is_none() => {
                     self.server_action = Some(ServerAction::StartSilently);
                 }
-                tray::TrayEvent::Exit if guard_exit => {
-                    self.hidden = false;
-                    self.server_action = Some(ServerAction::Exit);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                }
                 tray::TrayEvent::Exit => {
-                    self.exiting = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.server_action = Some(ServerAction::Exit);
+                }
+                tray::TrayEvent::CancelQuit => self.server_action = Some(ServerAction::CancelQuit),
+                tray::TrayEvent::QuitNow => self.server_action = Some(ServerAction::QuitNow),
+                tray::TrayEvent::Uninstall => {
+                    self.server_action = Some(ServerAction::Uninstall);
+                    break;
                 }
                 _ => {}
             }
@@ -1246,6 +1325,92 @@ impl AttachedTarget {
     }
 }
 
+/// Checks whether an installation's Render Bridge server answers, on one
+/// long-lived thread. The panel asks every few seconds, and a thread per check
+/// would leave graphics driver memory behind each time (see
+/// `setup::LoopbackResolver`).
+#[cfg(windows)]
+#[derive(Default)]
+struct BridgeProbe {
+    worker: Option<ProbeWorker>,
+    /// Results of checks asked before the last reset are discarded.
+    generation: u64,
+    /// The generation of the check in flight, if any.
+    outstanding: Option<u64>,
+}
+
+#[cfg(windows)]
+struct ProbeWorker {
+    requests: mpsc::Sender<(u64, Installed)>,
+    results: Receiver<(u64, bool)>,
+}
+
+#[cfg(windows)]
+impl BridgeProbe {
+    fn reset(&mut self) {
+        self.generation += 1;
+    }
+
+    /// Asks for a check unless one for the current generation is in flight.
+    fn request(&mut self, installed: Installed) {
+        if self.outstanding == Some(self.generation) {
+            return;
+        }
+        if self.worker.is_none() {
+            let (requests, queued) = mpsc::channel::<(u64, Installed)>();
+            let (report, results) = mpsc::channel();
+            let started = thread::Builder::new()
+                .name("check-render-bridge-status".into())
+                .spawn(move || {
+                    for (generation, installed) in queued {
+                        let online = connection::bridge_is_listening(&installed);
+                        if report.send((generation, online)).is_err() {
+                            break;
+                        }
+                    }
+                });
+            if started.is_err() {
+                return;
+            }
+            self.worker = Some(ProbeWorker { requests, results });
+        }
+        let sent = self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| worker.requests.send((self.generation, installed)).is_ok());
+        if sent {
+            self.outstanding = Some(self.generation);
+        } else {
+            self.worker = None;
+            self.outstanding = None;
+        }
+    }
+
+    /// The newest result for the current generation, if one arrived.
+    fn poll(&mut self) -> Option<bool> {
+        let mut latest = None;
+        while let Some(worker) = &self.worker {
+            match worker.results.try_recv() {
+                Ok((generation, online)) => {
+                    if self.outstanding == Some(generation) {
+                        self.outstanding = None;
+                    }
+                    if generation == self.generation {
+                        latest = Some(online);
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    // The next request starts a new worker.
+                    self.worker = None;
+                    self.outstanding = None;
+                }
+            }
+        }
+        latest
+    }
+}
+
 struct ControlsState {
     data_dir: Option<PathBuf>,
     installation: Option<VerificationTarget>,
@@ -1258,7 +1423,7 @@ struct ControlsState {
     #[cfg(windows)]
     attached_controls: bool,
     #[cfg(windows)]
-    bridge_probe: Option<Receiver<bool>>,
+    bridge_probe: BridgeProbe,
     #[cfg(windows)]
     update_available_here: bool,
 }
@@ -1273,9 +1438,10 @@ struct Installer {
     #[cfg(windows)]
     server_editor: server_ui::ServerEditor,
     install_assets: asset_ui::AssetEditor,
+    confirmations: confirmation::Queue,
     model_manager: model_ui::ModelManager,
     workspace_tab: WorkspaceTab,
-    compact_window_size: Option<Vec2>,
+    workspace_window_resize: Option<(Vec2, Vec2)>,
     pipelines: pipeline_ui::PipelinePanel,
     nodes: node_view::NodePanel,
     model_destination_error: Option<String>,
@@ -1311,8 +1477,14 @@ struct Installer {
     gaming_error: Option<String>,
     shortcut_message: Option<(String, bool)>,
     running: Option<RunningBridge>,
+    comfy_process: Option<TrackedServer>,
+    comfy_idle_watch: Option<engine_idle::Watch>,
+    comfy_idle_stopped: Option<String>,
+    #[cfg(windows)]
+    attached_process: Option<TrackedServer>,
     verification: Option<Result<serde_json::Value, String>>,
     first_render: first_render::FirstRender,
+    desktop_actions: desktop_actions::Actions,
     #[cfg(windows)]
     finish_requested: bool,
     verify_claude: bool,
@@ -1322,6 +1494,8 @@ struct Installer {
     controls: Option<ControlsState>,
     #[cfg(windows)]
     tray_panel: Option<TrayPanel>,
+    #[cfg(windows)]
+    quit: quit::Quit,
     #[cfg(windows)]
     tray_error: Option<String>,
     #[cfg(windows)]
@@ -1334,9 +1508,66 @@ struct Installer {
     #[cfg(windows)]
     open_app_on_close: bool,
     #[cfg(windows)]
+    open_monitor_after_finish: bool,
+    #[cfg(windows)]
+    setup_source: Option<Result<setup_cleanup::SetupSource, String>>,
+    #[cfg(windows)]
+    handoff_notice: Option<String>,
+    #[cfg(windows)]
+    update_completion: Option<update_ui::Completion>,
+    #[cfg(windows)]
     uninstall: uninstall_ui::UninstallDialog,
     #[cfg(windows)]
     update: update_ui::UpdateDialog,
+    #[cfg(windows)]
+    app_check: Option<thread::JoinHandle<()>>,
+}
+
+struct TrackedServer {
+    process: server_lifecycle::OwnedProcess,
+    backend: String,
+    mcp_url: String,
+}
+
+#[cfg(windows)]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RecoverableServer {
+    identity: server_lifecycle::JobKeeper,
+    backend: String,
+    mcp_url: String,
+}
+
+#[cfg(windows)]
+impl RecoverableServer {
+    fn reopen(self) -> Option<TrackedServer> {
+        Some(TrackedServer {
+            process: server_lifecycle::OwnedProcess::recover(self.identity)?,
+            backend: self.backend,
+            mcp_url: self.mcp_url,
+        })
+    }
+}
+
+#[cfg(windows)]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DetachedServers {
+    comfy: Option<RecoverableServer>,
+    attached: Option<RecoverableServer>,
+    bridge: Option<connection::RecoverableBridge>,
+}
+
+#[cfg(windows)]
+impl DetachedServers {
+    const FILE: &str = "detached-servers.dat";
+
+    fn load(directory: &Path) -> Option<Self> {
+        use std::io::Read;
+        let file = std::fs::File::open(directory.join(Self::FILE)).ok()?;
+        let mut bytes = Vec::new();
+        file.take(64 * 1024).read_to_end(&mut bytes).ok()?;
+        let record = server_lifecycle::protect_recovery(directory, &bytes, false).ok()?;
+        serde_json::from_slice(&record).ok()
+    }
 }
 
 impl Installer {
@@ -1359,9 +1590,10 @@ impl Installer {
             #[cfg(windows)]
             server_editor: server_ui::ServerEditor::default(),
             install_assets: asset_ui::AssetEditor::default(),
+            confirmations: confirmation::Queue::default(),
             model_manager: model_ui::ModelManager::default(),
             workspace_tab: WorkspaceTab::Jobs,
-            compact_window_size: None,
+            workspace_window_resize: None,
             pipelines: pipeline_ui::PipelinePanel::default(),
             nodes: node_view::NodePanel::default(),
             model_destination_error: None,
@@ -1397,12 +1629,26 @@ impl Installer {
             gaming_error: None,
             shortcut_message: None,
             running: None,
+            comfy_process: None,
+            comfy_idle_watch: None,
+            comfy_idle_stopped: None,
+            #[cfg(windows)]
+            attached_process: None,
             verification: None,
             first_render: first_render::FirstRender::default(),
+            desktop_actions: desktop_actions::Actions::default(),
             #[cfg(windows)]
             finish_requested: false,
             #[cfg(windows)]
             open_app_on_close: true,
+            #[cfg(windows)]
+            open_monitor_after_finish: false,
+            #[cfg(windows)]
+            setup_source: None,
+            #[cfg(windows)]
+            handoff_notice: data_dir.and_then(setup_cleanup::read_notice),
+            #[cfg(windows)]
+            update_completion: None,
             verify_claude: false,
             verify_codex: false,
             codex_profile: String::new(),
@@ -1410,6 +1656,8 @@ impl Installer {
             controls: None,
             #[cfg(windows)]
             tray_panel: None,
+            #[cfg(windows)]
+            quit: quit::Quit::default(),
             #[cfg(windows)]
             tray_error: None,
             #[cfg(windows)]
@@ -1422,6 +1670,8 @@ impl Installer {
             uninstall: uninstall_ui::UninstallDialog::default(),
             #[cfg(windows)]
             update: update_ui::UpdateDialog::default(),
+            #[cfg(windows)]
+            app_check: None,
         };
         match mode {
             LaunchMode::Setup(launch) => {
@@ -1470,6 +1720,10 @@ impl Installer {
                     }
                     MonitorTarget::Missing => (None, None),
                 };
+                #[cfg(windows)]
+                if let Some(data) = &data_dir {
+                    installer.restore_servers(ctx, data);
+                }
                 installer.step = Step::Connect;
                 installer.controls = Some(ControlsState {
                     data_dir,
@@ -1483,13 +1737,22 @@ impl Installer {
                     #[cfg(windows)]
                     attached_controls: false,
                     #[cfg(windows)]
-                    bridge_probe: None,
+                    bridge_probe: BridgeProbe::default(),
                     #[cfg(windows)]
                     update_available_here,
                 });
             }
         }
         installer
+    }
+
+    #[cfg(windows)]
+    fn restore_servers(&mut self, ctx: &egui::Context, directory: &Path) {
+        if let Some(detached) = DetachedServers::load(directory) {
+            self.comfy_process = detached.comfy.and_then(RecoverableServer::reopen);
+            self.attached_process = detached.attached.and_then(RecoverableServer::reopen);
+            self.running = detached.bridge.and_then(|bridge| bridge.reopen(ctx));
+        }
     }
 
     fn change_step(&mut self, step: Step) {
@@ -1617,11 +1880,12 @@ impl Installer {
 
     #[cfg(windows)]
     fn request_server_action(&mut self, ctx: &egui::Context, action: ServerAction) {
-        if matches!(action, ServerAction::Exit) && self.model_manager.downloading() {
-            self.select_workspace(ctx, WorkspaceTab::Models);
-            self.queue_dialog = None;
-            self.model_manager.cancel();
-            return;
+        match action {
+            ServerAction::Exit => return quit::Quit::request(self, ctx),
+            ServerAction::CancelQuit => return quit::Quit::cancel(self),
+            ServerAction::QuitNow => return quit::Quit::stop_now(self, ctx),
+            ServerAction::Uninstall => return quit::Quit::uninstall(self, ctx),
+            _ => {}
         }
         if self.worker.is_some() || self.update.blocks_controls() {
             return;
@@ -1635,7 +1899,6 @@ impl Installer {
             .installed
             .clone()
             .filter(|installed| !installed.may_manage_server())
-            && !matches!(action, ServerAction::Exit)
         {
             if !matches!(action, ServerAction::Start | ServerAction::Stop) {
                 return;
@@ -1645,7 +1908,7 @@ impl Installer {
                     self.queue_dialog = None;
                     self.control_attached_mcp(ctx, target, attached_mcp::Action::Start);
                 }
-                Ok(target) => {
+                Ok(target) if self.attached_process.is_some() => {
                     let queue_url = target
                         .target
                         .settings
@@ -1658,6 +1921,7 @@ impl Installer {
                         attached: Some(target),
                     });
                 }
+                Ok(_) => {}
                 Err(error) => self.verification = Some(Err(error)),
             }
             return;
@@ -1667,14 +1931,12 @@ impl Installer {
                 self.queue_dialog = None;
                 self.start_panel_server(ctx, matches!(action, ServerAction::StartSilently));
             }
-            action @ (ServerAction::Stop | ServerAction::Exit) => {
+            ServerAction::Stop => {
                 if self.running.as_mut().is_some_and(RunningBridge::is_running) {
-                    self.show_jobs(match action {
-                        ServerAction::Exit => QueueAction::CloseWindow,
-                        _ => QueueAction::StopBridge,
-                    });
+                    self.show_jobs(QueueAction::StopBridge);
                 }
             }
+            _ => unreachable!(),
         }
     }
 
@@ -1698,11 +1960,31 @@ impl Installer {
             _ => "Starting Render Bridge…",
         }
         .into();
+        let backend = target
+            .settings
+            .as_ref()
+            .map(|settings| settings.comfy_url.clone());
+        // Keep the current handle while the worker validates the requested action.
+        let existing = std::sync::Arc::new(std::sync::Mutex::new(self.attached_process.take()));
+        let worker_existing = existing.clone();
         if thread::Builder::new()
             .name("render-bridge-attached-mcp".into())
             .spawn(move || {
-                let result =
-                    attached_mcp::control(&installed, action, |current, current_registration| {
+                let previous = worker_existing.lock().unwrap().take();
+                let previous = match previous {
+                    Some(mut server) if server.process.owns_shutdown() => {
+                        server.process.is_running().then_some(server)
+                    }
+                    _ => None,
+                };
+                let saved_backend = previous.as_ref().map(|server| server.backend.clone());
+                let saved_endpoint = previous.as_ref().map(|server| server.mcp_url.clone());
+                let mut owned = previous.map(|server| server.process);
+                let result = attached_mcp::control(
+                    &installed,
+                    action,
+                    &mut owned,
+                    |current, current_registration| {
                         if target == VerificationTarget::capture(current)
                             && &registration == current_registration
                         {
@@ -1713,14 +1995,23 @@ impl Installer {
                                     .into(),
                             )
                         }
+                    },
+                );
+                let running = owned
+                    .filter(|process| process.owns_shutdown())
+                    .map(|process| TrackedServer {
+                        process,
+                        backend: saved_backend.or(backend).unwrap_or_default(),
+                        mcp_url: saved_endpoint.unwrap_or(installed.mcp_url),
                     });
-                let _ = sender.send(Event::AttachedMcpChanged(target, action, result));
+                let _ = sender.send(Event::AttachedMcpChanged(target, action, running, result));
                 ctx.request_repaint();
             })
             .is_ok()
         {
             self.worker = Some(receiver);
         } else {
+            self.attached_process = existing.lock().unwrap().take();
             self.verification = Some(Err("Could not run the Render Bridge server control.".into()));
         }
     }
@@ -1731,7 +2022,6 @@ impl Installer {
             return;
         };
         let action = dialog.action;
-        let exiting_panel = in_panel && action == QueueAction::CloseWindow;
         let response = panel_modal(ctx, "comfyui-jobs").show(ctx, |ui| {
             if in_panel {
                 ui.spacing_mut().item_spacing.y = 6.0;
@@ -1742,26 +2032,19 @@ impl Installer {
                 QueueAction::StopBridge => "Stop Render Bridge?",
                 #[cfg(windows)]
                 QueueAction::StopAttached => "Stop Render Bridge?",
-                QueueAction::CloseWindow => "Stop Render Bridge and exit?",
             };
-            ui.heading(RichText::new(title).size(25.0).strong());
-            let footer_space = if action == QueueAction::Inspect { 116.0 } else { 164.0 };
-            egui::ScrollArea::vertical()
-                .id_salt("jobs-dialog-body")
-                .auto_shrink([false, true])
-                .max_height((ctx.content_rect().height() - footer_space).max(72.0))
-                .show(ui, |ui| dialog.queue.show(ui));
+            let rows = if action == QueueAction::Inspect { 1 } else { 2 };
+            utility_ui::scroll_body(ui, "jobs-dialog-body", rows, |ui| {
+                ui.heading(RichText::new(title).size(25.0).strong());
+                dialog.queue.show(ui);
+                if action != QueueAction::Inspect {
+                    caption(ui, "Stopping Render Bridge disconnects agents and can interrupt job tracking. ComfyUI and its queue keep running.");
+                }
+            });
             if action == QueueAction::Inspect {
                 return (secondary(ui, "Close", true).clicked(), false);
             }
-            caption(ui, if exiting_panel {
-                "Exiting stops the server started by this panel. ComfyUI and its queue keep running."
-            } else {
-                "Stopping Render Bridge disconnects agents and can interrupt job tracking. ComfyUI and its queue keep running."
-            });
-            let (stop_label, force_label) = if exiting_panel {
-                ("Stop and exit", "Stop and exit anyway")
-            } else if in_panel {
+            let (stop_label, force_label) = if in_panel {
                 ("Stop server", "Stop server anyway")
             } else {
                 ("Stop Bridge", "Stop Bridge anyway")
@@ -1776,8 +2059,7 @@ impl Installer {
                     secondary(ui, "Keep Bridge running", true)
                 }.clicked();
                 let label_text = label.unwrap_or(stop_label);
-                let can_stop = label.is_some()
-                    && !(action == QueueAction::CloseWindow && self.model_manager.downloading());
+                let can_stop = label.is_some();
                 stop = if in_panel {
                     monitor_button(ui, label_text, can_stop, ERROR)
                 } else {
@@ -1805,15 +2087,8 @@ impl Installer {
             #[cfg(windows)]
             if let Some(controls) = &mut self.controls {
                 controls.bridge_online = false;
-                controls.bridge_probe = None;
+                controls.bridge_probe.reset();
                 controls.next_load = Instant::now();
-            }
-            if action == QueueAction::CloseWindow {
-                #[cfg(windows)]
-                if let Some(tray) = &mut self.tray_panel {
-                    tray.exiting = true;
-                }
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
     }
@@ -1992,6 +2267,7 @@ impl Installer {
                         &mut running,
                         &clients,
                         &codex_profile,
+                        None,
                     );
                     (running, result)
                 };
@@ -2018,16 +2294,6 @@ impl Installer {
                 )
             })
         })
-    }
-
-    #[cfg(windows)]
-    fn app_to_open_on_exit(&self) -> Option<&Installed> {
-        app_to_open(
-            self.open_app_on_close,
-            self.controls.is_none(),
-            self.step,
-            self.installed.as_ref(),
-        )
     }
 
     #[cfg(windows)]
@@ -2191,7 +2457,13 @@ impl Installer {
                 } else if confirm_only {
                     Err("The server no longer responds. Check the status and try again.".into())
                 } else {
-                    connection::start_and_verify(&installed, &mut running, &clients, &codex_profile)
+                    connection::start_and_verify(
+                        &installed,
+                        &mut running,
+                        &clients,
+                        &codex_profile,
+                        Some(&ctx),
+                    )
                 };
                 let _ = sender.send(Event::Verified(target, running, result));
                 ctx.request_repaint();
@@ -2323,14 +2595,15 @@ impl Installer {
                                 Some("ok" | "already_running" | "comfyui_unavailable")
                             )
                         });
-                        controls.bridge_probe = None;
+                        controls.bridge_probe.reset();
                         controls.next_load = Instant::now();
                     }
                     self.verification = Some(result);
                 }
                 #[cfg(windows)]
-                Ok(Event::AttachedMcpChanged(target, action, result)) => {
+                Ok(Event::AttachedMcpChanged(target, action, running, result)) => {
                     self.worker = None;
+                    self.attached_process = running;
                     if !target.is_current() {
                         self.verification = Some(Err(
                             "The selected Render Bridge endpoint changed. Check it again.".into(),
@@ -2342,7 +2615,7 @@ impl Installer {
                         if result.is_ok() {
                             controls.bridge_online = online;
                         }
-                        controls.bridge_probe = None;
+                        controls.bridge_probe.reset();
                         controls.next_load = Instant::now();
                     }
                     self.verification = Some(result.map(|()| serde_json::json!({
@@ -2439,7 +2712,7 @@ impl Installer {
                 ui.horizontal(|ui| {
                     bridge_mark(ui);
                     ui.label(
-                        RichText::new("Render Bridge Setup")
+                        RichText::new("Set up Render Bridge")
                             .size(17.0)
                             .strong()
                             .color(theme::on_fill(rail)),
@@ -2472,12 +2745,12 @@ impl Installer {
                 for (step, label) in STEPS {
                     let selected = step == self.step;
                     let fill = if selected {
-                        theme::color(ctx, LIME)
+                        theme::color(ctx, RAIL_ACTIVE)
                     } else {
                         Color32::TRANSPARENT
                     };
                     let foreground = if selected {
-                        theme::on_fill(fill)
+                        theme::color(ctx, INK)
                     } else {
                         theme::color(ctx, RAIL_TEXT)
                     };
@@ -2494,11 +2767,19 @@ impl Installer {
     }
 
     fn prerequisites_screen(&mut self, ui: &mut Ui) {
-        header(
-            ui,
-            "Get ready to render",
-            "Set up Python, a local ComfyUI build, and an agent.",
-        );
+        header(ui, "Prerequisites", APP_DESCRIPTION);
+        #[cfg(windows)]
+        if self
+            .setup_source
+            .as_ref()
+            .and_then(|source| source.as_ref().ok())
+            .is_none_or(setup_cleanup::SetupSource::is_download)
+        {
+            caption(
+                ui,
+                "Setup installs one program, RenderBridge.exe. This setup file deletes itself when setup finishes. If setup fails or you cancel, the file stays so you can try again.",
+            );
+        }
         let idle = self.worker.is_none();
         let ready = self.python_ready();
         let python_status = if self.python_check_failed {
@@ -2912,7 +3193,7 @@ impl Installer {
             status(
                 ui,
                 "Installation unavailable",
-                "Open Render Bridge Setup to locate or repair the installation.",
+                "Open setup to locate or repair the installation.",
                 CAUTION,
             );
             return;
@@ -3746,7 +4027,11 @@ impl Installer {
             .data_dir
             .as_deref()
             .and_then(setup::existing_install_at);
-        let url = installed.as_ref().and_then(setup::installed_comfy_url);
+        let url = if controls.data_dir.is_none() {
+            controls.backend_url.clone()
+        } else {
+            installed.as_ref().and_then(setup::installed_comfy_url)
+        };
         let current = installed.as_ref().map(VerificationTarget::capture);
         let changed = current != controls.installation;
         controls.backend_url = url.clone();
@@ -3763,36 +4048,19 @@ impl Installer {
         {
             controls.attached_controls = installed.as_ref().is_some_and(attached_mcp::configured);
             if changed {
-                controls.bridge_probe = None;
+                controls.bridge_probe.reset();
                 controls.bridge_online = false;
             }
-            if let Some(probe) = &controls.bridge_probe {
-                match probe.try_recv() {
-                    Ok(online) => {
-                        if controls.bridge_online && !online {
-                            self.verification = None;
-                        }
-                        controls.bridge_online = online;
-                        controls.bridge_probe = None;
-                    }
-                    Err(TryRecvError::Disconnected) => controls.bridge_probe = None,
-                    Err(TryRecvError::Empty) => {}
+            if let Some(online) = controls.bridge_probe.poll() {
+                if controls.bridge_online && !online {
+                    self.verification = None;
                 }
+                controls.bridge_online = online;
             }
-            if controls.bridge_probe.is_none()
-                && self.worker.is_none()
+            if self.worker.is_none()
                 && let Some(installed) = installed.clone()
             {
-                let (sender, receiver) = mpsc::channel();
-                if thread::Builder::new()
-                    .name("check-render-bridge-status".into())
-                    .spawn(move || {
-                        let _ = sender.send(connection::bridge_is_listening(&installed));
-                    })
-                    .is_ok()
-                {
-                    controls.bridge_probe = Some(receiver);
-                }
+                controls.bridge_probe.request(installed);
             }
         }
         match url {
@@ -3814,27 +4082,344 @@ impl Installer {
         ctx.request_repaint_after(Duration::from_secs(2));
     }
 
+    fn launch_comfy(
+        &mut self,
+        installed: &Installed,
+        settings: setup::Settings,
+        ctx: &egui::Context,
+    ) -> Result<bool, String> {
+        if self
+            .comfy_process
+            .as_mut()
+            .is_some_and(|server| server.process.is_running())
+        {
+            return Ok(true);
+        }
+        self.comfy_idle_watch = None;
+        self.comfy_idle_stopped = None;
+        self.comfy_process =
+            server_lifecycle::start_comfy(&settings)?.map(|process| TrackedServer {
+                process,
+                backend: settings.comfy_url,
+                mcp_url: installed.mcp_url.clone(),
+            });
+        self.start_engine_idle_watch(&installed.data_dir, ctx);
+        Ok(self.comfy_process.is_some())
+    }
+
+    fn start_engine_idle_watch(&mut self, data_dir: &Path, ctx: &egui::Context) {
+        let Some(server) = self.comfy_process.as_ref() else {
+            return;
+        };
+        let Ok(options) = server_options::load(data_dir) else {
+            return;
+        };
+        let minutes = options.idle_stop_min.unwrap_or(10.0);
+        if minutes > 0.0 {
+            self.comfy_idle_watch = engine_idle::Watch::start(
+                server.backend.clone(),
+                server.mcp_url.clone(),
+                Duration::from_secs_f64(minutes * 60.0),
+                ctx.clone(),
+            )
+            .ok();
+        }
+    }
+
+    fn check_engine_idle(&mut self) {
+        let busy = self.worker.is_some()
+            || self.update_in_progress()
+            || self.model_manager.downloading()
+            || self.pipelines.submitting_test()
+            || self.desktop_actions.busy();
+        let Some(server) = self.comfy_process.as_mut() else {
+            return;
+        };
+        if !server.process.is_running() {
+            self.comfy_process = None;
+            self.comfy_idle_watch = None;
+            diagnostics::server_lifecycle("comfy_process_exited");
+            return;
+        }
+        let Some(watch) = self.comfy_idle_watch.as_mut() else {
+            return;
+        };
+        if busy {
+            watch.note_demand();
+        } else if let Some(history) = watch.history_if_due() {
+            let can_wake = self.running.as_ref().is_some_and(|bridge| {
+                bridge.control.is_some()
+                    && bridge.backend_url() == server.backend
+                    && bridge.mcp_url == server.mcp_url
+            });
+            // Check the queue again immediately before terminating our process.
+            let stopped = server_lifecycle::stop_if_idle(&mut server.process, || {
+                engine_idle::confirm_idle(&server.backend, &server.mcp_url, &history, can_wake)
+            });
+            if stopped.is_ok() {
+                self.comfy_idle_stopped = Some(server.backend.clone());
+                self.comfy_process = None;
+                self.comfy_idle_watch = None;
+                diagnostics::server_lifecycle("comfy_stopped_after_idle");
+            } else {
+                watch.note_demand();
+            }
+        }
+    }
+
+    fn handle_host_control(
+        &mut self,
+        action: host_control::Action,
+        ctx: &egui::Context,
+    ) -> Result<&'static str, String> {
+        use host_control::Action;
+        if action == Action::Status {
+            return Ok(
+                if self.comfy_idle_stopped.as_deref().is_some_and(|backend| {
+                    self.running
+                        .as_ref()
+                        .is_some_and(|bridge| bridge.backend_url() == backend)
+                }) {
+                    "idle_stopped"
+                } else {
+                    "stopped"
+                },
+            );
+        }
+        if self.worker.is_some() || self.update_in_progress() {
+            return Err("The desktop app is busy. Try again after it finishes.".into());
+        }
+        if action != Action::Start
+            && (self.pipelines.submitting_test() || self.desktop_actions.busy())
+        {
+            return Err(
+                "The desktop app is submitting a workflow test. Wait for the queue to finish."
+                    .into(),
+            );
+        }
+        let installed = self
+            .controls
+            .as_ref()
+            .and_then(|controls| controls.data_dir.as_deref())
+            .and_then(setup::existing_install_at)
+            .filter(Installed::may_manage_server)
+            .ok_or("The desktop app has no active managed installation.")?;
+        let settings = setup::saved_install_settings(&installed)?;
+        if action != Action::Stop && gpu_mode(&installed) != Some(GpuMode::Images) {
+            return Err("Switch Render Bridge to Images mode before starting ComfyUI.".into());
+        }
+        if !self.running.as_ref().is_some_and(|bridge| {
+            bridge.mcp_url == installed.mcp_url && bridge.matches_settings(&settings)
+        }) {
+            return Err(
+                "The desktop setup changed. Reconnect its Bridge before controlling ComfyUI."
+                    .into(),
+            );
+        }
+        if self
+            .comfy_process
+            .as_mut()
+            .is_some_and(|server| !server.process.is_running())
+        {
+            self.comfy_process = None;
+            self.comfy_idle_watch = None;
+        }
+        if let Some(server) = self.comfy_process.as_mut() {
+            if server.backend != settings.comfy_url || server.mcp_url != installed.mcp_url {
+                return Err("The app's tracked ComfyUI belongs to a different setup.".into());
+            }
+            if action == Action::Start {
+                if let Some(watch) = self.comfy_idle_watch.as_mut() {
+                    watch.note_demand();
+                }
+                return Ok("already_running");
+            }
+            server_lifecycle::stop_if_idle(&mut server.process, || {
+                jobs::check(&server.backend).map(|queue| queue.is_idle())
+            })?;
+            self.comfy_process = None;
+            self.comfy_idle_watch = None;
+        } else if action != Action::Start {
+            let url = url::Url::parse(&settings.comfy_url)
+                .map_err(|_| "The saved ComfyUI address is invalid.")?;
+            if server_lifecycle::port_answers(&url) {
+                return Err(
+                    "ComfyUI is running outside the desktop app. Use its launcher to stop it."
+                        .into(),
+                );
+            }
+        }
+        if action == Action::Stop {
+            self.comfy_idle_stopped = None;
+            return Ok("stopped");
+        }
+        if self.launch_comfy(&installed, settings, ctx)? {
+            Ok("starting")
+        } else if action == Action::Start {
+            Ok("already_running")
+        } else {
+            Err("Another process is listening on the configured port. The app did not restart ComfyUI.".into())
+        }
+    }
+
+    fn handle_catalog_control(
+        &mut self,
+        operation: catalog_control::Operation,
+        ctx: &egui::Context,
+        reply: host_control::Reply,
+    ) {
+        if self.worker.is_some() || self.update_in_progress() {
+            reply.send(Err(
+                "The desktop app is busy. Try again after it finishes.".into()
+            ));
+            return;
+        }
+        let (installed, settings) = match self.active_control_installation() {
+            Ok(active) => active,
+            Err(error) => return reply.send(Err(error)),
+        };
+        use catalog_control::Operation::*;
+        match operation {
+            DownloadModelPack { .. }
+            | RepairModelPack { .. }
+            | ResumeModelPack { .. }
+            | DownloadModel { .. } => {
+                let wake =
+                    !matches!(operation, ResumeModelPack { .. }) && installed.may_manage_server();
+                let prepare = match self
+                    .model_manager
+                    .catalog
+                    .confirmation(operation, installed, settings, wake)
+                {
+                    Ok(prepare) => prepare,
+                    Err(error) => return reply.send(Err(error)),
+                };
+                if !self.confirmations.has_capacity() {
+                    return reply.send(Err(
+                        "The confirmation queue is full. Try again later.".into()
+                    ));
+                }
+                if wake
+                    && let Err(error) = self.handle_host_control(host_control::Action::Start, ctx)
+                {
+                    return reply.send(Err(error));
+                }
+                self.confirmations.submit(ctx, reply, prepare);
+            }
+            _ => self
+                .model_manager
+                .handle_catalog(operation, installed, settings, ctx, reply),
+        }
+    }
+
+    fn handle_desktop_action(
+        &mut self,
+        operation: desktop_actions::Operation,
+        ctx: &egui::Context,
+        reply: host_control::Reply,
+    ) {
+        use desktop_actions::Operation::*;
+        if self.worker.is_some() || self.update_in_progress() {
+            reply.send(Err(
+                "The desktop app is busy. Try again after it finishes.".into()
+            ));
+            return;
+        }
+        let (installed, settings) = match self.active_control_installation() {
+            Ok(active) => active,
+            Err(error) => {
+                reply.send(Err(error));
+                return;
+            }
+        };
+        match operation {
+            PauseModelPack { transfer_id } | ResumeModelPack { transfer_id } => {
+                let control = if matches!(operation, PauseModelPack { .. }) {
+                    catalog_control::Operation::PauseModelPack { transfer_id }
+                } else {
+                    catalog_control::Operation::ResumeModelPack { transfer_id }
+                };
+                self.handle_catalog_control(control, ctx, reply);
+            }
+            InspectStagedNodePack {} | DiscardStagedNodePack { .. } => {
+                let discard = match &operation {
+                    DiscardStagedNodePack { stage_id } => Some(stage_id.as_str()),
+                    _ => None,
+                };
+                let result =
+                    node_packages::Target::from_installation(&settings.comfy_url, &installed)
+                        .and_then(|target| self.nodes.stage_action(&target, discard));
+                reply.send(result);
+            }
+            FirstRenderChallenge {} => {
+                reply.send(self.first_render.agent_challenge(ctx, &installed))
+            }
+            VerifyFirstRenderReceipt { signed_path } => {
+                self.first_render
+                    .agent_verify(ctx, installed, signed_path, reply)
+            }
+            TestPipeline { .. }
+                if self.pipelines.submitting_test() || self.desktop_actions.busy() =>
+            {
+                reply.send(Err(
+                    "Another desktop copy or workflow action is in progress.".into(),
+                ));
+            }
+            _ => self
+                .desktop_actions
+                .handle(operation, installed, settings, reply),
+        }
+    }
+
+    fn active_control_installation(&self) -> Result<(Installed, Settings), String> {
+        let installed = self
+            .controls
+            .as_ref()
+            .and_then(|controls| controls.data_dir.as_deref())
+            .or(self.installation_dir.as_deref())
+            .and_then(setup::existing_install_at)
+            .ok_or("The desktop app has no active installation.")?;
+        let settings = setup::saved_install_settings(&installed)?;
+        if !self
+            .running
+            .as_ref()
+            .is_some_and(|bridge| bridge.matches_installation(&installed, &settings))
+        {
+            return Err(
+                "The desktop setup changed. Reconnect its Bridge before continuing.".into(),
+            );
+        }
+        Ok((installed, settings))
+    }
+
     fn select_workspace(&mut self, ctx: &egui::Context, tab: WorkspaceTab) {
         if self.workspace_tab == tab {
             return;
         }
-        if self.workspace_tab == WorkspaceTab::Jobs {
-            let (previous, monitor) = ctx.input(|input| {
-                let viewport = input.viewport();
-                (
-                    viewport.inner_rect.map(|rect| rect.size()),
-                    viewport.monitor_size,
-                )
-            });
-            self.compact_window_size = previous;
-            let available = monitor.map_or(egui::vec2(1000.0, 680.0), |size| {
+        let (current, monitor, maximized) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (
+                viewport.inner_rect.map(|rect| rect.size()),
+                viewport.monitor_size,
+                viewport.maximized == Some(true) || viewport.fullscreen == Some(true),
+            )
+        });
+        if self.workspace_tab == WorkspaceTab::Jobs && !maximized
+            && let Some(current) = current
+        {
+            let preferred = egui::vec2(1000.0, 680.0);
+            let available = monitor.map_or(preferred, |size| {
                 (size - egui::vec2(64.0, 96.0)).max(MONITOR_MIN_SIZE)
             });
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
-                egui::vec2(1000.0, 680.0).min(available),
-            ));
+            let target = current.max(preferred.min(available));
+            if target != current {
+                self.workspace_window_resize = Some((current, target));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target));
+            }
         } else if tab == WorkspaceTab::Jobs
-            && let Some(previous) = self.compact_window_size.take()
+            && let Some((previous, target)) = self.workspace_window_resize.take()
+            && !maximized
+            && current.is_some_and(|size| (size - target).abs().max_elem() <= 2.0)
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
                 previous.max(MONITOR_MIN_SIZE),
@@ -3860,17 +4445,20 @@ impl Installer {
             tray.hide(ctx);
             return;
         }
-        if self.model_manager.downloading() {
-            self.select_workspace(ctx, WorkspaceTab::Models);
-            self.model_manager.cancel();
-            return;
+        #[cfg(windows)]
+        {
+            quit::Quit::request(self, ctx);
         }
-        if self.running.as_mut().is_some_and(RunningBridge::is_running) {
-            self.show_jobs(QueueAction::CloseWindow);
-            return;
-        }
-        if self.worker.is_none() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        #[cfg(not(windows))]
+        {
+            if self.model_manager.downloading() {
+                self.select_workspace(ctx, WorkspaceTab::Models);
+                self.model_manager.cancel();
+                return;
+            }
+            if self.worker.is_none() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
         }
     }
 
@@ -3902,32 +4490,37 @@ impl Installer {
                 .as_ref()
                 .is_some_and(|controls| controls.attached_controls);
             let width = ui.available_width();
-            let compact = width < 620.0;
-            let dense = width < COMPACT_MONITOR_WIDTH;
-            ui.horizontal_wrapped(|ui| {
-                if dense {
-                    compact_monitor_spacing(ui);
-                }
-                if let Some(installed) = self.installed.as_ref()
+            // Below this width, the full server labels and both GPU controls
+            // cannot share a row without clipping the second control.
+            let compact = width < 740.0;
+            let server_actions = |app: &mut Self, ui: &mut Ui| {
+                if let Some(installed) = app.installed.as_ref()
                     && !installed.may_manage_server()
                     && !attached
                 {
                     server_state(ui, online, false, compact);
                 } else {
-                    self.job_server_actions(
+                    app.job_server_actions(
                         ui,
                         online,
                         owned,
-                        owned || (online && attached),
+                        owned || (online && app.attached_process.is_some()),
                         idle,
                         compact,
                     );
                 }
-                if !dense {
+            };
+            if compact {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.horizontal(|ui| server_actions(self, ui));
+                ui.horizontal(|ui| self.job_gaming_action(ui, idle));
+            } else {
+                ui.horizontal(|ui| {
+                    server_actions(self, ui);
                     ui.separator();
-                }
-                self.job_gaming_action(ui, idle);
-            });
+                    self.job_gaming_action(ui, idle);
+                });
+            }
         }
         #[cfg(not(windows))]
         ui.horizontal_wrapped(|ui| self.job_gaming_action(ui, idle));
@@ -4014,43 +4607,53 @@ impl Installer {
                     .inner_margin(egui::Margin::symmetric(14, 6)),
             )
             .show(ctx, |ui| {
-                monitor_header(ui, |ui| {
-                    let (close_label, hint) = if self.panel_is_tray() {
-                        ("Hide", "Hide Render Bridge to the tray")
-                    } else {
-                        ("Close", "Close Render Bridge")
-                    };
-                    if monitor_button(ui, close_label, true, RAIL)
-                        .on_hover_text(hint)
-                        .clicked()
-                    {
-                        self.hide_or_close_controls(ctx);
-                    }
-                    #[cfg(windows)]
-                    if let Some(setting) = &mut self.startup_setting
-                        && monitor_button(ui, "Settings", true, RAIL).clicked()
-                    {
-                        setting.open(ctx, self.installed.as_ref());
-                    }
-                    #[cfg(windows)]
-                    self.monitor_update_action(ui);
-                });
-                ui.add_space(3.0);
-                let compact = ui.available_width() < COMPACT_MONITOR_WIDTH;
-                ui.horizontal_wrapped(|ui| {
-                    if compact {
-                        compact_monitor_spacing(ui);
-                    }
-                    let has_installation = self
-                        .controls
-                        .as_ref()
-                        .is_some_and(|controls| controls.data_dir.is_some());
-                    for (tab, label) in WORKSPACE_TABS {
-                        let enabled = tab != WorkspaceTab::Connect || has_installation;
-                        if connect_option(ui, label, self.workspace_tab == tab, enabled, RAIL) {
-                            self.select_workspace(ctx, tab);
+                centered_content(ui, 2520.0, |ui| {
+                    monitor_header(ui, |ui| {
+                        let (close_label, hint) = if self.panel_is_tray() {
+                            ("Hide", "Hide Render Bridge to the tray")
+                        } else {
+                            ("Close", "Close Render Bridge")
+                        };
+                        if monitor_button(ui, close_label, true, RAIL)
+                            .on_hover_text(hint)
+                            .clicked()
+                        {
+                            self.hide_or_close_controls(ctx);
                         }
+                        #[cfg(windows)]
+                        if let Some(setting) = &mut self.startup_setting
+                            && monitor_button(ui, "Settings", true, RAIL).clicked()
+                        {
+                            setting.open(ctx, self.installed.as_ref());
+                        }
+                        #[cfg(windows)]
+                        self.monitor_update_action(ui);
+                    });
+                    if self.workspace_tab != WorkspaceTab::Jobs
+                        && ctx.content_rect().height() >= 480.0
+                    {
+                        ui.label(
+                            RichText::new(APP_DESCRIPTION).color(theme::color(ctx, RAIL_TEXT)),
+                        );
+                        ui.add_space(3.0);
                     }
+                    let compact = ui.available_width() < COMPACT_MONITOR_WIDTH;
+                    ui.horizontal_wrapped(|ui| {
+                        if compact {
+                            compact_monitor_spacing(ui);
+                        }
+                        let has_installation = self
+                            .controls
+                            .as_ref()
+                            .is_some_and(|controls| controls.data_dir.is_some());
+                        for (tab, label) in WORKSPACE_TABS {
+                            let enabled = tab != WorkspaceTab::Connect || has_installation;
+                            let selected = self.workspace_tab == tab;
+                            if jobs_navigation_button(ui, label, selected, enabled).clicked() {
+                                self.select_workspace(ctx, tab);
+                            }
+                        }
+                    });
                 });
             });
         if self.workspace_tab == WorkspaceTab::Jobs && self.installed.is_some() {
@@ -4061,13 +4664,28 @@ impl Installer {
                         .fill(theme::color(ctx, SURFACE))
                         .inner_margin(egui::Margin::symmetric(14, 6)),
                 )
-                .show(ctx, |ui| self.jobs_footer(ui));
+                .show(ctx, |ui| {
+                    centered_content(ui, 2060.0, |ui| self.jobs_footer(ui))
+                });
         }
         egui::CentralPanel::default()
             .frame(Frame::new().fill(theme::color(ctx, CREAM)).inner_margin(egui::Margin::symmetric(14, 9)))
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().id_salt(self.workspace_tab).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = if self.workspace_tab == WorkspaceTab::Jobs { 5.0 } else { 7.0 };
+                let max_width = match self.workspace_tab {
+                    WorkspaceTab::Connect => 1040.0,
+                    WorkspaceTab::Jobs => 2060.0,
+                    WorkspaceTab::Nodes => 2100.0,
+                    WorkspaceTab::Models | WorkspaceTab::Pipelines => 2520.0,
+                };
+                egui::ScrollArea::vertical()
+                    .id_salt(self.workspace_tab)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| centered_content(ui, max_width, |ui| {
+                    ui.spacing_mut().item_spacing.y = if self.workspace_tab == WorkspaceTab::Jobs { 4.0 } else { 7.0 };
+                    #[cfg(windows)]
+                    if let Some(message) = &self.handoff_notice {
+                        status(ui, "Check the setup files", message, CAUTION);
+                    }
                     if self.workspace_tab == WorkspaceTab::Connect {
                         self.installed_connect(ui);
                         return;
@@ -4102,11 +4720,15 @@ impl Installer {
                         }
                         return;
                     }
-                    if let Some(queue) = self.controls.as_mut().and_then(|controls| controls.queue.as_mut()) {
+                    if self.comfy_idle_stopped.as_ref().is_some_and(|backend| {
+                        self.controls.as_ref().and_then(|controls| controls.backend_url.as_ref()) == Some(backend)
+                    }) {
+                        status(ui, "ComfyUI stopped after idle", "An agent job or the wake command will start it again.", MUTED);
+                    } else if let Some(queue) = self.controls.as_mut().and_then(|controls| controls.queue.as_mut()) {
                         queue.show_card(ui);
                     } else {
                         status(ui, "Queue status unavailable",
-                            "The saved ComfyUI connection could not be read. Open Render Bridge Setup to review the installation.", CAUTION);
+                            "The saved ComfyUI connection could not be read. Open setup from Settings to review the installation.", CAUTION);
                     }
                     if let Some(error) = &self.gaming_error {
                         connection_result(ui, "Gaming Mode", error, false);
@@ -4128,7 +4750,7 @@ impl Installer {
                     if let Some(error) = &self.tray_error {
                         status(ui, "Tray icon unavailable", error, CAUTION);
                     }
-                });
+                }));
             });
         #[cfg(windows)]
         if let Some(setting) = &mut self.startup_setting {
@@ -4211,7 +4833,7 @@ impl Installer {
                     #[cfg(windows)]
                     if self.step == Step::Connect && self.installed.is_some() {
                         ui.checkbox(&mut self.open_app_on_close, "Open Render Bridge now")
-                            .on_hover_text("Open the Render Bridge app when setup closes.");
+                            .on_hover_text("Open the Render Bridge app when you finish setup.");
                     }
                     if matches!(self.step, Step::Comfy | Step::Models | Step::Install)
                         && secondary(ui, "Back", idle).clicked()
@@ -4247,14 +4869,7 @@ impl Installer {
                                 ("Close setup", idle)
                             }
                             #[cfg(windows)]
-                            Step::Connect if self.finish_ready() => (
-                                if self.panel_manages_listener() == Some(true) {
-                                    "Finish and keep running"
-                                } else {
-                                    "Finish setup"
-                                },
-                                idle,
-                            ),
+                            Step::Connect if self.finish_ready() => ("Finish setup", idle),
                             Step::Connect if self.running.is_some() => ("Verify again", idle),
                             Step::Connect => ("Start & Verify", idle),
                         };
@@ -4277,6 +4892,8 @@ impl Installer {
                                 Step::Models => self.change_step(Step::Install),
                                 Step::Install => self.start_install(ctx),
                                 Step::Connect if self.installed.as_ref().is_some_and(|installed| installed.attach_only) => {
+                                    #[cfg(windows)]
+                                    { self.open_monitor_after_finish = true; }
                                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                 }
                                 Step::Connect => {
@@ -4295,30 +4912,112 @@ impl Installer {
 }
 
 impl eframe::App for Installer {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        visuals.panel_fill.to_normalized_gamma_f32()
+    }
+
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, input: &mut egui::RawInput) {
+        // egui uses this limit as its initial font atlas width. The panel's
+        // textures fit within 4096 pixels, even when the GPU advertises more.
+        if self.controls.is_some()
+            && let Some(limit) = input.max_texture_side.as_mut()
+        {
+            *limit = (*limit).min(4096);
+        }
+    }
+
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.desktop_logic(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.desktop_ui(ui);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.confirmations.dismiss("The desktop app is closing.");
+        #[cfg(windows)]
+        {
+            self.model_manager.cancel();
+            self.stop_owned_servers();
+            if !self.quit.ending_session()
+                && let Some(installed) = completed_setup(
+                    self.open_monitor_after_finish,
+                    self.controls.is_none(),
+                    self.step,
+                    self.installed.as_ref(),
+                )
+                && let Some(source) = &self.setup_source
+            {
+                let handoff = source
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(|source| source.finish(&installed.data_dir, self.open_app_on_close));
+                if let Err(message) = handoff {
+                    setup_cleanup::show_warning(&message);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        self.finish_unix_servers();
+    }
+}
+
+impl Installer {
+    // eframe runs logic for repaint requests even when the tray has hidden the panel.
+    fn desktop_logic(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        if self.quit.ending_session() || self.quit.closing() {
+            return;
+        }
+        #[cfg(windows)]
+        if self.quit.leaving_notice() {
+            quit::Quit::tick(self, ctx);
+            return;
+        }
         self.receive_updates();
+        #[cfg(windows)]
+        self.uninstall.poll();
+        if let Some(request) = self
+            .running
+            .as_ref()
+            .and_then(|bridge| bridge.control.as_ref())
+            .and_then(host_control::Channel::pending)
+        {
+            request.dispatch(|action, reply| match action {
+                host_control::Action::Catalog(operation) => {
+                    self.handle_catalog_control(operation, ctx, reply)
+                }
+                host_control::Action::Desktop(operation) => {
+                    self.handle_desktop_action(operation, ctx, reply)
+                }
+                #[cfg(windows)]
+                host_control::Action::Preferences(operation) => {
+                    self.handle_app_preferences(operation, ctx, reply)
+                }
+                #[cfg(not(windows))]
+                host_control::Action::Preferences(_) => reply.send(Err(
+                    "Desktop app preferences are available on Windows.".into(),
+                )),
+                lifecycle => reply.send(
+                    self.handle_host_control(lifecycle, ctx)
+                        .map(|status| serde_json::json!({"comfyui": status})),
+                ),
+            });
+        }
+        self.check_engine_idle();
         #[cfg(windows)]
         if self.finish_requested && self.worker.is_none() {
             self.finish_requested = false;
             if self.finish_ready() {
+                self.open_monitor_after_finish = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 return;
             }
         }
         self.model_manager.update(ctx);
-        let can_hide = {
-            #[cfg(windows)]
-            {
-                self.tray_panel.is_some()
-            }
-            #[cfg(not(windows))]
-            {
-                false
-            }
-        };
-        if self.model_manager.downloading()
-            && ctx.input(|input| input.viewport().close_requested())
-            && !can_hide
+        #[cfg(not(windows))]
+        if self.model_manager.downloading() && ctx.input(|input| input.viewport().close_requested())
         {
             self.model_manager.cancel();
             self.queue_dialog = None;
@@ -4344,14 +5043,10 @@ impl eframe::App for Installer {
                     );
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                 }
-                let guard_exit = self.worker.is_some()
-                    || self.model_manager.downloading()
-                    || self.update.blocks_controls()
-                    || self.running.as_mut().is_some_and(RunningBridge::is_running);
                 let hidden = self
                     .tray_panel
                     .as_mut()
-                    .is_some_and(|tray| tray.update(ctx, guard_exit));
+                    .is_some_and(|tray| tray.update(ctx));
                 let busy = self.worker.is_some() || self.update.blocks_controls();
                 let action = self.tray_panel.as_mut().and_then(|tray| {
                     if busy && matches!(tray.server_action, Some(ServerAction::StartSilently)) {
@@ -4366,30 +5061,32 @@ impl eframe::App for Installer {
                     }
                     self.request_server_action(ctx, action);
                 }
-                if hidden {
-                    return;
+                if self.tray_panel.as_ref().is_some_and(|tray| tray.exiting) {
+                    self.confirmations.dismiss("The desktop app is closing.");
+                } else if ctx.input(|input| input.viewport().close_requested()) {
+                    self.confirmations.dismiss("Denied by the user.");
+                } else if hidden {
+                    self.confirmations
+                        .update_hidden(ctx, self.tray_panel.as_ref());
                 }
             }
             #[cfg(windows)]
             if self.tray_panel.is_none() && ctx.input(|input| input.viewport().close_requested()) {
-                if self.model_manager.downloading()
-                    || self.worker.is_some()
-                    || self.update.blocks_controls()
-                {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                } else if self.running.as_mut().is_some_and(RunningBridge::is_running) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                    self.show_jobs(QueueAction::CloseWindow);
-                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                quit::Quit::request(self, ctx);
             }
-            self.controls_screen(ctx);
-            self.jobs_dialog(ctx);
+            #[cfg(windows)]
+            quit::Quit::tick(self, ctx);
             return;
         }
         let close_requested = ctx.input(|input| input.viewport().close_requested());
+        if close_requested {
+            self.confirmations.dismiss("Denied by the user.");
+        }
         #[cfg(windows)]
         if close_requested && self.uninstall.is_running() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
         }
         if matches!(self.step, Step::Install | Step::Connect)
             && self.worker.is_some()
@@ -4399,20 +5096,53 @@ impl eframe::App for Installer {
                 cancel.store(true, Ordering::Relaxed);
             }
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        } else if close_requested
-            && !self.model_manager.downloading()
-            && self.running.as_mut().is_some_and(RunningBridge::is_running)
-        {
+            return;
+        }
+        #[cfg(windows)]
+        if close_requested {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            if self
-                .queue_dialog
-                .as_ref()
-                .is_none_or(|dialog| dialog.action != QueueAction::CloseWindow)
-            {
-                self.show_jobs(QueueAction::CloseWindow);
+            quit::Quit::request(self, ctx);
+        }
+        #[cfg(windows)]
+        quit::Quit::tick(self, ctx);
+    }
+
+    fn desktop_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx();
+        #[cfg(windows)]
+        if self.quit.ending_session() || self.quit.closing() {
+            return;
+        }
+        #[cfg(windows)]
+        if self
+            .tray_panel
+            .as_ref()
+            .is_some_and(|tray| tray.hidden || tray.exiting)
+        {
+            return;
+        }
+        #[cfg(windows)]
+        if quit::Quit::show(self, ctx) {
+            egui::CentralPanel::default().show(ctx, |_| {});
+            return;
+        }
+        if !ctx.input(|input| input.viewport().close_requested()) {
+            confirmation::Queue::update(self, ctx);
+        }
+        if self.controls.is_some() {
+            self.controls_screen(ctx);
+            #[cfg(windows)]
+            if let Some(completion) = &self.update_completion {
+                if completion.show(ctx) {
+                    self.update_completion = None;
+                }
+                return;
             }
+            self.jobs_dialog(ctx);
+            return;
         }
         self.setup_titlebar(ctx);
+        document_gutters(ctx, "setup-gutters", 1100.0);
         self.rail(ctx);
         self.actions(ctx);
         egui::CentralPanel::default()
@@ -4446,10 +5176,87 @@ impl eframe::App for Installer {
     }
 
     #[cfg(windows)]
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // A running app only brings its panel forward, so this never opens a second copy.
-        if let Some(installed) = self.app_to_open_on_exit() {
-            let _ = shortcuts::open_monitor(installed);
+    fn stop_owned_servers(&mut self) -> bool {
+        self.confirmations.dismiss("The desktop app is closing.");
+        self.comfy_idle_watch = None;
+        let mut stopped = true;
+        for process in [
+            self.running.as_mut().map(|server| &mut server.process),
+            self.attached_process
+                .as_mut()
+                .map(|server| &mut server.process),
+            self.comfy_process
+                .as_mut()
+                .map(|server| &mut server.process),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if process.owns_shutdown() && process.stop().is_err() {
+                diagnostics::server_lifecycle("quit_stop_failed");
+                stopped = false;
+            }
+        }
+        if stopped
+            && let Some(directory) = self
+                .controls
+                .as_ref()
+                .and_then(|controls| controls.data_dir.as_deref())
+        {
+            let _ = std::fs::remove_file(directory.join(DetachedServers::FILE));
+        }
+        stopped
+    }
+
+    #[cfg(not(windows))]
+    fn finish_unix_servers(&mut self) {
+        let mut servers = Vec::new();
+        let mut backends = std::collections::BTreeSet::new();
+        let mut mcp_endpoints = std::collections::BTreeSet::new();
+        if let Some(bridge) = &mut self.running
+            && bridge.is_running()
+        {
+            backends.insert(bridge.backend_url().to_owned());
+            mcp_endpoints.insert(bridge.mcp_url.clone());
+            servers.push(&mut bridge.process);
+        }
+        if let Some(comfy) = &mut self.comfy_process
+            && comfy.process.is_running()
+        {
+            backends.insert(comfy.backend.clone());
+            if comfy
+                .mcp_url
+                .strip_suffix("/mcp")
+                .and_then(|origin| url::Url::parse(origin).ok())
+                .as_ref()
+                .is_some_and(server_lifecycle::port_answers)
+            {
+                mcp_endpoints.insert(comfy.mcp_url.clone());
+            }
+            servers.push(&mut comfy.process);
+        }
+        use server_lifecycle::QuitOutcome;
+        let outcome = server_lifecycle::finish_servers(&mut servers, || {
+            for endpoint in mcp_endpoints {
+                if connection::jobs_active(&endpoint)? {
+                    return Ok(false);
+                }
+            }
+            for backend in backends {
+                if !jobs::check(&backend)?.is_idle() {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        });
+        match outcome {
+            QuitOutcome::Stopped => {}
+            QuitOutcome::Busy => diagnostics::server_lifecycle("quit_left_servers_running_busy"),
+            QuitOutcome::QueueUnverified => {
+                diagnostics::server_lifecycle("quit_left_servers_running_queue_unverified");
+            }
+            QuitOutcome::DetachFailed => diagnostics::server_lifecycle("quit_detach_failed"),
+            QuitOutcome::StopFailed => diagnostics::server_lifecycle("quit_stop_failed"),
         }
     }
 }
@@ -4777,6 +5584,31 @@ fn card(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
         });
 }
 
+fn centered_content<R>(ui: &mut Ui, max_width: f32, show: impl FnOnce(&mut Ui) -> R) -> R {
+    let area = ui.available_rect_before_wrap();
+    let gutter = (area.width() - max_width) * 0.5;
+    if gutter <= 0.0 {
+        return show(ui);
+    }
+    let column = area.shrink2(egui::vec2(gutter, 0.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(column), show)
+        .inner
+}
+
+fn document_gutters(ctx: &egui::Context, id: &'static str, content_width: f32) {
+    let gutter = (ctx.content_rect().width() - content_width) * 0.5;
+    if gutter > 0.0 {
+        egui::Panel::left(egui::Id::new((id, "left")))
+            .exact_size(gutter)
+            .frame(Frame::NONE)
+            .show(ctx, |_| {});
+        egui::Panel::right(egui::Id::new((id, "right")))
+            .exact_size(gutter)
+            .frame(Frame::NONE)
+            .show(ctx, |_| {});
+    }
+}
+
 fn panel_modal(ctx: &egui::Context, id: &'static str) -> egui::Modal {
     egui::Modal::new(egui::Id::new(id)).frame(
         Frame::popup(&ctx.style())
@@ -4845,9 +5677,10 @@ fn activity(ui: &mut Ui, message: &str) {
 
 fn primary(ui: &mut Ui, title: &str, enabled: bool) -> egui::Response {
     let fill = theme::color(ui.ctx(), LIME);
+    let ink = theme::primary_ink(ui.ctx());
     ui.add_enabled(
         enabled,
-        egui::Button::new(theme::strong(title, 15.0).color(theme::on_fill(fill)))
+        egui::Button::new(theme::strong(title, 15.0).color(ink))
             .fill(fill)
             .min_size(egui::vec2(143.0, 44.0))
             .corner_radius(12),
@@ -4881,12 +5714,15 @@ fn destructive_fill(ctx: &egui::Context) -> Color32 {
 fn monitor_button(ui: &mut Ui, title: &str, enabled: bool, fill: Color32) -> egui::Response {
     let ctx = ui.ctx();
     let muted = fill == LINE;
+    let primary = fill == LIME;
     let fill = match fill {
         ERROR => destructive_fill(ctx),
         LINE if ctx.theme() == egui::Theme::Dark => theme::color(ctx, RAIL),
         _ => theme::color(ctx, fill),
     };
-    let text = if muted {
+    let text = if primary {
+        theme::primary_ink(ctx)
+    } else if muted {
         theme::on_fill(fill).gamma_multiply(0.78)
     } else {
         theme::on_fill(fill)
@@ -4900,6 +5736,23 @@ fn monitor_button(ui: &mut Ui, title: &str, enabled: bool, fill: Color32) -> egu
     )
 }
 
+fn jobs_navigation_button(
+    ui: &mut Ui,
+    title: &str,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    let fill = theme::color(ui.ctx(), if selected { RAIL_ACTIVE } else { RAIL });
+    let ink = theme::color(ui.ctx(), if selected { INK } else { RAIL_TEXT });
+    ui.add_enabled(
+        enabled,
+        egui::Button::selectable(selected, theme::strong(title, 14.0).color(ink))
+            .fill(fill)
+            .min_size(egui::vec2(0.0, 34.0))
+            .corner_radius(10),
+    )
+}
+
 fn connect_option(
     ui: &mut Ui,
     label: &str,
@@ -4907,16 +5760,14 @@ fn connect_option(
     enabled: bool,
     background: Color32,
 ) -> bool {
-    let fill = theme::color(ui.ctx(), if selected { LIME } else { background });
+    let fill = theme::color(ui.ctx(), if selected { RAIL_ACTIVE } else { background });
+    let ink = theme::color(ui.ctx(), INK);
     ui.add_enabled(
         enabled,
-        egui::Button::selectable(
-            selected,
-            RichText::new(label).strong().color(theme::on_fill(fill)),
-        )
-        .min_size(egui::vec2(0.0, 34.0))
-        .fill(fill)
-        .corner_radius(10),
+        egui::Button::selectable(selected, RichText::new(label).strong().color(ink))
+            .min_size(egui::vec2(0.0, 34.0))
+            .fill(fill)
+            .corner_radius(10),
     )
     .clicked()
 }
@@ -5063,7 +5914,7 @@ fn monitor_header<R>(ui: &mut Ui, actions: impl FnOnce(&mut Ui) -> R) -> R {
         monitor_mark(ui);
         ui.label(
             theme::strong("Render Bridge", if compact { 17.0 } else { 19.0 })
-                .color(theme::on_fill(theme::color(ui.ctx(), RAIL))),
+                .color(theme::color(ui.ctx(), RAIL_TEXT)),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), actions)
             .inner
@@ -5370,38 +6221,34 @@ fn copy_row(ui: &mut Ui, title: &str, button: &str, value: &str) -> bool {
     clicked
 }
 
-/// Setup opens the installed app as it closes once it has an installation and
-/// reached Connect, unless "Open Render Bridge now" was cleared. The app's own
-/// window never opens a copy of itself.
+/// Closing the wizard only hands off the setup copy after explicit completion.
 #[cfg(windows)]
-fn app_to_open(
-    open: bool,
+fn completed_setup(
+    finished: bool,
     setup_window: bool,
     step: Step,
     installed: Option<&Installed>,
 ) -> Option<&Installed> {
-    installed.filter(|_| open && setup_window && step == Step::Connect)
+    installed.filter(|_| finished && setup_window && step == Step::Connect)
 }
 
 /// The installed app opened without arguments, for example from a pinned
 /// taskbar button, shows its own installation rather than setup.
 #[cfg(windows)]
-fn app_launch_mode(mode: LaunchMode) -> LaunchMode {
-    if !cfg!(render_bridge_app)
-        || !matches!(
-            &mode,
-            LaunchMode::Setup(SetupLaunch {
-                config: None,
-                directory: None,
-                invalid: false
-            })
-        )
-    {
+fn app_launch_mode(mode: LaunchMode, executable: Option<&Path>) -> LaunchMode {
+    if !matches!(
+        &mode,
+        LaunchMode::Setup(SetupLaunch {
+            config: None,
+            directory: None,
+            invalid: false
+        })
+    ) {
         return mode;
     }
-    let data = std::env::current_exe().ok().and_then(|executable| {
-        let data = executable.parent()?.parent()?.to_path_buf();
-        update_handoff::is_installed_monitor(&data).then_some(data)
+    let data = executable.and_then(|executable| {
+        let data = executable.parent()?;
+        app_image::belongs_to(data, executable).then(|| data.to_path_buf())
     });
     match data {
         Some(data) => LaunchMode::Controls {
@@ -5496,25 +6343,18 @@ fn tray_key(mode: &LaunchMode) -> Option<String> {
         LaunchMode::Controls {
             target: MonitorTarget::Installation(directory),
             ..
-        } => ("installation", directory).hash(&mut hash),
+        } => return Some(installation_tray_key(directory)),
         _ => return None,
     }
     Some(format!("{:016x}", hash.finish()))
 }
 
-/// At sign-in, the tray app also starts a registered attached server, so one startup entry does both. It honors
-/// an explicit Stop from the tray, like `--start-attached-if-enabled`.
 #[cfg(windows)]
-fn start_attached_at_sign_in(data: &Path) {
-    let Some(installed) = setup::existing_install_at(data).filter(attached_mcp::configured) else {
-        return;
-    };
-    let _ = thread::Builder::new()
-        .name("render-bridge-sign-in-start".into())
-        .spawn(move || {
-            let _ =
-                attached_mcp::control(&installed, attached_mcp::Action::AutoStart, |_, _| Ok(()));
-        });
+fn installation_tray_key(directory: &Path) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    ("installation", directory).hash(&mut hash);
+    format!("{:016x}", hash.finish())
 }
 
 #[cfg(windows)]
@@ -5558,6 +6398,37 @@ fn startup_setting(mode: &LaunchMode) -> Option<StartupSetting> {
 #[cfg(test)]
 mod launch_tests {
     use super::*;
+
+    #[test]
+    fn monitor_uses_a_smaller_font_atlas_and_preserves_texture_support() {
+        let ctx = egui::Context::default();
+        let mut monitor = Installer::new(
+            &ctx,
+            LaunchMode::Controls {
+                target: MonitorTarget::Missing,
+                start_hidden: false,
+                start_server: false,
+            },
+        );
+        let mut input = egui::RawInput {
+            max_texture_side: Some(16_384),
+            ..Default::default()
+        };
+        eframe::App::raw_input_hook(&mut monitor, &ctx, &mut input);
+        let _ = ctx.run(input, |ctx| {
+            assert_eq!(ctx.fonts(|fonts| fonts.font_image_size()[0]), 4096);
+            egui::CentralPanel::default().show(ctx, |ui| {
+                assert!(artwork::starter_image(ui, Vec2::new(200.0, 120.0)));
+            });
+        });
+
+        let mut input = egui::RawInput {
+            max_texture_side: Some(2048),
+            ..Default::default()
+        };
+        eframe::App::raw_input_hook(&mut monitor, &ctx, &mut input);
+        assert_eq!(input.max_texture_side, Some(2048));
+    }
     use std::ffi::OsString;
 
     #[test]
@@ -5625,7 +6496,8 @@ mod launch_tests {
             egui::RawInput {
                 events: vec![egui::Event::AccessKitActionRequest(ActionRequest {
                     action: Action::Click,
-                    target: *target,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: *target,
                     data: None,
                 })],
                 ..Default::default()
@@ -5648,7 +6520,28 @@ mod launch_tests {
 
     #[cfg(windows)]
     #[test]
-    fn setup_opens_the_app_only_when_it_closes_on_connect_with_the_box_checked() {
+    fn no_argument_launch_uses_the_verified_installed_image() {
+        let scratch = tempfile::tempdir().unwrap();
+        let data = scratch.path().join("Installed Render Bridge");
+        std::fs::create_dir(&data).unwrap();
+        uninstall::mark_install(&data).unwrap();
+        let download = scratch.path().join("RenderBridge.exe");
+        std::fs::write(&download, b"same setup and app image").unwrap();
+        let app = app_image::install(&data, &download).unwrap();
+        let launch = |path| app_launch_mode(launch_mode(std::iter::empty()), Some(path));
+        assert!(matches!(
+            launch(&app),
+            LaunchMode::Controls { target: MonitorTarget::Installation(path), .. }
+                if path == data
+        ));
+        assert!(matches!(launch(&download), LaunchMode::Setup(_)));
+        std::fs::write(&app, b"replaced by another program").unwrap();
+        assert!(matches!(launch(&app), LaunchMode::Setup(_)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_hands_off_only_after_the_final_step_completes() {
         let data = tempfile::tempdir().unwrap();
         let installed = Installed {
             data_dir: data.path().into(),
@@ -5661,17 +6554,17 @@ mod launch_tests {
             warnings: Vec::new(),
         };
         let some = Some(&installed);
-        assert!(app_to_open(true, true, Step::Connect, some).is_some());
-        assert!(app_to_open(false, true, Step::Connect, some).is_none());
-        assert!(app_to_open(true, false, Step::Connect, some).is_none());
-        assert!(app_to_open(true, true, Step::Connect, None).is_none());
+        assert!(completed_setup(true, true, Step::Connect, some).is_some());
+        assert!(completed_setup(false, true, Step::Connect, some).is_none());
+        assert!(completed_setup(true, false, Step::Connect, some).is_none());
+        assert!(completed_setup(true, true, Step::Connect, None).is_none());
         for step in [
             Step::Prerequisites,
             Step::Comfy,
             Step::Models,
             Step::Install,
         ] {
-            assert!(app_to_open(true, true, step, some).is_none());
+            assert!(completed_setup(true, true, step, some).is_none());
         }
     }
 
@@ -6059,9 +6952,12 @@ mod launch_tests {
 }
 
 fn main() -> std::process::ExitCode {
-    diagnostics::install_panic_hook();
     let mut args = std::env::args_os().skip(1);
     let command = args.next();
+    if command.as_deref() == Some(std::ffi::OsStr::new("cli")) {
+        return cli::run(args);
+    }
+    diagnostics::install_panic_hook();
     if command.as_deref() == Some(std::ffi::OsStr::new("--add-pipeline")) {
         let data_dir = args
             .next()
@@ -6071,26 +6967,31 @@ fn main() -> std::process::ExitCode {
     }
     #[cfg(windows)]
     {
-        if command.as_deref() == Some(std::ffi::OsStr::new("--uninstall")) {
-            return uninstall_ui::run_from_installed_apps(args);
-        }
-        if command.as_deref() == Some(std::ffi::OsStr::new("--start-attached-if-enabled")) {
-            let installed = args
-                .next()
-                .map(PathBuf::from)
-                .filter(|_| args.next().is_none())
-                .and_then(|path| setup::existing_install_at(&path));
-            return if installed.as_ref().is_some_and(|installed| {
-                attached_mcp::control(installed, attached_mcp::Action::AutoStart, |_, _| Ok(()))
-                    .is_ok()
-            }) {
+        if command.as_deref() == Some(std::ffi::OsStr::new(server_lifecycle::HOLD_JOB)) {
+            return if server_lifecycle::hold_detached_job().is_ok() {
                 std::process::ExitCode::SUCCESS
             } else {
                 std::process::ExitCode::FAILURE
             };
         }
+        if command.as_deref() == Some(std::ffi::OsStr::new("--uninstall")) {
+            return uninstall_ui::run_from_installed_apps(args);
+        }
     }
-    if open_app().is_ok() {
+    #[cfg(windows)]
+    let finished_setup = if command.as_deref() == Some(std::ffi::OsStr::new(setup_cleanup::FINISH))
+    {
+        match setup_cleanup::finish(args) {
+            Ok(Some(data)) => Some(data),
+            Ok(None) => return std::process::ExitCode::SUCCESS,
+            Err(_) => return std::process::ExitCode::FAILURE,
+        }
+    } else {
+        None
+    };
+    #[cfg(not(windows))]
+    let finished_setup = None;
+    if open_app(finished_setup).is_ok() {
         std::process::ExitCode::SUCCESS
     } else {
         diagnostics::window_error();
@@ -6098,10 +6999,18 @@ fn main() -> std::process::ExitCode {
     }
 }
 
-fn open_app() -> eframe::Result {
+fn open_app(finished_setup: Option<PathBuf>) -> eframe::Result {
     let args = std::env::args_os().skip(1);
     #[cfg(windows)]
-    let mode = {
+    let mut update_completion = None;
+    #[cfg(windows)]
+    let mode = if let Some(data) = finished_setup {
+        LaunchMode::Controls {
+            target: MonitorTarget::Installation(data),
+            start_hidden: false,
+            start_server: false,
+        }
+    } else {
         let mut args = args.peekable();
         let command = args.peek().and_then(|value| value.to_str());
         if matches!(command, Some("--apply-update" | "--finish-update")) {
@@ -6113,6 +7022,23 @@ fn open_app() -> eframe::Result {
             }
         }
         match args.peek().and_then(|value| value.to_str()) {
+            Some("--start-attached-if-enabled") => {
+                args.next();
+                let target = args
+                    .next()
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute() && args.next().is_none())
+                    .and_then(|path| setup::existing_install_at(&path))
+                    .filter(attached_mcp::configured)
+                    .map_or(MonitorTarget::Missing, |installed| {
+                        MonitorTarget::Installation(installed.data_dir)
+                    });
+                LaunchMode::Controls {
+                    target,
+                    start_hidden: true,
+                    start_server: false,
+                }
+            }
             Some("--apply-update") => {
                 args.next();
                 return update_ui::apply(update_handoff::UpdateRequest::parse(args));
@@ -6123,18 +7049,24 @@ fn open_app() -> eframe::Result {
                     Ok(request) => request,
                     Err(error) => return update_ui::apply(Err(error)),
                 };
-                let _ = request.cleanup_after_helper();
+                update_completion = Some(request.cleanup_after_helper());
                 LaunchMode::Controls {
                     target: MonitorTarget::Installation(request.data_dir),
                     start_hidden: false,
                     start_server: false,
                 }
             }
-            _ => app_launch_mode(launch_mode(args)),
+            _ => app_launch_mode(launch_mode(args), std::env::current_exe().ok().as_deref()),
         }
     };
     #[cfg(not(windows))]
-    let mode = launch_mode(args);
+    let mode = {
+        let _ = finished_setup;
+        launch_mode(args)
+    };
+    #[cfg(windows)]
+    let setup_source = matches!(&mode, LaunchMode::Setup(launch) if !launch.invalid)
+        .then(setup_cleanup::SetupSource::capture);
     let start_server = matches!(
         &mode,
         LaunchMode::Controls {
@@ -6144,7 +7076,7 @@ fn open_app() -> eframe::Result {
     );
     let (title, size, minimum, start_hidden) = match &mode {
         LaunchMode::Setup(_) => (
-            "Render Bridge Installer",
+            "Set up Render Bridge",
             Vec2::new(920.0, 650.0),
             Vec2::new(720.0, 520.0),
             false,
@@ -6158,6 +7090,21 @@ fn open_app() -> eframe::Result {
     };
     #[cfg(windows)]
     let key = tray_key(&mode);
+    #[cfg(windows)]
+    if matches!(&mode, LaunchMode::Controls {
+        target: MonitorTarget::Installation(data), ..
+    } if uninstall::in_progress(data))
+    {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    if let LaunchMode::Controls {
+        target: MonitorTarget::Installation(data),
+        ..
+    } = &mode
+    {
+        diagnostics::use_installation(data);
+    }
     #[cfg(windows)]
     let startup_setting = startup_setting(&mode);
     #[cfg(windows)]
@@ -6184,12 +7131,44 @@ fn open_app() -> eframe::Result {
         title,
         options,
         Box::new(move |creation| {
-            let installer = Installer::new(&creation.egui_ctx, mode);
+            ui_scale::install(&creation.egui_ctx, minimum);
+            let mut installer = Installer::new(&creation.egui_ctx, mode);
+            if installer.controls.is_some() {
+                installer.load_controls(&creation.egui_ctx);
+                if let Some(installed) = installer
+                    .installed
+                    .clone()
+                    .filter(Installed::may_manage_server)
+                {
+                    if installer.comfy_process.is_some() {
+                        installer.start_engine_idle_watch(&installed.data_dir, &creation.egui_ctx);
+                    } else if gpu_mode(&installed) == Some(GpuMode::Images)
+                        && let Ok(settings) = setup::saved_install_settings(&installed)
+                        && installer
+                            .launch_comfy(&installed, settings, &creation.egui_ctx)
+                            .is_err()
+                    {
+                        diagnostics::server_lifecycle("comfy_start_unavailable");
+                    }
+                }
+            }
             #[cfg(windows)]
             let installer = {
                 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
                 let mut installer = installer;
                 installer.startup_setting = startup_setting;
+                installer.setup_source = setup_source;
+                installer.update_completion = update_completion;
+                let root = creation
+                    .window_handle()
+                    .ok()
+                    .and_then(|window| match window.as_raw() {
+                        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+                        _ => None,
+                    });
+                if !root.is_some_and(|window| installer.quit.watch_window(window)) {
+                    diagnostics::server_lifecycle("quit_session_watcher_unavailable");
+                }
                 if let Some(key) = key {
                     let server_controls = installer
                         .controls
@@ -6201,14 +7180,6 @@ fn open_app() -> eframe::Result {
                                     .as_ref()
                                     .is_some_and(attached_mcp::configured)
                         });
-                    let root =
-                        creation
-                            .window_handle()
-                            .ok()
-                            .and_then(|window| match window.as_raw() {
-                                RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
-                                _ => None,
-                            });
                     let tray = root
                         .ok_or_else(|| {
                             "Windows did not provide the Render Bridge window handle.".to_owned()
@@ -6240,19 +7211,226 @@ fn open_app() -> eframe::Result {
                     }
                 }
                 if start_server {
-                    installer.load_controls(&creation.egui_ctx);
                     installer.start_panel_server(&creation.egui_ctx, true);
                 } else if start_hidden
-                    && let Some(data) = installer
-                        .controls
+                    && let Some(target) = installer
+                        .installed
                         .as_ref()
-                        .and_then(|controls| controls.data_dir.clone())
+                        .cloned()
+                        .and_then(|installed| AttachedTarget::capture(installed).ok())
                 {
-                    start_attached_at_sign_in(&data);
+                    installer.control_attached_mcp(
+                        &creation.egui_ctx,
+                        target,
+                        attached_mcp::Action::AutoStart,
+                    );
                 }
                 installer
             };
             Ok(Box::new(installer))
         }),
     )
+}
+
+/// Each thread that starts in this OpenGL app can leave memory behind in the
+/// graphics driver: NVIDIA's OpenGL driver keeps tens of kilobytes per thread
+/// for the life of the process. A monitor that started threads on every poll
+/// grew by hundreds of megabytes an hour, so steady polling must reuse its
+/// threads. The count covers every thread in the process, so the check runs
+/// alone in a child test process.
+#[cfg(all(test, windows))]
+mod poll_thread_tests {
+    use super::*;
+    use std::ffi::c_void;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::AtomicUsize;
+
+    static THREAD_STARTS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn count_thread_start(_: *mut c_void, reason: u32, _: *mut c_void) {
+        const DLL_THREAD_ATTACH: u32 = 2;
+        if reason == DLL_THREAD_ATTACH {
+            THREAD_STARTS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    // The Windows loader calls every .CRT$XL* entry when any thread starts.
+    #[used]
+    #[unsafe(link_section = ".CRT$XLM")]
+    static THREAD_START_CALLBACK: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) =
+        count_thread_start;
+
+    const CHILD: &str = "RENDER_BRIDGE_POLL_THREAD_CHILD";
+    const TEST: &str = "poll_thread_tests::monitor_polling_reuses_its_threads";
+    const WEBSOCKET_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+    #[derive(Default)]
+    struct Requests {
+        health: AtomicUsize,
+        jobs: AtomicUsize,
+        sockets: AtomicUsize,
+    }
+
+    /// A loopback ComfyUI and Render Bridge stand-in. It answers the status
+    /// probe and the queue check, and holds the progress socket open quietly.
+    fn fixture_server() -> (u16, Arc<Requests>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(Requests::default());
+        let counts = Arc::clone(&requests);
+        thread::spawn(move || {
+            let mut sockets: Vec<TcpStream> = Vec::new();
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let Ok(reader) = stream.try_clone() else {
+                    continue;
+                };
+                let mut reader = BufReader::new(reader);
+                let mut line = String::new();
+                let mut key = None;
+                if reader.read_line(&mut line).is_err() {
+                    continue;
+                }
+                let mut header = String::new();
+                while reader.read_line(&mut header).is_ok_and(|read| read > 0) && header != "\r\n" {
+                    if let Some((name, value)) = header.split_once(':')
+                        && name.eq_ignore_ascii_case("sec-websocket-key")
+                    {
+                        key = Some(value.trim().to_owned());
+                    }
+                    header.clear();
+                }
+                let body = if line.starts_with("GET /health ") {
+                    counts.health.fetch_add(1, Ordering::Relaxed);
+                    r#"{"mcp":"ok","comfyui":"ok"}"#
+                } else if line.starts_with("GET /api/jobs?") {
+                    counts.jobs.fetch_add(1, Ordering::Relaxed);
+                    r#"{"jobs":[],"pagination":{"offset":0,"total":0,"has_more":false}}"#
+                } else if line.starts_with("GET /ws ")
+                    && let Some(key) = key
+                {
+                    let digest = ring::digest::digest(
+                        &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+                        format!("{key}{WEBSOCKET_GUID}").as_bytes(),
+                    );
+                    let accept = {
+                        use base64::Engine;
+                        base64::engine::general_purpose::STANDARD.encode(digest)
+                    };
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                    );
+                    counts.sockets.fetch_add(1, Ordering::Relaxed);
+                    sockets.push(stream);
+                    continue;
+                } else {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    continue;
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (port, requests)
+    }
+
+    fn fixture_installation(port: u16) -> tempfile::TempDir {
+        let data = tempfile::tempdir().unwrap();
+        let app = data.path().join("app");
+        let python = setup::venv_python(&app);
+        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
+        std::fs::write(python, []).unwrap();
+        for (file, _) in setup::RUNTIME_FILES {
+            std::fs::write(app.join(file), []).unwrap();
+        }
+        for dir in ["input", "output"] {
+            std::fs::create_dir(data.path().join(dir)).unwrap();
+        }
+        std::fs::write(data.path().join("mcp-port"), port.to_string()).unwrap();
+        let settings = serde_json::json!({
+            "COMFY_ROOT": data.path(), "COMFY_URL": format!("http://127.0.0.1:{port}")
+        });
+        std::fs::write(data.path().join("settings.json"), settings.to_string()).unwrap();
+        data
+    }
+
+    fn polls_without_starting_threads() {
+        let (port, requests) = fixture_server();
+        let origin = format!("http://127.0.0.1:{port}");
+        let data = fixture_installation(port);
+        let ctx = egui::Context::default();
+        let mut installer = Installer::new(
+            &ctx,
+            LaunchMode::Controls {
+                target: MonitorTarget::Installation(data.path().to_path_buf()),
+                start_hidden: false,
+                start_server: false,
+            },
+        );
+        // One poll cycle: the panel's status reload and the queue worker's check.
+        let poll = |installer: &mut Installer| {
+            installer.load_controls(&ctx);
+            assert!(jobs::check(&origin).is_ok_and(|queue| queue.is_idle()));
+            thread::sleep(Duration::from_millis(40));
+        };
+        let online = |installer: &Installer| {
+            installer
+                .controls
+                .as_ref()
+                .is_some_and(|controls| controls.bridge_online)
+        };
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !online(&installer) || requests.sockets.load(Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < deadline, "the fixture never came online");
+            poll(&mut installer);
+        }
+        for _ in 0..10 {
+            poll(&mut installer);
+        }
+        let started = THREAD_STARTS.load(Ordering::Relaxed);
+        let health = requests.health.load(Ordering::Relaxed);
+        let jobs = requests.jobs.load(Ordering::Relaxed);
+        for _ in 0..25 {
+            poll(&mut installer);
+        }
+        let health = requests.health.load(Ordering::Relaxed) - health;
+        let jobs = requests.jobs.load(Ordering::Relaxed) - jobs;
+        assert!(health >= 5, "only {health} status probes ran");
+        assert_eq!(jobs, 25);
+        assert!(online(&installer));
+        let started = THREAD_STARTS.load(Ordering::Relaxed) - started;
+        assert_eq!(
+            started, 0,
+            "{started} threads started during {health} status probes and {jobs} queue checks"
+        );
+    }
+
+    #[test]
+    fn monitor_polling_reuses_its_threads() {
+        if std::env::var_os(CHILD).is_some() {
+            return polls_without_starting_threads();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([TEST, "--exact", "--test-threads=1", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let report = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            output.status.success() && report.contains("1 passed"),
+            "{report}"
+        );
+    }
 }

@@ -22,13 +22,16 @@ import random
 import re
 import secrets
 import socket
+import subprocess
 import shutil
 import stat
 import time
 import uuid
+from collections import deque
 from functools import cache
-from pathlib import Path
-from typing import Any
+from pathlib import Path, PureWindowsPath
+from typing import TYPE_CHECKING, Annotated, Any, Literal
+from pydantic import Field, StrictBool, StrictInt
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 from setup_render_bridge import (
@@ -37,18 +40,23 @@ from setup_render_bridge import (
 )
 
 if __name__ == "__main__":
-    enable_crash_reports("server")
+    managed_data = data_dir_override() if (
+        os.name == "nt" and os.environ.get("RENDER_BRIDGE_PANEL_MANAGED") == "1"
+    ) else None
+    enable_crash_reports("server", directory=Path(managed_data).expanduser() if managed_data else None)
 
 import httpx
 import uvicorn
-from PIL import Image as PILImage
-from PIL import ImageChops, ImageFilter, ImageOps
 from mcp.server._otel import OpenTelemetryMiddleware
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.context import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp_types import CallToolResult, ImageContent, TextContent, ToolAnnotations
 from starlette.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
+
+if TYPE_CHECKING:
+    from PIL import Image as PILImage
 
 DATA_DIR = Path(data_dir_override() or default_data_dir()).expanduser()
 try:
@@ -59,6 +67,7 @@ SERVER_OPTIONS_FILE = DATA_DIR / "server.json"
 # Options the desktop app saves for its server: name -> (variable, default, minimum, maximum).
 # A variable set in the environment that starts the server wins over the file.
 SERVER_OPTION_LIMITS = {
+    "idle_stop_min": ("", 10, 0, 1440),
     "idle_unload_min": ("IDLE_UNLOAD_MIN", 10, 0, 1440),
     "job_timeout_min": ("JOB_TIMEOUT_MIN", 15, 1, 1440),
     "queue_wait_max_min": ("QUEUE_WAIT_MAX_MIN", 240, 1, 10080),
@@ -555,11 +564,14 @@ _state: dict[str, Any] = {
 # Background job tasks and full results live in memory. A private journal retains status and file references.
 _jobs: dict[str, dict[str, Any]] = {}
 _current_job: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar("current_job", default=None)
+_wake_task: asyncio.Task[str] | None = None
+_active_downloads = 0
 JOB_RETENTION_S = 24 * 3600
 JOB_HISTORY_LIMIT = 256
 JOB_OUTPUT_LIMIT = 512
 JOB_ACTIVE = {"queued", "running", "recovering", "cancel_requested", "cancel_unknown"}
 JOB_PROMPT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+_recent_prompt_ids: deque[str] = deque(maxlen=128)
 # The project (name, context version) the current tool call works for; set by use_project().
 _call_project: contextvars.ContextVar[tuple[str, int] | None] = contextvars.ContextVar("call_project", default=None)
 
@@ -623,6 +635,9 @@ async def ensure_comfy() -> None:
     """Wait for a reachable ComfyUI backend while gaming mode is off."""
     if PAUSE_FLAG.exists():
         raise ToolError(paused_message())
+    if os.environ.get("RENDER_BRIDGE_APP_CONTROL"):
+        await _wake_managed_comfy()
+        return
     if await comfy_up():
         return
     if await comfy_listening():
@@ -641,6 +656,34 @@ async def ensure_comfy() -> None:
         if PAUSE_FLAG.exists():
             raise ToolError(paused_message())
     raise ToolError("ComfyUI is unavailable. Start it separately and check COMFY_URL.")
+
+
+async def _start_and_wait() -> str:
+    try:
+        launch = await _app_lifecycle(b"S")
+    except _AppControlUnavailable:
+        # A detached Bridge can still use a live backend while the app is closed.
+        if await comfy_up():
+            return "already_running"
+        raise
+    deadline = time.monotonic() + COMFY_BUSY_WAIT_S
+    while True:
+        if PAUSE_FLAG.exists():
+            raise ToolError(paused_message())
+        if await comfy_up(timeout=2):
+            return "running" if launch["comfyui"] == "starting" else "already_running"
+        if not time.monotonic() < deadline:
+            raise ToolError(f"ComfyUI did not become ready within {COMFY_BUSY_WAIT_S:g} s. Check the selected build and its logs.")
+        await asyncio.sleep(0.25)
+
+
+async def _wake_managed_comfy() -> str:
+    global _wake_task
+    if _wake_task is None or _wake_task.done():
+        _wake_task = asyncio.create_task(_start_and_wait())
+        # Consume an error even if every caller disconnected.
+        _wake_task.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+    return await asyncio.shield(_wake_task)
 
 
 def mark_activity() -> None:
@@ -667,16 +710,18 @@ COMFY_MEMORY_FLAGS = ("--gpu-only", "--highvram", "--normalvram", "--lowvram", "
 async def comfy_memory_mode() -> str | None:
     """How ComfyUI was started to use VRAM and system RAM, from its launch arguments."""
     try:
-        argv = (await _http.get("/system_stats", timeout=5)).json().get("system", {}).get("argv", [])
+        argv = (await _http.get("/system_stats", timeout=5)).json().get("system", {}).get("argv")
     except (httpx.HTTPError, ValueError, AttributeError):
         return None
     if not isinstance(argv, list):
         return None
     flags = [str(a) for a in argv if str(a) in COMFY_MEMORY_FLAGS]
     mode = flags[-1].removeprefix("--") if flags else "normal (automatic)"
-    for index, arg in enumerate(argv[:-1]):
-        if arg == "--reserve-vram":
+    for index, arg in enumerate(argv):
+        if arg == "--reserve-vram" and index + 1 < len(argv):
             mode += f", {argv[index + 1]} GB reserved"
+        elif isinstance(arg, str) and arg.startswith("--reserve-vram="):
+            mode += f", {arg.split('=', 1)[1]} GB reserved"
     return mode
 
 
@@ -693,7 +738,7 @@ def _is_out_of_memory(detail: Any) -> bool:
     return any(marker in text for marker in OOM_MARKERS)
 
 
-async def memory_stats() -> dict[str, int] | None:
+async def memory_stats(*, reclaim_cached: bool = True) -> dict[str, int] | None:
     """VRAM other programs leave for ComfyUI on its first GPU, total VRAM, and free system RAM, in bytes.
 
     ComfyUI's vram_free counts its own cached models as used. Those it frees by itself when a job needs the room,
@@ -703,13 +748,25 @@ async def memory_stats() -> dict[str, int] | None:
     try:
         stats = (await _http.get("/system_stats", timeout=5)).json()
         system = stats.get("system", {})
-        for device in stats.get("devices", []):
+        devices = stats.get("devices", [])
+        if not reclaim_cached and not isinstance(devices, list):
+            return None
+        for device in devices if reclaim_cached else devices[:1]:
             total = int(device.get("vram_total") or 0)
-            if total > 0 and str(device.get("type", "cuda")) != "cpu":
+            kind = device.get("type", "cuda" if reclaim_cached else None)
+            if total > 0 and kind != "cpu":
+                if not reclaim_cached:
+                    # Do not add shared-memory devices or assume active allocations can be reclaimed.
+                    vram_free = device.get("vram_free")
+                    ram_free = system.get("ram_free")
+                    if (kind != "cuda" or type(vram_free) is not int or type(ram_free) is not int
+                            or not 0 <= vram_free <= total or ram_free < 0):
+                        return None
+                    return {"vram_free": vram_free, "vram_total": total, "ram_free": ram_free}
                 held = max(0, int(device.get("torch_vram_total") or 0) - int(device.get("torch_vram_free") or 0))
                 return {"vram_free": min(total, int(device.get("vram_free") or 0) + held), "vram_total": total,
                         "ram_free": int(system.get("ram_free") or 0)}
-    except (httpx.HTTPError, ValueError, TypeError, AttributeError):
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError, OverflowError):
         pass
     return None
 
@@ -767,8 +824,8 @@ async def make_room() -> str | None:
                         "it cannot use system RAM. Nothing was queued. Ask the user to close the program using the "
                         "GPU, or to start ComfyUI without that flag, then retry.")
     if RAM_FALLBACK and stats["ram_free"] >= MIN_FREE_RAM_BYTES:
-        note = (f"{short} The job runs with part of the model in system RAM ({_gb(stats['ram_free'])} free), "
-                "so it is slower than usual.")
+        note = (f"{short} ComfyUI may offload part of the model to system RAM "
+                f"({_gb(stats['ram_free'])} free at the check).")
         _state["last_memory_check"] = note
         log(note)
         return note
@@ -777,6 +834,145 @@ async def make_room() -> str | None:
            if RAM_FALLBACK else "")
     raise ToolError(f"{short}{ram} Nothing was queued. Ask the user to close the program using the GPU, or "
                     "switch Render Bridge to Local LLM Mode while the GPU is busy, then retry.")
+
+
+MODEL_FILE_FIELDS = {
+    "ckpt_name": "checkpoints", "checkpoint_name": "checkpoints", "unet_name": "diffusion_models",
+    "diffusion_model_name": "diffusion_models", "vae_name": "vae", "clip_name": "text_encoders",
+    "clip_name1": "text_encoders", "clip_name2": "text_encoders", "clip_name3": "text_encoders",
+    "clip_name4": "text_encoders", "clip_vision_name": "clip_vision", "lora_name": "loras",
+    "control_net_name": "controlnet", "controlnet_name": "controlnet", "bg_removal_name": "background_removal",
+    "style_model_name": "style_models", "gligen_name": "gligen", "upscale_model_name": "upscale_models",
+}
+MODEL_NAME_CATEGORIES = {
+    "UpscaleModelLoader": "upscale_models", "LoadMoGeModel": "geometry_estimation",
+    "FrameInterpolationModelLoader": "frame_interpolation",
+}
+MODEL_FILE_SUFFIXES = {".bin", ".ckpt", ".gguf", ".pkl", ".pt", ".pt2", ".pth", ".safetensors", ".sft"}
+_active_memory_estimates: dict[str, dict[str, Any]] = {}
+
+
+def _model_sizes(folders: dict[str, Any], refs: set[tuple[str, str]]) -> int | None:
+    """Read file metadata only, without following links or leaving registered local roots."""
+    if not isinstance(folders, dict):
+        return None
+    total = 0
+    seen: set[Path] = set()
+    for category, name in refs:
+        parts = name.replace("\\", "/").split("/")
+        if (not 0 < len(name) <= 1024 or any(ord(char) < 32 or char in '<>:"|?*' for char in name)
+                or Path(parts[-1]).suffix.lower() not in MODEL_FILE_SUFFIXES
+                or any(not part or part.endswith((".", " ")) or PureWindowsPath(part).is_reserved()
+                       for part in parts)):
+            return None
+        roots = folders.get(category)
+        if not isinstance(roots, list) or not 0 < len(roots) <= 32:
+            return None
+        for root in roots:
+            if not isinstance(root, str) or not root or any(ord(char) < 32 for char in root):
+                return None
+            directory = Path(root)
+            if not directory.is_absolute() or ".." in directory.parts:
+                return None
+            if os.name == "nt":
+                from ctypes import windll
+
+                if (not re.fullmatch(r"[a-zA-Z]:", directory.drive)
+                        or windll.kernel32.GetDriveTypeW(directory.anchor) not in (2, 3, 5, 6)):
+                    return None
+            path = directory.joinpath(*parts)
+            try:
+                for parent in reversed(path.parents):
+                    metadata = parent.lstat()
+                    if (not stat.S_ISDIR(metadata.st_mode)
+                            or getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                        return None
+                metadata = path.lstat()
+            except FileNotFoundError:
+                continue
+            if (not stat.S_ISREG(metadata.st_mode) or metadata.st_size <= 0
+                    or getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                return None
+            if path not in seen:
+                seen.add(path)
+                total += metadata.st_size
+            break  # ComfyUI uses the first matching category root.
+        else:
+            return None
+    return total
+
+
+async def _model_file_bytes(refs: set[tuple[str, str]]) -> int | None:
+    try:
+        response = await _http.get("/internal/folder_paths", timeout=2)
+        response.raise_for_status()
+        return await asyncio.to_thread(_model_sizes, response.json(), refs)
+    except (httpx.HTTPError, ValueError, OSError):
+        return None
+
+
+async def estimate_memory_spill(graph: dict[str, Any]) -> dict[str, Any]:
+    """Report a preflight estimate for visible named weights, without making an admission decision."""
+    unavailable = {"status": "unavailable"}
+    if MIN_FREE_VRAM_BYTES <= 0:
+        return {"status": "disabled"}
+    refs = set()
+    for node in graph.values():
+        if not isinstance(node, dict) or not isinstance(inputs := node.get("inputs"), dict):
+            continue
+        class_type = node.get("class_type")
+        if not isinstance(class_type, str) or class_type == "DiffusersLoader":
+            return unavailable
+        for field, name in inputs.items():
+            if class_type == "CLIPVisionLoader" and field == "clip_name":
+                category = "clip_vision"
+            elif field == "model_name":
+                category = MODEL_NAME_CATEGORIES.get(class_type)
+                if category is None and isinstance(name, str) and Path(name).suffix.lower() in MODEL_FILE_SUFFIXES:
+                    return unavailable
+            else:
+                category = MODEL_FILE_FIELDS.get(field)
+            if category is None:
+                continue
+            if not isinstance(name, str) or not name or len(refs) >= 256:
+                return unavailable
+            refs.add((category, name.replace("\\", "/")))
+    if not refs:
+        return unavailable
+    # Bound the time a diagnostic can add before submission, including slow model storage.
+    try:
+        async with asyncio.timeout(3):
+            required = await _model_file_bytes(refs)
+            if required is None:
+                return unavailable
+            stats, mode = await asyncio.gather(memory_stats(reclaim_cached=False), comfy_memory_mode())
+    except TimeoutError:
+        return unavailable
+    if stats is None:
+        return unavailable
+    reserved_vram = MIN_FREE_VRAM_BYTES
+    mode_name, _, reserve = (mode or "").partition(", ")
+    if reserve.endswith(" GB reserved"):
+        try:
+            gib = float(reserve.removesuffix(" GB reserved"))
+            if math.isfinite(gib) and gib > 0:
+                reserved_vram = max(reserved_vram, int(min(gib, stats["vram_total"] / 2**30) * 2**30))
+        except (ValueError, OverflowError):
+            pass
+    gpu_budget = max(0, stats["vram_free"] - reserved_vram)
+    offload_mode = mode_name in {"normal (automatic)", "normalvram", "lowvram", "novram"}
+    ram_budget = max(0, stats["ram_free"] - MIN_FREE_RAM_BYTES) if RAM_FALLBACK and offload_mode else 0
+    spill = max(0, required - gpu_budget)
+    estimate = {"status": "within_gpu_budget", "model_file_bytes": required, "gpu_budget_bytes": gpu_budget,
+                "ram_budget_bytes": ram_budget, "estimated_spill_bytes": spill}
+    if spill > ram_budget:
+        estimate.update(status="over_budget", warning=(
+            f"Named model files exceed the estimated GPU and allowed RAM budget. Estimated spill: "
+            f"{spill / 2**30:.1f} GiB. RAM available for spill: {ram_budget / 2**30:.1f} GiB "
+            f"after allowing for the {MIN_FREE_RAM_BYTES / 2**30:.1f} GiB system RAM reserve and ComfyUI mode."))
+    elif spill:
+        estimate["status"] = "spill_expected"
+    return estimate
 
 
 async def gpu_info() -> dict[str, Any]:
@@ -910,7 +1106,8 @@ def lifecycle_status() -> dict[str, Any]:
         "unload_local_llms_before_jobs": UNLOAD_LOCAL_LLMS,
         "memory_safety": {"min_free_vram_gb": MIN_FREE_VRAM_BYTES / 2**30, "ram_fallback": RAM_FALLBACK,
                           "min_free_ram_gb": MIN_FREE_RAM_BYTES / 2**30,
-                          "last_check": _state.get("last_memory_check")},
+                          "last_check": _state.get("last_memory_check"),
+                          "last_estimate": _state.get("last_memory_estimate")},
         "network_address": NETWORK_ADDRESS or None,
         "network_listening": _state.get("network_listening"),
     }
@@ -1355,11 +1552,15 @@ async def _free_lm_studio(client: httpx.AsyncClient) -> list[str]:
     return unloaded
 
 
+async def _activate_images_mode() -> list[str]:
+    set_gaming_mode(False)
+    return await free_local_llms() if UNLOAD_LOCAL_LLMS else []
+
+
 async def enable_images_mode() -> None:
     """Give the GPU back to image jobs, and free local LLMs if that is chosen."""
-    set_gaming_mode(False)
+    unloaded = await _activate_images_mode()
     if UNLOAD_LOCAL_LLMS:
-        unloaded = await free_local_llms()
         print(f"Images mode is on. Unloaded {', '.join(unloaded)}." if unloaded
               else "Images mode is on. No local LLM models were loaded.")
     else:
@@ -1394,11 +1595,18 @@ async def _queue_and_wait(graph: dict[str, Any], timeout_s: int) -> tuple[str, d
     if UNLOAD_LOCAL_LLMS:
         await free_local_llms()
     memory_note = await make_room()
+    memory_estimate = await estimate_memory_spill(graph)
+    _state["last_memory_estimate"] = memory_estimate
+    if warning := memory_estimate.get("warning"):
+        log(warning)
+    if PAUSE_FLAG.exists():
+        raise ToolError(paused_message())
     t0 = time.time()
     job = _current_job.get()
-    if job is not None and memory_note:
-        job["memory"] = memory_note
     if job is not None:
+        job["memory_estimate"] = memory_estimate
+        if memory_note:
+            job["memory"] = memory_note
         if job["status"] != "running":
             raise asyncio.CancelledError
         job["submission_pending"] = True
@@ -1418,12 +1626,14 @@ async def _queue_and_wait(graph: dict[str, Any], timeout_s: int) -> tuple[str, d
     if not isinstance(prompt_id, str) or not JOB_PROMPT_ID.fullmatch(prompt_id):
         raise ToolError("ComfyUI did not return a usable prompt ID. Its submission may still be active.")
     _last_prompt.set(prompt_id)
+    _recent_prompt_ids.append(prompt_id)
     if job is not None:
         job["prompt_ids"].append(prompt_id)
         job["submission_pending"] = False
         _remember_job(job)
     started: float | None = None  # when ComfyUI began running it: the run timeout counts from here
     next_check, missing = 0.0, 0
+    _active_memory_estimates[prompt_id] = memory_estimate
     try:
         while True:
             now = time.time()
@@ -1468,6 +1678,8 @@ async def _queue_and_wait(graph: dict[str, Any], timeout_s: int) -> tuple[str, d
         if started is None and job is None:
             await _dequeue(prompt_id)
         raise
+    finally:
+        _active_memory_estimates.pop(prompt_id, None)
 
 
 async def _prompt_state(prompt_id: str) -> str:
@@ -1536,6 +1748,8 @@ def _saved_as(file: dict[str, Any], extension: str) -> bool:
 
 
 async def preview_content(img: dict[str, Any], max_side: int = 512) -> ImageContent | None:
+    from PIL import Image as PILImage
+
     try:
         r = await _http.get(comfy_view_url(img))
         r.raise_for_status()
@@ -2063,6 +2277,8 @@ REPAINT_MAX_FRAMES = 64
 
 def _frame_size(data: bytes, what: str) -> tuple[int, int]:
     """Pixel size of a single image as ComfyUI's LoadImage will see it (turned upright)."""
+    from PIL import Image as PILImage, ImageOps
+
     try:
         im = PILImage.open(io.BytesIO(data))
         several = getattr(im, "n_frames", 1) > 1
@@ -2076,6 +2292,8 @@ def _frame_size(data: bytes, what: str) -> tuple[int, int]:
 
 def _contact_strip(frames: list[bytes], columns: int = 8, cell: int = 192) -> PILImage.Image:
     """Every frame side by side on grey, in order, in rows of `columns`: one picture to judge an action by."""
+    from PIL import Image as PILImage
+
     ims = []
     for data in frames:
         im = PILImage.open(io.BytesIO(data)).convert("RGBA")
@@ -2570,6 +2788,8 @@ LOOP_FPS = 16.0              # the model's frame rate
 
 def _has_transparency(data: bytes) -> bool:
     """Whether an image has any pixel that is not fully opaque."""
+    from PIL import Image as PILImage
+
     im = PILImage.open(io.BytesIO(data))
     if im.mode not in ("RGBA", "LA", "PA") and "transparency" not in im.info:
         return False
@@ -2731,6 +2951,8 @@ def _load_rgb(data: bytes, what: str) -> PILImage.Image:
 
     An image that would lose information on the way to 8-bit RGB (16 bits a channel, float, CMYK) is refused: the
     promise that untouched pixels stay exactly as they were would be checked against a converted copy, not the file."""
+    from PIL import Image as PILImage, ImageOps
+
     unreadable = ToolError(f"The {what} is not an image file that can be read.")
     try:
         im = PILImage.open(io.BytesIO(data))
@@ -2759,6 +2981,8 @@ def _load_mask(data: bytes, size: tuple[int, int], what: str) -> PILImage.Image:
 
     Values under 8 count as black everywhere, so a mask saved as JPEG or with a not-quite-black background selects
     only what was painted."""
+    from PIL import ImageChops
+
     im = _load_rgb(data, what)
     if im.size != size:
         raise ToolError(f"The {what} is {im.width}x{im.height} px but the image is {size[0]}x{size[1]} px: they must "
@@ -2791,6 +3015,8 @@ def _pad_edges(im: PILImage.Image, left: int, top: int, right: int, bottom: int)
     """Pad an image by repeating its edge pixels."""
     if not (left or top or right or bottom):
         return im
+    from PIL import Image as PILImage
+
     w, h = im.size
     out = PILImage.new(im.mode, (w + left + right, h + top + bottom))
     out.paste(im, (left, top))
@@ -2807,6 +3033,8 @@ def _pad_edges(im: PILImage.Image, left: int, top: int, right: int, bottom: int)
 
 def _any_band(im: PILImage.Image) -> PILImage.Image:
     """One 8-bit band holding the largest value of all bands (getbbox on RGBA would look at alpha only)."""
+    from PIL import ImageChops
+
     bands = im.split()
     out = bands[0]
     for b in bands[1:]:
@@ -2823,6 +3051,8 @@ def plan_region(src: PILImage.Image, region: dict[str, Any] | None, mask_data: b
     border the rectangle is treated as carrying on past it, so the edit does not fade out there. A mask is used as
     painted: the server cannot know how thick each part of a shape is, and a feather wide enough for a lake fades a
     river away, so the soft edge of a mask is the caller's to paint."""
+    from PIL import Image as PILImage, ImageChops, ImageFilter
+
     width, height = src.size
     mask = None
     if region is not None:
@@ -2896,6 +3126,8 @@ def composite_region(src: PILImage.Image, edited_crop: bytes, plan: dict[str, An
 
     Returns (PNG bytes of the whole image, the context box after the edit, what changed). It checks the result
     instead of trusting the blend: a pixel that changed where the mask is 0 is an error, not a result."""
+    from PIL import Image as PILImage, ImageChops
+
     x0, y0, cw, ch = plan["context_box"]
     blend: PILImage.Image = plan["blend"]
     before = src.crop((x0, y0, x0 + cw, y0 + ch))
@@ -3272,11 +3504,24 @@ async def server_status() -> str:
     if running:
         q = (await _http.get("/queue", timeout=5)).json()
         out["queue"] = {"running": len(q.get("queue_running", [])), "pending": len(q.get("queue_pending", []))}
+        out["memory_safety"]["running_estimates"] = [
+            _active_memory_estimates[row[1]] for row in q.get("queue_running", [])
+            if isinstance(row, list) and len(row) > 1 and isinstance(row[1], str) and row[1] in _active_memory_estimates
+        ]
         out.update(await gpu_info())
         out["comfyui_memory_mode"] = await comfy_memory_mode()
     else:
         out["models_loaded"] = False
         out["note"] = "ComfyUI is unavailable. Start the backend separately."
+        if os.environ.get("RENDER_BRIDGE_APP_CONTROL"):
+            try:
+                app_status = await _app_lifecycle(b"Q")
+            except ToolError:
+                pass
+            else:
+                if app_status["comfyui"] == "idle_stopped":
+                    out["comfyui_state"] = "idle_stopped"
+                    out["note"] = "ComfyUI stopped after being idle. The next engine request will wake it."
     if out["gaming_mode"]:
         out["note"] = paused_message()
     return json.dumps(out, indent=2)
@@ -3350,6 +3595,8 @@ async def add_pipeline(name: str, workflow: dict[str, Any]) -> dict[str, Any]:
     if _pipeline_import_lock.locked():
         raise ToolError("Render Bridge is checking another pipeline. Try again in a moment.")
     async with _pipeline_import_lock:
+        if os.environ.get("RENDER_BRIDGE_APP_CONTROL"):
+            await ensure_comfy()
         try:
             process = await asyncio.create_subprocess_exec(
                 str(monitor),
@@ -3488,6 +3735,8 @@ def glb_stats(data: bytes) -> dict[str, Any]:
             v = g["bufferViews"][img["bufferView"]]
             raw = binb[v.get("byteOffset", 0): v.get("byteOffset", 0) + v["byteLength"]]
             try:
+                from PIL import Image as PILImage
+
                 w, h = PILImage.open(io.BytesIO(raw)).size
             except Exception:  # noqa: BLE001
                 w = h = 0
@@ -3624,6 +3873,8 @@ async def pack_spritesheet(
     use_project(project)
     if not animations:
         raise ToolError("Give at least one animation with frames.")
+    from PIL import Image as PILImage
+
     frames: list[PILImage.Image] = []
     anim_specs = []
     for a in animations:
@@ -3753,6 +4004,8 @@ async def export_icons(
     bad = [p for p in plats if p not in ICON_SETS]
     if bad:
         raise ToolError(f"Unknown platform(s) {bad}; choose from {list(ICON_SETS)}")
+    from PIL import Image as PILImage
+
     try:
         bg = PILImage.new("RGBA", (1, 1), background).getpixel((0, 0))
     except ValueError:
@@ -3882,6 +4135,8 @@ async def set_project_context(
         else:
             data, shown = await read_ref(style_anchor)
             try:
+                from PIL import Image as PILImage
+
                 im = PILImage.open(io.BytesIO(data))
                 im.load()
             except Exception:  # noqa: BLE001
@@ -4350,6 +4605,8 @@ def _job_public(job: dict[str, Any]) -> dict[str, Any]:
         result["gpu"] = job["gpu"]
     if job.get("memory"):
         result["memory"] = job["memory"]
+    if "memory_estimate" in job:
+        result["memory_estimate"] = job["memory_estimate"]
     if job["status"] == "cancel_unknown":
         result["note"] = "ComfyUI might still be running this work. Check its queue or try cancellation again."
     return result
@@ -4651,6 +4908,7 @@ def _log_upload(project: str, rel: str, sha: str, size: int, requested: str) -> 
 # HTTP app: signed downloads + bearer-token auth
 # ---------------------------------------------------------------------------
 async def serve_signed_file(scope: dict[str, Any], receive: Any, send: Any) -> None:
+    global _active_downloads
     filename = unquote(scope["path"][len("/files/"):])
     q = parse_qs((scope.get("query_string") or b"").decode())
     subfolder, ftype, sig = q.get("subfolder", [""])[0], q.get("type", ["output"])[0], q.get("sig", [""])[0]
@@ -4661,6 +4919,24 @@ async def serve_signed_file(scope: dict[str, Any], receive: Any, send: Any) -> N
     if exp < time.time() or not hmac.compare_digest(sig, _link_sig(filename, subfolder, ftype, exp)):
         await PlainTextResponse("Download link is invalid or expired.", status_code=403)(scope, receive, send)
         return
+    if _host_lifecycle_lock.locked():
+        await PlainTextResponse("ComfyUI lifecycle operation in progress", status_code=503)(scope, receive, send)
+        return
+    _active_downloads += 1
+    try:
+        if os.environ.get("RENDER_BRIDGE_APP_CONTROL") and not PAUSE_FLAG.exists():
+            try:
+                await _wake_managed_comfy()
+            except ToolError:
+                await PlainTextResponse("ComfyUI is unavailable.", status_code=503)(scope, receive, send)
+                return
+        await _stream_signed_file(scope, receive, send, filename, subfolder, ftype)
+    finally:
+        _active_downloads -= 1
+
+
+async def _stream_signed_file(scope: dict[str, Any], receive: Any, send: Any,
+                              filename: str, subfolder: str, ftype: str) -> None:
     method = scope["method"]
     request = _http.build_request(
         method, comfy_view_url({"filename": filename, "subfolder": subfolder, "type": ftype}),
@@ -4803,12 +5079,18 @@ class BearerAuth:
         self.app = app
         self.installation_key = token.encode()
         self.expected = f"Bearer {token}".encode()
+        self.active_posts = 0
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] == "http":
             if scope.get("path") == "/health":
                 status = "paused" if PAUSE_FLAG.exists() else "ok" if await comfy_up() else "stopped"
                 body = {"mcp": "ok", "comfyui": status}
+                client = scope.get("client")
+                if client and is_loopback(client[0]):
+                    body["jobs_active"] = bool(self.active_posts or _active_downloads) or any(
+                        job["status"] in JOB_ACTIVE for job in _jobs.values()
+                    )
                 if managed_id := os.environ.get("RENDER_BRIDGE_MANAGED_ID"):
                     body["wizard_session"] = managed_id
                 challenge = dict(scope.get("headers") or []).get(b"x-render-bridge-challenge", b"")
@@ -4833,6 +5115,18 @@ class BearerAuth:
             supplied = dict(scope.get("headers") or []).get(b"authorization", b"")
             if not hmac.compare_digest(supplied, self.expected):
                 await PlainTextResponse("Unauthorized", status_code=401)(scope, receive, send)
+                return
+            if scope["method"] == "POST" and scope["path"].rstrip("/") == "/mcp":
+                if _host_lifecycle_lock.locked():
+                    await PlainTextResponse("ComfyUI lifecycle operation in progress", status_code=503)(scope, receive, send)
+                    return
+                self.active_posts += 1
+                current = _request_auth.set(self)
+                try:
+                    await self.app(scope, receive, send)
+                finally:
+                    _request_auth.reset(current)
+                    self.active_posts -= 1
                 return
         await self.app(scope, receive, send)
 
@@ -4977,11 +5271,15 @@ def set_gaming_mode(enabled: bool, mode: str = "gaming") -> None:
         pass
 
 
-async def enable_gaming_mode(mode: str = "gaming") -> None:
+async def _activate_paused_mode(mode: str) -> str:
     set_gaming_mode(True, mode)
+    activation = _gaming_activation()
+    return await _gaming_unload(activation) if activation is not None else "changed"
+
+
+async def enable_gaming_mode(mode: str = "gaming") -> None:
     try:
-        activation = _gaming_activation()
-        outcome = await _gaming_unload(activation) if activation is not None else "changed"
+        outcome = await _activate_paused_mode(mode)
         name = "Local LLM mode" if mode == "local-llm" else "Gaming mode"
         if outcome == "accepted":
             print(f"{name} is on. ComfyUI accepted the model unload request.")
@@ -4995,6 +5293,469 @@ async def enable_gaming_mode(mode: str = "gaming") -> None:
         print("The GPU mode is set. Could not confirm the model unload. Check access to the Gaming Mode flag folder.")
     finally:
         await _http.aclose()
+
+
+_request_auth: contextvars.ContextVar[BearerAuth | None] = contextvars.ContextVar("request_auth", default=None)
+_host_lifecycle_lock = asyncio.Lock()
+_gpu_mode_lock = asyncio.Lock()
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+def get_gpu_mode() -> dict[str, str]:
+    """Read the render host's GPU mode: images, local-llm, or gaming."""
+    return {"gpu_mode": gpu_mode()}
+
+
+@mcp.tool(structured_output=False)
+async def set_gpu_mode(mode: Literal["images", "local-llm", "gaming"]) -> dict[str, Any]:
+    """Set the render host's GPU mode. Paused modes let running and queued work finish before unloading."""
+    async with _gpu_mode_lock:
+        try:
+            if mode == "images":
+                unloaded = await _activate_images_mode()
+                return {"gpu_mode": gpu_mode(), "unloaded_local_llms": unloaded}
+            if mode not in ("local-llm", "gaming"):
+                raise ToolError("Choose images, local-llm, or gaming.")
+            unload = await _activate_paused_mode(mode)
+            return {"gpu_mode": gpu_mode(), "model_unload": unload}
+        except OSError:
+            raise ToolError("Could not complete the GPU mode change. Check the current GPU mode.") from None
+
+
+class _AppControlUnavailable(ToolError):
+    pass
+
+
+# Allow the desktop's five-minute deadline plus transport overhead.
+_CONFIRMATION_REPLY_TIMEOUT = 310
+
+
+def _agent_name(ctx: Context) -> dict[str, str]:
+    if ctx is None:
+        return {}
+    client = ctx.request_context.session.client_params
+    name = client.client_info.name if client else None
+    return {"_agent_name": name} if name and len(name.encode()) <= 160 else {}
+
+
+async def _app_request(action: bytes, body: bytes = b"", *, timeout: float | None = None) -> dict[str, Any]:
+    try:
+        port, key = os.environ.get("RENDER_BRIDGE_APP_CONTROL", "").split(":")
+        secret = bytes.fromhex(key)
+        if len(secret) != 32 or not 1 <= int(port) <= 65535:
+            raise ValueError
+    except ValueError:
+        raise _AppControlUnavailable("The desktop app is unavailable. Open Render Bridge and connect its Bridge.") from None
+    try:
+        async with asyncio.timeout(timeout if timeout is not None else (0.5 if action == b"Q" else 10)):
+            try:
+                reader, writer = await asyncio.open_connection("127.0.0.1", int(port), limit=4 * 1024 * 1024)
+            except ConnectionRefusedError:
+                raise _AppControlUnavailable("The desktop app is unavailable. Open Render Bridge and try again.") from None
+            try:
+                nonce = await reader.readexactly(16)
+                writer.write(action + hmac.digest(secret, nonce + action + body, "sha256") + body)
+                await writer.drain()
+                # The app sends one bounded line followed by EOF.
+                line = await reader.readline()
+                if not line and timeout == _CONFIRMATION_REPLY_TIMEOUT:
+                    raise _AppControlUnavailable("The desktop app closed before confirming the operation.")
+                reply = json.loads(line)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+    except (OSError, TimeoutError, ValueError, asyncio.IncompleteReadError):
+        raise ToolError("The desktop app did not confirm the operation. Check its status before retrying.") from None
+    if isinstance(reply, dict) and isinstance(reply.get("error"), str):
+        raise ToolError(reply["error"])
+    if not isinstance(reply, dict):
+        raise ToolError("The desktop app returned an invalid reply.")
+    return reply
+
+
+async def _app_lifecycle(action: bytes) -> dict[str, str]:
+    reply = await _app_request(action)
+    if reply.get("comfyui") not in ("starting", "already_running", "stopped", "idle_stopped"):
+        raise ToolError("The desktop app returned an invalid ComfyUI status.")
+    return reply
+
+
+async def _control_comfyui(action: bytes) -> dict[str, str]:
+    async with _host_lifecycle_lock:
+        auth = _request_auth.get()
+        if action != b"S" and (
+            (auth is not None and auth.active_posts > 1)
+            or _active_downloads
+            or (_wake_task is not None and not _wake_task.done())
+            or any(job["status"] in JOB_ACTIVE for job in _jobs.values())
+        ):
+            raise ToolError("Render Bridge has running or queued work. Wait for it to finish before stopping ComfyUI.")
+        # Keep the gate held through the app's reply even if the MCP client disconnects.
+        task = asyncio.create_task(_app_lifecycle(action))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+
+
+@mcp.tool(structured_output=False)
+async def start_comfyui() -> dict[str, str]:
+    """Wake the desktop app's configured ComfyUI build and wait until its API is ready."""
+    if PAUSE_FLAG.exists():
+        raise ToolError(paused_message())
+    return {"comfyui": await _wake_managed_comfy()}
+
+
+@mcp.tool(structured_output=False)
+async def stop_comfyui() -> dict[str, str]:
+    """Stop app-owned ComfyUI only when its queue can be verified idle."""
+    return await _control_comfyui(b"T")
+
+
+@mcp.tool(structured_output=False)
+async def restart_comfyui() -> dict[str, str]:
+    """Restart app-owned ComfyUI only when its queue can be verified idle."""
+    return await _control_comfyui(b"R")
+
+
+def _encode_app_operation(operation: str, arguments: dict[str, Any]) -> bytes:
+    name = arguments.pop("_agent_name", None)
+    request = {"operation": operation, **arguments}
+    if name:
+        request = {"agent_name": name, "request": request}
+    return json.dumps(request, ensure_ascii=False).encode()
+
+
+async def _app_json_request(action: bytes, operation: str, **arguments: Any) -> dict[str, Any]:
+    encoded = _encode_app_operation(operation, arguments)
+    if len(encoded) > (20 * 1024 if action == b"P" else 1024):
+        raise ToolError("Desktop app request exceeds the size limit.")
+    body = len(encoded).to_bytes(2, "big") + encoded
+    if operation in {"download_model_pack", "repair_model_pack", "download_model"} or (
+        operation == "set_start_at_sign_in" and arguments.get("enabled") is True
+    ):
+        return await _app_request(action, body, timeout=_CONFIRMATION_REPLY_TIMEOUT)
+    if operation == "check_prerequisites":
+        return await _app_request(action, body, timeout=90)
+    if operation in {"get_network_state", "list_installed_models"}:
+        return await _app_request(action, body, timeout=20)
+    return await _app_request(action, body)
+
+
+async def _catalog_request(operation: str, **arguments: Any) -> dict[str, Any]:
+    if operation == "list_nodes":
+        await ensure_comfy()
+    return await _app_json_request(b"C", operation, **arguments)
+
+
+async def _desktop_action(operation: str, **arguments: Any) -> dict[str, Any]:
+    encoded = _encode_app_operation(operation, arguments)
+    if len(encoded) > 2 * 1024 * 1024 + 8192:
+        raise ToolError("Desktop app request exceeds the size limit.")
+    timeout = _CONFIRMATION_REPLY_TIMEOUT if operation == "resume_model_pack" else 30
+    return await _app_request(b"G", len(encoded).to_bytes(4, "big") + encoded, timeout=timeout)
+
+
+@mcp.tool(structured_output=False)
+async def copy_finished_assets(destination: Literal["library", "backup"]) -> dict[str, Any]:
+    """Copy finished output to the configured library or backup. Poll asset_copy_status."""
+    return await _desktop_action("copy_finished_assets", destination=destination)
+
+
+@mcp.tool(structured_output=False)
+async def asset_copy_status(copy_id: StrictInt) -> dict[str, Any]:
+    """Read progress and the result of an asset copy."""
+    return await _desktop_action("asset_copy_status", copy_id=copy_id)
+
+
+@mcp.tool(structured_output=False)
+async def pause_model_pack(transfer_id: StrictInt) -> dict[str, Any]:
+    """Pause an existing MCP download or repair and keep partial files."""
+    return await _desktop_action("pause_model_pack", transfer_id=transfer_id)
+
+
+@mcp.tool(structured_output=False)
+async def resume_model_pack(transfer_id: StrictInt, ctx: Context = None) -> dict[str, Any]:
+    """Resume the same paused transfer after its worker has stopped."""
+    return await _desktop_action("resume_model_pack", transfer_id=transfer_id, **_agent_name(ctx))
+
+
+@mcp.tool(structured_output=False)
+async def inspect_staged_node_pack() -> dict[str, Any]:
+    """Inspect the current pack staged in the desktop Nodes workspace."""
+    return await _desktop_action("inspect_staged_node_pack")
+
+
+@mcp.tool(structured_output=False)
+async def discard_staged_node_pack(stage_id: str) -> dict[str, Any]:
+    """Discard the same Bridge-owned stage returned by inspect_staged_node_pack."""
+    return await _desktop_action("discard_staged_node_pack", stage_id=stage_id)
+
+
+@mcp.tool(structured_output=False)
+async def open_pipeline(name: str) -> dict[str, Any]:
+    """Read the named pipeline graph and its revision for editing."""
+    return await _desktop_action("open_pipeline", name=name)
+
+
+@mcp.tool(structured_output=False)
+async def validate_pipeline_draft(workflow: dict[str, Any]) -> dict[str, Any]:
+    """Validate an API graph against the configured ComfyUI inventory."""
+    return await _desktop_action("validate_pipeline_draft", workflow=workflow)
+
+
+@mcp.tool(structured_output=False)
+async def save_pipeline(name: str, workflow: dict[str, Any], revision: str | None = None) -> dict[str, Any]:
+    """Save a validated graph. Omit revision to create a new name, or pass its revision to update."""
+    return await _desktop_action("save_pipeline", name=name, workflow=workflow, revision=revision)
+
+
+@mcp.tool(structured_output=False)
+async def validate_builtin_pipeline(variant: Literal["distilled", "full-quality"], options: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Validate typed Wan Animate 2 options and check installed dependencies."""
+    return await _desktop_action("validate_builtin_pipeline", variant=variant, options=options or {})
+
+
+@mcp.tool(structured_output=False)
+async def save_builtin_pipeline_revision(variant: Literal["distilled", "full-quality"], options: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Validate and save a ready Wan Animate 2 draft as a numbered revision."""
+    return await _desktop_action("save_builtin_pipeline_revision", variant=variant, options=options or {})
+
+
+@mcp.tool(structured_output=False)
+async def test_pipeline(name: str, revision: str) -> dict[str, Any]:
+    """Queue a guarded local test of an exact saved workflow revision."""
+    return await _desktop_action("test_pipeline", name=name, revision=revision)
+
+
+@mcp.tool(structured_output=False)
+async def pipeline_test_status(job_id: str) -> dict[str, Any]:
+    """Get the status and output identifiers of a Bridge pipeline test."""
+    return await _desktop_action("pipeline_test_status", job_id=job_id)
+
+
+@mcp.tool(structured_output=False)
+async def first_render_challenge() -> dict[str, Any]:
+    """Get the current Bridge setup challenge and required filename prefix."""
+    return await _desktop_action("first_render_challenge")
+
+
+@mcp.tool(structured_output=False)
+async def verify_first_render_receipt(signed_path: str) -> dict[str, Any]:
+    """Verify a signed PNG for the current challenge. Pass only the download path and query."""
+    return await _desktop_action("verify_first_render_receipt", signed_path=signed_path)
+
+
+async def _preferences_request(operation: str, **arguments: Any) -> dict[str, Any]:
+    return await _app_json_request(b"P", operation, **arguments)
+
+
+@mcp.tool(structured_output=False)
+async def get_app_diagnostics() -> dict[str, Any]:
+    """Read redacted desktop health, including service status and queue counts."""
+    return await _preferences_request("get_app_diagnostics")
+
+
+@mcp.tool(structured_output=False)
+async def get_appearance() -> dict[str, Any]:
+    """Read the desktop app's theme preference."""
+    return await _preferences_request("get_appearance")
+
+
+@mcp.tool(structured_output=False)
+async def set_appearance(theme: Literal["dark", "light", "system"]) -> dict[str, Any]:
+    """Save and apply the desktop app's dark, light, or system theme preference."""
+    return await _preferences_request("set_appearance", theme=theme)
+
+
+@mcp.tool(structured_output=False)
+async def get_start_at_sign_in() -> dict[str, Any]:
+    """Check whether this installation's desktop app starts at Windows sign-in."""
+    return await _preferences_request("get_start_at_sign_in")
+
+
+@mcp.tool(structured_output=False)
+async def set_start_at_sign_in(enabled: StrictBool, ctx: Context = None) -> dict[str, Any]:
+    """Enable or disable this installation's desktop app at Windows sign-in."""
+    return await _preferences_request("set_start_at_sign_in", enabled=enabled, **_agent_name(ctx))
+
+
+@mcp.tool(structured_output=False)
+async def check_app_update() -> dict[str, Any]:
+    """Check the official stable release metadata for a desktop app update."""
+    return await _preferences_request("check_app_update")
+
+
+@mcp.tool(structured_output=False)
+async def get_storage_folders() -> dict[str, Any]:
+    """Read the desktop installation's configured data, asset, and model folders."""
+    return await _preferences_request("get_storage_folders")
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+async def check_prerequisites() -> dict[str, Any]:
+    """Check Python, discover local ComfyUI builds, and verify the selected API and asset folders."""
+    return await _preferences_request("check_prerequisites")
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+async def get_server_options() -> dict[str, Any]:
+    """Read configured server options. Omitted options use defaults or launch environment overrides."""
+    return await _preferences_request("get_server_options")
+
+
+@mcp.tool(structured_output=False)
+async def set_memory_options(ram_fallback: StrictBool,
+                             min_free_ram_gb: Annotated[float, Field(strict=True, ge=0, le=1024)] | None = None
+                             ) -> dict[str, Any]:
+    """Save the RAM fallback switch and optional system RAM reserve. Takes effect after a Bridge restart."""
+    arguments = {"ram_fallback": ram_fallback}
+    if min_free_ram_gb is not None:
+        arguments["min_free_ram_gb"] = min_free_ram_gb
+    return await _preferences_request("set_memory_options", **arguments)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+async def get_network_state() -> dict[str, Any]:
+    """Refresh eligible LAN and Tailscale addresses and compare saved and live listener state."""
+    return await _preferences_request(
+        "get_network_state", active_address=NETWORK_ADDRESS or None,
+        network_listening=_state.get("network_listening") is True,
+        public_urls_overridden="PUBLIC_URLS" in os.environ,
+    )
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+async def inspect_comfy_queue() -> dict[str, Any]:
+    """Inspect the current ComfyUI queue, including jobs outside this Bridge's records."""
+    known: dict[str, None] = {}
+    for job in _jobs.values():
+        if job["status"] in JOB_ACTIVE:
+            known.update(dict.fromkeys(job["prompt_ids"]))
+    known.update(dict.fromkeys(reversed(_recent_prompt_ids)))
+    return await _preferences_request("inspect_comfy_queue", bridge_prompt_ids=list(known)[:128])
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+async def export_setup_config() -> dict[str, Any]:
+    """Return the reusable setup JSON as settings data, including configured paths."""
+    return await _preferences_request("export_setup_config")
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+async def get_custom_theme() -> dict[str, Any]:
+    """Read the saved custom palette, or null if the desktop uses default colors."""
+    return await _preferences_request("get_custom_theme")
+
+
+@mcp.tool(structured_output=False)
+async def apply_custom_theme(theme: dict[str, Any]) -> dict[str, Any]:
+    """Replace the custom palette with a version 1 theme: name and optional dark/light #RRGGBB role maps."""
+    return await _preferences_request("apply_custom_theme", theme=theme)
+
+
+@mcp.tool(structured_output=False)
+async def import_custom_theme(theme: dict[str, Any]) -> dict[str, Any]:
+    """Validate and apply a Render Bridge theme JSON object supplied as data."""
+    return await _preferences_request("apply_custom_theme", theme=theme)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+async def export_custom_theme() -> dict[str, Any]:
+    """Return the saved custom palette as theme JSON data."""
+    return await _preferences_request("get_custom_theme")
+
+
+@mcp.tool(structured_output=False)
+async def reset_custom_theme() -> dict[str, Any]:
+    """Remove the custom palette and restore the desktop's default colors."""
+    return await _preferences_request("reset_custom_theme")
+
+
+@mcp.tool(structured_output=False)
+async def list_nodes(offset: int = 0) -> dict[str, Any]:
+    """List loaded ComfyUI nodes. Use next_offset to request the next page."""
+    if not 0 <= offset <= 8192:
+        raise ToolError("Node inventory offset must be between 0 and 8192.")
+    return await _catalog_request("list_nodes", offset=offset)
+
+
+@mcp.tool(structured_output=False)
+async def list_node_packs() -> dict[str, Any]:
+    """List node packs managed by the desktop app, with commit and enabled state."""
+    return await _catalog_request("list_node_packs")
+
+
+@mcp.tool(structured_output=False)
+async def list_model_packs() -> dict[str, Any]:
+    """List the desktop catalog's downloadable model packs and their file sizes."""
+    return await _catalog_request("list_model_packs")
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+async def list_installed_models(offset: StrictInt = 0) -> dict[str, Any]:
+    """Refresh installed model IDs, registered folders and catalog links. Page using next_offset."""
+    if not 0 <= offset < 2**32:
+        raise ToolError("Use a nonnegative inventory offset or the returned next_offset.")
+    return await _catalog_request("list_installed_models", offset=offset)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True), structured_output=False)
+async def verify_model_pack(name: str) -> dict[str, Any]:
+    """Check installed files for an exact catalog pack name. Poll model_pack_status for progress and findings."""
+    return await _catalog_request("verify_model_pack", name=name)
+
+
+@mcp.tool(structured_output=False)
+async def download_model(repository: str, revision: str, filename: str, category: str, ctx: Context = None) -> dict[str, Any]:
+    """Ask the app to download one public Hugging Face .safetensors file.
+
+    Use owner/repository, a full commit ID, a root-level filename and a ComfyUI
+    model category. After approval, follow the transfer with model_pack_status.
+    """
+    return await _catalog_request(
+        "download_model", repository=repository, revision=revision, filename=filename,
+        category=category, **_agent_name(ctx),
+    )
+
+
+@mcp.tool(structured_output=False)
+async def download_model_pack(name: str, ctx: Context = None) -> dict[str, Any]:
+    """Start downloading missing files for an exact catalog pack name. Poll model_pack_status."""
+    return await _catalog_request("download_model_pack", name=name, **_agent_name(ctx))
+
+
+@mcp.tool(structured_output=False)
+async def repair_model_pack(name: str, ctx: Context = None) -> dict[str, Any]:
+    """Verify installed pack files and replace mismatches while keeping backups. Poll model_pack_status."""
+    return await _catalog_request("repair_model_pack", name=name, **_agent_name(ctx))
+
+
+@mcp.tool(structured_output=False)
+async def model_pack_status(transfer_id: int | None = None) -> dict[str, Any]:
+    """Read transfer phase, byte progress, and outcome. Omit the ID for the latest transfer."""
+    return await _catalog_request("model_pack_status", transfer_id=transfer_id)
+
+
+@mcp.tool(structured_output=False)
+async def cancel_model_pack(transfer_id: int) -> dict[str, Any]:
+    """Request cancellation of a model transfer started via MCP. Poll until it settles."""
+    if not 1 <= transfer_id < 2**64:
+        raise ToolError("Use the transfer_id returned by the model pack tools.")
+    return await _catalog_request("cancel_model_pack", transfer_id=transfer_id)
+
+
+@mcp.tool(structured_output=False)
+async def list_pipelines() -> dict[str, Any]:
+    """List the desktop app's saved workflows and built-in pipeline revisions."""
+    return await _catalog_request("list_pipelines")
+
+
+@mcp.tool(structured_output=False)
+async def export_pipeline(name: str, builtin: bool = False, revision: int | None = None) -> dict[str, Any]:
+    """Return a saved workflow as API JSON or export a built-in pipeline's MCP tool and arguments."""
+    return await _catalog_request("export_pipeline", name=name, builtin=builtin, revision=revision)
 
 
 async def amain() -> None:
@@ -5012,8 +5773,9 @@ async def amain() -> None:
     log(f"Render Bridge listening on {', '.join(h for h in MCP_HOSTS if h != NETWORK_ADDRESS)} at port {MCP_PORT}.")
     # Signed upload and download URLs include their own credentials in query strings.
     managed = bool(os.environ.get("RENDER_BRIDGE_MANAGED_ID"))
+    authenticated_app = BearerAuth(app, token)
     server = uvicorn.Server(uvicorn.Config(
-        BearerAuth(app, token), host=MCP_HOSTS[0], port=MCP_PORT, log_level="info", access_log=False,
+        authenticated_app, host=MCP_HOSTS[0], port=MCP_PORT, log_level="info", access_log=False,
         timeout_graceful_shutdown=1 if managed else None,
     ))
     if managed:
@@ -5023,12 +5785,12 @@ async def amain() -> None:
         import threading
 
         def stop_on_wizard_exit() -> None:
-            sys.stdin.read()
-            server.should_exit = True
+            if sys.stdin.readline() != "detach\n":
+                server.should_exit = True
 
         threading.Thread(target=stop_on_wizard_exit, daemon=True).start()
     watcher = asyncio.create_task(idle_watcher())
-    network = (asyncio.create_task(serve_network_address(BearerAuth(app, token), MCP_PORT, server))
+    network = (asyncio.create_task(serve_network_address(authenticated_app, MCP_PORT, server))
                if NETWORK_ADDRESS else None)
     try:
         await server.serve(sockets=sockets)

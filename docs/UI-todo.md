@@ -6,7 +6,7 @@ Bring the approved Render Bridge concept to the installer, tray, desktop workspa
 
 ## Design
 
-Keep Jobs compact for use from the tray. Use a larger resizable workspace for Models, Pipelines, Nodes, and Connect. Keep the existing black and dark teal surfaces and use purple for selection and primary actions. Mint indicates readiness, amber marks warnings, and red marks destructive actions. Dark, Light, and System modes share the same semantic color roles.
+Keep Jobs compact for use from the tray, with room to show the queue beside current work when the window is resized. Use a larger resizable workspace for Models, Pipelines, Nodes, and Connect. The built-in Dark and Light palettes use graphite and neutral surfaces with amber selection and primary actions. System mode follows Windows appearance when selected.
 
 Model files, pipeline revisions, theme palettes, and node packages are separate resources. A pipeline revision can reference files and node types. A new render can use the copied options from a revision and running jobs keep their original inputs. Theme plugins are local JSON palettes with a versioned schema. They contain colors and a name and run no code.
 
@@ -53,6 +53,8 @@ Repeated native checks at 125% Windows scaling covered Dark and Light on an isol
 ## Verification boundaries
 
 Confirm missing and unknown resources separately when the backend is offline or returns incomplete data. Display current state after a backend switch and discard results from an earlier backend. Invalid theme files leave the previous appearance active. Keep theme files and saved revisions independent of the server token and user settings. Verify agent-facing pipeline arguments against the shipped tool schema.
+
+To capture the Jobs window on Windows, run `cargo test --locked --manifest-path installer/Cargo.toml --no-run`. Pass the test executable Cargo prints to `pwsh -File tools/capture-jobs.ps1 -TestBinary <test-executable> -Out <new-output-directory>`. The script renders the running, empty, and error fixtures at 480 × 365 and 1000 × 680 logical pixels in both themes on a private desktop.
 
 ## Handoff
 

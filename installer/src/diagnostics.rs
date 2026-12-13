@@ -4,7 +4,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::{asset_folders, setup};
 
+#[cfg(windows)]
+static INSTALLATION: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+pub(crate) fn use_installation(data: &Path) {
+    if crate::uninstall::is_owned(data) {
+        let _ = INSTALLATION.set(data.to_path_buf());
+    }
+}
+
 fn directory() -> Option<PathBuf> {
+    #[cfg(windows)]
+    if let Some(data) = INSTALLATION.get() {
+        return Some(data.join("crash-logs"));
+    }
     setup::default_data_dir()
         .ok()
         .filter(|path| path.is_absolute())
@@ -54,6 +68,12 @@ pub(crate) fn window_error() {
     record("window_error", None);
 }
 
+pub(crate) fn server_lifecycle(event: &'static str) {
+    if let Some(directory) = directory() {
+        let _ = write_named_report(&directory, "server-lifecycle.json", event, None);
+    }
+}
+
 fn record(event: &'static str, origin: Option<(&str, u32)>) {
     if let Some(directory) = directory() {
         let _ = write_report(&directory, event, origin);
@@ -62,6 +82,15 @@ fn record(event: &'static str, origin: Option<(&str, u32)>) {
 
 fn write_report(
     directory: &Path,
+    event: &'static str,
+    origin: Option<(&str, u32)>,
+) -> io::Result<()> {
+    write_named_report(directory, "desktop.json", event, origin)
+}
+
+fn write_named_report(
+    directory: &Path,
+    filename: &str,
     event: &'static str,
     origin: Option<(&str, u32)>,
 ) -> io::Result<()> {
@@ -97,7 +126,7 @@ fn write_report(
         setup::create_private_dir(folder)?;
         asset_folders::check_directory(folder)?;
     }
-    setup::atomic_write(&directory.join("desktop.json"), &data)
+    setup::atomic_write(&directory.join(filename), &data)
 }
 
 #[cfg(test)]

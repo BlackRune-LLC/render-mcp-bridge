@@ -9,7 +9,7 @@ Run Render Bridge and ComfyUI on the render host. Run your MCP client on that ma
 1. In the Windows installer, open **Connect**. If setup manages the server, select **Start & Verify**. Select **Copy agent setup prompt**.
 2. Paste the prompt into the client you want to configure. For a server managed by setup, the prompt includes the exact local MCP URL and the path to the private token file. The agent can use the file through its private client settings. If you attached to an existing listener, replace the placeholders with the MCP URL and private credential reference that the client can use.
 3. Approve any requested edit to your user-scope client config. If the client needs to reload its configuration, reopen it and ask it to call `server_status`.
-4. For a managed installation, use **First render** for an optional PNG test. **Finish and keep running** leaves the server active in the installed Windows panel. For an attached server, select **Close setup**.
+4. For a managed installation, use **First render** for an optional PNG test. **Finish setup** stops the server processes the wizard started. In the installed Windows panel, select **Start server** to reconnect your agent. For an attached server, select **Close setup**.
 
 ### Connect after installation
 
@@ -19,6 +19,68 @@ Run Render Bridge and ComfyUI on the render host. Run your MCP client on that ma
 4. Verify the connection with `server_status` in the client. Open a fresh session if it needs to reload its MCP configuration. For a managed server, open **Connect → First render test** for a PNG check after starting the server.
 
 To return to **Connect** in the setup wizard, reopen the wizard and choose **Open existing setup** on **Prerequisites**. For a custom installation folder, choose **Browse for an installation** and select that folder.
+
+### Use the local command line
+
+On the render host, run the installed Render Bridge executable with the
+`cli` subcommands while its local MCP server is running. The executable
+uses the installation's MCP port and reads its private token file. Use
+`cli --data-dir PATH ...` to select another local data directory explicitly.
+For a server started with a custom port or token file, set `MCP_PORT`
+(unless the data directory already has a saved port) or `MCP_TOKEN_FILE`
+to match that server. `MCP_TOKEN_FILE` holds the file path.
+
+In PowerShell 7, set `$bridge` to the path of the installed
+`RenderBridge.exe`, then use a pipeline to wait for the windowed
+executable and capture its output.
+
+```powershell
+$tools = & $bridge cli list | ConvertFrom-Json
+$tool = & $bridge cli describe server_status | ConvertFrom-Json
+$status = & $bridge cli call server_status | ConvertFrom-Json
+$awake = & $bridge cli wake | ConvertFrom-Json
+$pipeline = '{"name":"My workflow"}' | & $bridge cli call export_pipeline --stdin | ConvertFrom-Json
+```
+
+`list` returns an object with a `tools` array. `describe` returns the
+selected tool definition, including its `inputSchema`. `call` returns the
+MCP tool result, including its `content` and, when the tool supplies it,
+`structuredContent`. Pass an optional JSON object as one argument, or use
+`--stdin` and pipe a UTF-8 JSON object to avoid shell quoting. Omit the
+argument for an empty object. Success writes one JSON value to stdout.
+Failure writes a diagnostic to stderr and exits nonzero. In PowerShell,
+check `$LASTEXITCODE`. From an interactive cmd prompt, use
+`cmd /d /s /c ""%BRIDGE_EXE%" cli list"` with `BRIDGE_EXE` set to the app
+path and check `%ERRORLEVEL%`. A spawned process can capture stdout and
+stderr directly. Treat results containing
+signed links, prompts, or private paths accordingly.
+
+When the Windows desktop app started the active Bridge, these authenticated MCP
+tools are available through `cli call` as well.
+
+| Tool | What it does |
+| --- | --- |
+| `check_prerequisites` | Checks Python and WinGet availability, detects running local ComfyUI builds, and checks the configured build's API, asset-folder pairing, launch support, and starter model availability. It returns readiness and local ports without executable or asset paths. |
+| `get_server_options`, `get_network_state` | Read saved options and refresh the current listener, eligible private IPv4 addresses and Tailscale status. The network result identifies a public URL override by presence only. |
+| `set_memory_options` | Save the RAM fallback switch and optionally the amount of system RAM to reserve. The Bridge uses the new settings on its next start. |
+| `inspect_comfy_queue` | Returns running and pending counts, up to 100 IDs in each list, and node progress when available. `external_or_untracked` identifies jobs outside this Bridge's recent and active job records. |
+| `list_installed_models` | Refreshes installed model identifiers, reported local folders and matching catalog links. Pass `next_offset` as `offset` for the next page. |
+| `verify_model_pack` | Starts a read-only size and checksum check for the exact `name` from `list_model_packs`. Poll `model_pack_status` with the returned `transfer_id` for progress, verified count, missing files and mismatches. |
+| `export_setup_config` | Returns reusable setup JSON under `settings`, including the configured local paths. |
+| `get_custom_theme`, `export_custom_theme` | Return the saved custom palette as `theme`, or null when using the default palette. |
+| `apply_custom_theme`, `import_custom_theme`, `reset_custom_theme` | Apply or import a version 1 theme object under `theme`, or remove it and restore the default colors. Theme objects use `name` and optional `dark` and `light` maps of color roles to `#RRGGBB` values. |
+
+These calls leave ComfyUI's lifecycle unchanged. Queue and model checks need
+the configured ComfyUI API to be reachable. Setup and theme exports return data
+for the caller to save. Theme import takes JSON data from the caller.
+
+For example, to allow fallback with a 12 GiB system RAM reserve, pass the same JSON as an MCP tool argument or through the CLI.
+
+```powershell
+'{"ram_fallback":true,"min_free_ram_gb":12}' | & $bridge cli call set_memory_options --stdin
+```
+
+Omit `min_free_ram_gb` to keep the saved reserve. Read the active settings and spill estimate in `server_status`. [Memory estimate reference](configuration.md#model-memory-estimates)
 
 ### Rotate the connection token
 
@@ -238,4 +300,77 @@ Open a fresh session in the intended client and call `server_status`, `list_jobs
 - **File uploads.** Call `upload_link` with the local file's name. Send the file with an HTTP `PUT` that includes its length, such as the `curl -T` command returned by the tool. Use the returned filename and subfolder with `source="input"` for tools that take a file reference. Each upload link works once. Use the entire signed URL, including its query string, and keep it private.
 - **Endpoint or authentication error.** From the render host, check `http://127.0.0.1:8189/health`. It reports process and ComfyUI status. If the client gets HTTP 401 from `/mcp`, check the bearer value, secret environment, and proxy header forwarding. If the client times out, check the tunnel, private route, and firewall from the client's environment.
 - **Tools work but file links fail.** Check that the link uses an address reachable by the device downloading or uploading the file. Set `PUBLIC_URLS` on the terminal launcher and restart it if the advertised address is wrong. Check expiration, query-string forwarding, and upload limits at the proxy.
-- **ComfyUI is stopped or paused.** Start the configured ComfyUI instance on the render host or resume new work through Render Bridge's Gaming Mode. Check `COMFY_URL` if the Bridge is listening but the backend fails.
+- **ComfyUI is stopped or paused.** Use the host controls below, or open the ComfyUI launcher and check the GPU mode on the render host. Check `COMFY_URL` if the Bridge is listening but the backend fails.
+
+## Control the render host
+
+These tools use the same bearer-authenticated `/mcp` endpoint as the render tools. A client on another device uses its configured private connection. The desktop control channel stays on the render host.
+
+| Tool | What it does |
+| --- | --- |
+| `get_gpu_mode` | Read `images`, `local-llm`, or `gaming`. |
+| `set_gpu_mode(mode)` | Use the same state as the app's mode switches. Local LLM and Gaming modes pause new image work and let running and queued ComfyUI work finish before models unload. Images mode allows new renders and asks configured local LLM servers to unload if that option is enabled. |
+| `start_comfyui` | Wait for the configured engine API. Returns `running` after a successful launch or `already_running` when the engine is already available. The local `cli wake` command calls this tool. |
+| `stop_comfyui` | Stop ComfyUI if the app owns it and both the Bridge and ComfyUI are idle. An already stopped build returns `stopped`. |
+| `restart_comfyui` | Apply the stop safeguards, then launch the saved build. An already stopped build can be launched directly. |
+
+Start, stop and restart require a Bridge launched by the desktop app. A terminal or attached Bridge can read and set its own GPU mode. Use the original launcher for an externally started ComfyUI. Stop and restart refuse while a queue check is unavailable or work is active. Direct clients of ComfyUI can submit independently of Render Bridge, so coordinate with anyone using ComfyUI directly before changing its lifecycle.
+
+With the desktop app and its Bridge running, a render job or tool that needs ComfyUI wakes an idle engine automatically. `server_status` returns `comfyui_state` set to `"idle_stopped"` after an automatic stop, so checking status leaves it asleep. Switch to Images mode before requesting a wake.
+
+## Desktop catalog tools
+
+These tools use the bearer-authenticated `/mcp` endpoint and require Render Bridge to be launched by the desktop app. Use the names returned by the list tools.
+
+| Tool | What it does |
+| --- | --- |
+| `list_nodes(offset=0)` | Read loaded node names, titles, origins, categories, modules, and versions from the active ComfyUI build. Pass back `next_offset` to page through the inventory. |
+| `list_node_packs()` | Read the desktop app's managed node packs, their repositories and commits, and whether each is enabled. |
+| `list_model_packs()` | List the model packs available in the Models catalog, their licenses, and their files and sizes. |
+| `download_model_pack(name)` | Start downloading missing files from the named pack. |
+| `repair_model_pack(name)` | Verify installed files in the named pack, replace mismatches with catalog copies, and keep backups. Use download to fetch absent files. |
+| `model_pack_status(transfer_id=None)` | Check the current or most recent model transfer for this installation. Reports phase, bytes processed, total bytes, and the result when it finishes. |
+| `cancel_model_pack(transfer_id)` | Request cancellation of the named transfer ID. Poll its status until it settles. Completed files and resumable partial files stay on disk. |
+| `list_pipelines()` | List saved workflow names and built-in pipeline revisions. |
+| `export_pipeline(name, builtin=False, revision=None)` | Return a saved workflow as ComfyUI API JSON. Use `builtin=True` for Wan Animate 2 to export its MCP tool and arguments. Omit the revision for the latest saved options or the defaults if none are saved. |
+| `copy_finished_assets(destination)`, `asset_copy_status(copy_id)` | Copy from the active output folder to the configured `library` or `backup`. Start with an idle ComfyUI queue. The copy preserves existing files and reports progress, skips, and problems. |
+| `pause_model_pack(transfer_id)`, `resume_model_pack(transfer_id)` | Pause an in-progress MCP download or repair. Poll `model_pack_status` until it reports `paused`, then resume the same ID and target plan. Partial files stay on disk. |
+| `inspect_staged_node_pack()`, `discard_staged_node_pack(stage_id)` | Read the current Nodes workspace stage, its pinned revision, file count, dependency and startup-hook findings, and upstream references. Supply its stage ID to discard it. Stage and install source from the desktop app. |
+| `open_pipeline(name)`, `validate_pipeline_draft(workflow)`, `save_pipeline(name, workflow, revision=None)` | Open a named API graph and get its revision. Edit, assign model names, or undo in your local draft. Validate against the running engine. Pass the revision to replace the same name, or omit it and use a new name to import or duplicate. |
+| `validate_builtin_pipeline(variant, options=None)`, `save_builtin_pipeline_revision(variant, options=None)` | Validate dependencies and typed options for Wan Animate 2. Save a ready `distilled` or `full-quality` draft to a numbered revision. |
+| `test_pipeline(name, revision)`, `pipeline_test_status(job_id)` | Test the exact saved graph with Images mode on and the engine running and idle. Test runs accept a limited set of built-in local image nodes and registered input or model names. Poll for status and output references. |
+| `first_render_challenge()`, `verify_first_render_receipt(signed_path)` | Get the setup challenge and starter render arguments. After the render, pass the signed `/files/…` path and query from that render. Verification returns a 96 × 96 preview as hex RGBA pixels. |
+
+Model transfers use the desktop downloader's pinned catalog URLs, size and SHA-256 checks, and existing local folders registered with ComfyUI. A download or repair returns a transfer ID immediately. Start one transfer at a time and use status to follow scanning, verification and downloads. After resuming, byte totals reflect the files still to finish. The desktop app retains the latest transfer and asset copy status for the active installation. It retains the 32 most recent test IDs while open. Workspace operations that validate dependencies or inspect the queue require a running engine. [Model and pipeline guide](pipelines.md)
+
+## Desktop settings tools
+
+These tools require an authenticated connection to a Bridge started by the Windows desktop app. The app must still be running and connected to that installation. Sign-in preferences and update checks are available from the installed panel.
+
+| Tool | What it does |
+| --- | --- |
+| `get_app_diagnostics()` | Returns app version, service status, running and queued counts when available, and whether local crash logs exist. Log contents, job IDs, addresses, paths, and credentials are omitted. |
+| `get_appearance()` | Reads the saved theme preference as `dark`, `light`, or `system`. |
+| `set_appearance(theme)` | Saves and applies one of those three preferences. |
+| `get_start_at_sign_in()` | Reads whether Windows has a sign-in shortcut for this installation. |
+| `set_start_at_sign_in(enabled)` | Enables or disables the verified shortcut for this installation. Supply a JSON boolean. |
+| `check_app_update()` | Checks the official stable release metadata and returns the installed version, whether an update is available, its version, and whether it is a different build of the same version. |
+| `get_storage_folders()` | Returns the Bridge data folder, ComfyUI root, input and output, default and selected model roots, and optional asset library and backup folders. Unset selections are `null`. ComfyUI can register additional per-category model folders. |
+
+Update checks fetch release metadata without fetching an installer. Storage results include local directory names and may reveal account names. The tools take no destination path or release URL. App installation, updates, repair, uninstall, custom node changes, network and server changes, token rotation, and changes to storage locations are desktop actions.
+
+## Confirm an agent action
+
+Render Bridge asks in the desktop app before an agent can download, repair, or
+resume a model transfer, or turn on **Start at sign-in**. When the app is in the
+notification area, click the notification or open the app to answer. Requests
+expire after five minutes. The tool returns the decision and, for an approved
+transfer, a transfer ID you can follow with `model_pack_status`. The same
+confirmation applies to MCP and `cli call`. Set your MCP client's tool timeout
+to allow at least five minutes if you want it to wait for the full countdown.
+
+Use `download_model_pack` for built-in packs or `download_model` for a public,
+root-level Hugging Face `.safetensors` file. Provide the repository, full commit
+ID, filename and a model category registered with ComfyUI. Render Bridge checks registered folders before prompting. It wakes app-managed
+ComfyUI when needed. Start attached builds through their usual launcher. The app reads the source's
+licence, size and checksum before showing the download prompt.

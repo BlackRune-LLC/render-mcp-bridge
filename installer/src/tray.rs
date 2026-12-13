@@ -1,6 +1,6 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EndMenu, FindWindowW, GWLP_USERDATA,
     GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId, HICON, HMENU, IsIconic,
-    MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
+    MF_DISABLED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
     RegisterWindowMessageW, SW_RESTORE, SW_SHOW, SetForegroundWindow, SetWindowLongPtrW,
     ShowWindowAsync, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
     TranslateMessage, UnregisterClassW, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_LBUTTONDBLCLK,
@@ -28,10 +28,13 @@ const ICON_ID: u32 = 1;
 const TRAY_MESSAGE: u32 = WM_APP + 1;
 const OPEN_MESSAGE: u32 = WM_APP + 2;
 const START_SILENT_MESSAGE: u32 = WM_APP + 3;
+const UNINSTALL_MESSAGE: u32 = WM_APP + 4;
 const IN_MENU_OPEN: usize = 1;
 const IN_MENU_EXIT: usize = 2;
 const IN_MENU_START_SERVER: usize = 3;
 const IN_MENU_STOP_SERVER: usize = 4;
+const IN_MENU_CANCEL_QUIT: usize = 5;
+const IN_MENU_QUIT_NOW: usize = 6;
 // NIN_KEYSELECT is NIN_SELECT + NINF_KEY in the Windows SDK.
 const KEY_SELECT: u32 = NIN_SELECT + 1;
 
@@ -42,6 +45,9 @@ pub enum TrayEvent {
     StartSilently,
     StopServer,
     Exit,
+    CancelQuit,
+    QuitNow,
+    Uninstall,
 }
 
 pub struct Tray {
@@ -49,6 +55,7 @@ pub struct Tray {
     window: isize,
     worker: Option<JoinHandle<()>>,
     running: Arc<AtomicBool>,
+    finishing: Arc<Mutex<Option<Option<usize>>>>,
 }
 
 impl Tray {
@@ -66,6 +73,8 @@ impl Tray {
         let title = window_title(key);
         let running = Arc::new(AtomicBool::new(true));
         let worker_running = Arc::clone(&running);
+        let finishing = Arc::new(Mutex::new(None));
+        let worker_finishing = finishing.clone();
         let worker = thread::Builder::new()
             .name("render-bridge-tray".into())
             .spawn(move || {
@@ -75,6 +84,7 @@ impl Tray {
                     event_sender,
                     panel_hwnd,
                     server_controls,
+                    worker_finishing,
                 ) {
                     Ok(tray) if add_initial_icon(tray.window, tray.icon) => {
                         if ready_sender.send(Ok(tray.window.0 as isize)).is_ok() {
@@ -103,11 +113,41 @@ impl Tray {
             window,
             worker: Some(worker),
             running,
+            finishing,
         })
+    }
+
+    pub fn confirmation_notice(&self, action: &str) {
+        use windows::Win32::UI::Shell::{NIF_INFO, NIM_MODIFY};
+        let mut data = notification(HWND(self.window as *mut _), HICON::default());
+        data.uFlags = NIF_INFO;
+        for (slot, character) in data
+            .szInfoTitle
+            .iter_mut()
+            .zip("Render Bridge needs your OK".encode_utf16())
+        {
+            *slot = character;
+        }
+        for (slot, character) in data
+            .szInfo
+            .iter_mut()
+            .take(255)
+            .zip(format!("{action} Click to answer.").encode_utf16())
+        {
+            *slot = character;
+        }
+        // NIM_MODIFY uses the registered HWND and icon ID without changing its icon.
+        unsafe {
+            let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
     }
 
     pub fn try_recv(&self) -> Option<TrayEvent> {
         self.events.try_recv().ok()
+    }
+
+    pub fn finishing(&self, state: Option<Option<usize>>) {
+        *self.finishing.lock().unwrap() = state;
     }
 
     pub fn is_running(&self) -> bool {
@@ -161,6 +201,52 @@ pub fn start_existing(key: &str) -> bool {
     }
 }
 
+pub(crate) fn close_for_uninstall(
+    key: &str,
+    executables: &[&std::path::Path],
+) -> Result<(), String> {
+    let Ok(window) = (unsafe { FindWindowW(WINDOW_CLASS, &window_title(key)) }) else {
+        return Ok(());
+    };
+    let error = "Render Bridge could not be closed. Exit it from the notification area and retry.";
+    let mut pid = 0;
+    if unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) } == 0 {
+        return Err(error.into());
+    }
+    let process = executables
+        .iter()
+        .find_map(|executable| crate::update_handoff::open_running_image(pid, executable).ok())
+        .ok_or(error)?;
+    unsafe { PostMessageW(Some(window), UNINSTALL_MESSAGE, WPARAM(0), LPARAM(0)) }
+        .map_err(|_| error)?;
+    process.wait()
+}
+
+#[cfg(test)]
+pub(crate) fn receive_uninstall_in_fixture(
+    key: &str,
+    ctx: egui::Context,
+    ready: impl FnOnce(),
+) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::{PM_REMOVE, PeekMessageW};
+
+    let (sender, events) = mpsc::channel();
+    let tray = NativeTray::new(&window_title(key), ctx, sender, 0, false, Arc::default())?;
+    ready();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut message = MSG::default();
+    while std::time::Instant::now() < deadline {
+        if unsafe { PeekMessageW(&mut message, Some(tray.window), 0, 0, PM_REMOVE).as_bool() } {
+            unsafe { DispatchMessageW(&message) };
+            if events.try_recv() == Ok(TrayEvent::Uninstall) {
+                return Ok(());
+            }
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Err("The isolated app did not receive its uninstall request.".into())
+}
+
 fn owned_panel(raw: isize) -> Option<HWND> {
     let window = HWND(raw as *mut _);
     let mut owner = 0;
@@ -176,12 +262,15 @@ struct WindowState {
     taskbar_created: u32,
     panel_hwnd: isize,
     server_controls: bool,
+    finishing: Arc<Mutex<Option<Option<usize>>>>,
 }
 
 impl WindowState {
     fn emit(&self, event: TrayEvent) {
-        let show_panel = !matches!(event, TrayEvent::Exit | TrayEvent::StartSilently);
-        let close = event == TrayEvent::Exit;
+        let show_panel = matches!(
+            event,
+            TrayEvent::Open | TrayEvent::StartServer | TrayEvent::StopServer
+        );
         if self.events.send(event).is_ok() {
             if let Some(panel) = owned_panel(self.panel_hwnd) {
                 // Restore through the native message queue before asking eframe
@@ -196,10 +285,6 @@ impl WindowState {
                         let _ = ShowWindowAsync(panel, command);
                         let _ = SetForegroundWindow(panel);
                     } else {
-                        if close {
-                            // Queue Exit first so the close handler cannot hide the panel.
-                            let _ = PostMessageW(Some(panel), WM_CLOSE, WPARAM(0), LPARAM(0));
-                        }
                         // Winit handles a queued WM_PAINT as RedrawRequested,
                         // even when Windows would not redraw the hidden window.
                         let _ = PostMessageW(Some(panel), WM_PAINT, WPARAM(0), LPARAM(0));
@@ -225,6 +310,7 @@ impl NativeTray {
         events: Sender<TrayEvent>,
         panel_hwnd: isize,
         server_controls: bool,
+        finishing: Arc<Mutex<Option<Option<usize>>>>,
     ) -> Result<Self, String> {
         // This thread owns the registered class and every handle created below.
         unsafe {
@@ -271,6 +357,7 @@ impl NativeTray {
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
                 panel_hwnd,
                 server_controls,
+                finishing,
             }));
             if let Some(state) = &tray.state {
                 // The owned Box stays alive until Drop clears this window slot.
@@ -385,6 +472,10 @@ unsafe extern "system" fn window_proc(
             }
             return LRESULT(0);
         }
+        if message == UNINSTALL_MESSAGE {
+            state.emit(TrayEvent::Uninstall);
+            return LRESULT(0);
+        }
         if message == state.taskbar_created && state.taskbar_created != 0 {
             if !add_icon(window, state.icon) {
                 // Keep the panel accessible if Explorer rejects the replacement icon.
@@ -395,14 +486,23 @@ unsafe extern "system" fn window_proc(
         }
         if message == TRAY_MESSAGE {
             match icon_notification(lparam) {
-                Some(WM_LBUTTONUP | WM_LBUTTONDBLCLK | NIN_SELECT | KEY_SELECT) => {
-                    state.emit(TrayEvent::Open)
-                }
+                Some(
+                    WM_LBUTTONUP
+                    | WM_LBUTTONDBLCLK
+                    | NIN_SELECT
+                    | KEY_SELECT
+                    | windows::Win32::UI::Shell::NIN_BALLOONUSERCLICK,
+                ) => state.emit(TrayEvent::Open),
                 Some(WM_CONTEXTMENU) => {
                     let position = menu_position(wparam.0);
-                    if let Some(event) =
-                        show_menu(window, state.icon, position, state.server_controls)
-                    {
+                    let finishing = *state.finishing.lock().unwrap();
+                    if let Some(event) = show_menu(
+                        window,
+                        state.icon,
+                        position,
+                        state.server_controls,
+                        finishing,
+                    ) {
                         state.emit(event);
                     }
                 }
@@ -434,11 +534,37 @@ fn menu_event(command: usize) -> Option<TrayEvent> {
         IN_MENU_START_SERVER => Some(TrayEvent::StartServer),
         IN_MENU_STOP_SERVER => Some(TrayEvent::StopServer),
         IN_MENU_EXIT => Some(TrayEvent::Exit),
+        IN_MENU_CANCEL_QUIT => Some(TrayEvent::CancelQuit),
+        IN_MENU_QUIT_NOW => Some(TrayEvent::QuitNow),
         _ => None,
     }
 }
 
-fn build_menu(server_controls: bool) -> Option<HMENU> {
+fn build_menu(server_controls: bool, finishing: Option<Option<usize>>) -> Option<HMENU> {
+    if let Some(count) = finishing {
+        let title = HSTRING::from(count.map_or_else(
+            || "Quitting after jobs finish".into(),
+            |count| format!("Quitting after {count} jobs"),
+        ));
+        unsafe {
+            let menu = CreatePopupMenu().ok()?;
+            if AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, &title).is_err()
+                || AppendMenuW(menu, MF_STRING, IN_MENU_OPEN, w!("Open Render Bridge")).is_err()
+                || AppendMenuW(menu, MF_STRING, IN_MENU_CANCEL_QUIT, w!("Don't quit")).is_err()
+                || AppendMenuW(
+                    menu,
+                    MF_STRING,
+                    IN_MENU_QUIT_NOW,
+                    w!("Stop jobs and quit now"),
+                )
+                .is_err()
+            {
+                let _ = DestroyMenu(menu);
+                return None;
+            }
+            return Some(menu);
+        }
+    }
     let items = [
         Some((IN_MENU_OPEN, w!("Open Render Bridge"))),
         server_controls.then_some((IN_MENU_START_SERVER, w!("Start server"))),
@@ -466,13 +592,14 @@ fn show_menu(
     icon: HICON,
     mut position: POINT,
     server_controls: bool,
+    finishing: Option<Option<usize>>,
 ) -> Option<TrayEvent> {
     // Menu creation, display and destruction belong to the tray HWND's thread.
     unsafe {
         if position.x == -1 && position.y == -1 {
             GetCursorPos(&mut position).ok()?;
         }
-        let menu = build_menu(server_controls)?;
+        let menu = build_menu(server_controls, finishing)?;
         let _ = SetForegroundWindow(window);
         let command = TrackPopupMenu(
             menu,
@@ -527,7 +654,7 @@ mod tests {
         };
 
         let commands = |server_controls| unsafe {
-            let menu = build_menu(server_controls).unwrap();
+            let menu = build_menu(server_controls, None).unwrap();
             let count = GetMenuItemCount(Some(menu));
             let separator = count - 2;
             assert_ne!(
@@ -567,6 +694,7 @@ mod tests {
             sender,
             0,
             true,
+            Arc::default(),
         )
         .unwrap();
         assert!(!start_existing("setup-start-fixture-wrong-target"));
@@ -601,6 +729,7 @@ mod tests {
             sender,
             0,
             false,
+            Arc::default(),
         )
         .unwrap();
         assert!(!activate_existing("open-fixture-wrong-target", true));
@@ -646,7 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn tray_exit_queues_close_and_redraw_without_showing_the_window() {
+    fn tray_exit_wakes_the_hidden_window_for_a_quit_decision() {
         use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, PM_REMOVE, PeekMessageW};
         let panel = unsafe {
             CreateWindowExW(
@@ -673,6 +802,7 @@ mod tests {
             taskbar_created: 0,
             panel_hwnd: panel.0 as isize,
             server_controls: false,
+            finishing: Arc::default(),
         };
         state.emit(TrayEvent::Exit);
         let mut message = MSG::default();
@@ -684,6 +814,37 @@ mod tests {
 
         assert!(!visible);
         assert_eq!(events.try_recv(), Ok(TrayEvent::Exit));
-        assert_eq!(messages, [true, true]);
+        assert_eq!(messages, [false, true]);
+    }
+
+    #[test]
+    fn finishing_menu_has_count_and_cancel_and_stop_actions() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetMenuItemCount, GetMenuItemID, GetMenuState, GetMenuStringW, MF_BYPOSITION,
+        };
+        let menu = build_menu(true, Some(Some(4))).unwrap();
+        let mut label = [0_u16; 64];
+        unsafe {
+            let count = GetMenuItemCount(Some(menu));
+            let text = GetMenuStringW(menu, 0, Some(&mut label), MF_BYPOSITION);
+            let disabled = GetMenuState(menu, 0, MF_BYPOSITION) & MF_DISABLED.0;
+            let actions: Vec<_> = (1..count)
+                .map(|index| menu_event(GetMenuItemID(menu, index) as usize))
+                .collect();
+            DestroyMenu(menu).unwrap();
+            assert_eq!(
+                String::from_utf16_lossy(&label[..text as usize]),
+                "Quitting after 4 jobs"
+            );
+            assert_ne!(disabled, 0);
+            assert_eq!(
+                actions,
+                [
+                    Some(TrayEvent::Open),
+                    Some(TrayEvent::CancelQuit),
+                    Some(TrayEvent::QuitNow)
+                ]
+            );
+        }
     }
 }

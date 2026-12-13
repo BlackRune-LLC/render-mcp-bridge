@@ -32,6 +32,9 @@ pub(crate) fn is_memory_option(name: &str) -> bool {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ServerOptions {
+    /// Desktop-only timeout, configured in server.json.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_stop_min: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_unload_min: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,6 +91,12 @@ impl ServerOptions {
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
+        if self
+            .idle_stop_min
+            .is_some_and(|value| !(0.0..=1440.0).contains(&value))
+        {
+            return Err("idle_stop_min must be a number from 0 to 1440.".into());
+        }
         for (name, _, _, low, high) in LIMITS {
             if let Some(value) = self.value(name)
                 && !(value.is_finite() && (low..=high).contains(&value))
@@ -184,6 +193,21 @@ pub(crate) fn save(data: &Path, options: &ServerOptions) -> Result<(), String> {
         .map_err(|_| "The server options could not be saved.".into())
 }
 
+#[cfg(windows)]
+pub(crate) fn set_memory_options(
+    data: &Path,
+    ram_fallback: bool,
+    min_free_ram_gb: Option<f64>,
+) -> Result<ServerOptions, String> {
+    let mut options = load(data)?;
+    options.ram_fallback = (!ram_fallback).then_some(false);
+    if let Some(reserve) = min_free_ram_gb {
+        options.min_free_ram_gb = Some(reserve);
+    }
+    save(data, &options)?;
+    Ok(options)
+}
+
 /// The address other devices use, when network access is on.
 pub(crate) fn network_mcp_url(options: &ServerOptions, port: u16) -> Option<String> {
     (!options.network_address.is_empty())
@@ -276,6 +300,28 @@ pub(crate) fn local_private_addresses() -> Vec<LocalAddress> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn memory_options_preserve_other_settings_and_reject_invalid_updates() {
+        let data = tempfile::tempdir().unwrap();
+        let original = ServerOptions {
+            idle_stop_min: Some(12.0),
+            min_free_ram_gb: Some(10.0),
+            ..ServerOptions::default()
+        };
+        save(data.path(), &original).unwrap();
+        let saved = set_memory_options(data.path(), false, None).unwrap();
+        assert_eq!(saved.ram_fallback, Some(false));
+        assert_eq!(saved.min_free_ram_gb, Some(10.0));
+        assert_eq!(saved.idle_stop_min, original.idle_stop_min);
+        assert!(set_memory_options(data.path(), true, Some(-1.0)).is_err());
+        assert_eq!(load(data.path()).unwrap(), saved);
+        let updated = set_memory_options(data.path(), true, Some(12.5)).unwrap();
+        assert_eq!(updated.ram_fallback, None);
+        assert_eq!(updated.min_free_ram_gb, Some(12.5));
+        assert_eq!(load(data.path()).unwrap(), updated);
+    }
 
     #[test]
     fn saves_only_changed_options_and_reads_them_back() {

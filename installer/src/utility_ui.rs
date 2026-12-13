@@ -112,14 +112,28 @@ pub(crate) fn footer(ui: &mut Ui) {
     ui.add_space(5.0);
 }
 
-pub(crate) fn scroll_body(ui: &mut Ui, id: &'static str, content: impl FnOnce(&mut Ui)) {
-    egui::ScrollArea::vertical()
-        .id_salt(id)
-        .max_height((ui.ctx().content_rect().height() - 184.0).max(50.0))
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            Frame::new()
-                .inner_margin(egui::Margin::symmetric(0, 3))
-                .show(ui, content);
-        });
+pub(crate) fn room_for_centered_dialog(ctx: &egui::Context) -> bool {
+    let size = ctx.content_rect().size();
+    size.x >= 1000.0 && size.y >= 650.0
+}
+
+pub(crate) fn scroll_body(
+    ui: &mut Ui,
+    id: &'static str,
+    action_rows: u8,
+    content: impl FnOnce(&mut Ui),
+) {
+    let footer_height = 54.0 * f32::from(action_rows) + 55.0;
+    ui.scope(|ui| {
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        egui::ScrollArea::vertical()
+            .id_salt(id)
+            .max_height((ui.ctx().content_rect().height() - footer_height).max(32.0))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                Frame::new()
+                    .inner_margin(egui::Margin::symmetric(0, 3))
+                    .show(ui, content);
+            });
+    });
 }

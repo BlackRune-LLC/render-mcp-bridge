@@ -26,6 +26,19 @@ pub struct Release {
 }
 
 impl Release {
+    #[cfg(all(test, windows))]
+    pub(crate) fn review_fixture() -> Self {
+        Self {
+            version: "0.5.0".into(),
+            url: RELEASES_URL.into(),
+            installer: ReleaseAsset {
+                url: String::new(),
+                size: 0,
+                sha256: [0; 32],
+            },
+        }
+    }
+
     pub fn is_installed_version(&self) -> bool {
         self.version == INSTALLED_VERSION
     }
@@ -627,6 +640,21 @@ mod tests {
         let mut release = metadata("v1.2.3");
         release.assets.append(&mut metadata("v1.2.3").assets);
         assert!(newer_release(release, "0.2.0").is_err());
+    }
+
+    #[test]
+    fn upgrade_from_041_still_requires_the_setup_asset_name() {
+        let mut release = metadata("v0.4.2");
+        release.assets[0].name = "RenderBridge.exe".into();
+        release.assets[0].browser_download_url =
+            format!("{RELEASES_URL}/download/v0.4.2/RenderBridge.exe");
+        assert_eq!(newer_release(release, "0.4.1"), Err(ASSET_ERROR.into()));
+
+        let release = newer_release(metadata("v0.4.2"), "0.4.1").unwrap().unwrap();
+        assert_eq!(
+            release.installer.url,
+            format!("{RELEASES_URL}/download/v0.4.2/RenderBridgeSetup.exe")
+        );
     }
 
     #[test]

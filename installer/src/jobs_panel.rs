@@ -9,7 +9,7 @@ use crate::INK;
 use crate::jobs::{self, CancelOutcome, QueueStatus};
 use crate::theme;
 use crate::{
-    CAUTION, CREAM, ERROR, GREEN, LINE, MUTED, SURFACE, VIOLET, caption, monitor_button, status,
+    CAUTION, CREAM, ERROR, GREEN, LIME, LINE, MUTED, SURFACE, VIOLET, caption, monitor_button,
 };
 
 #[cfg(windows)]
@@ -50,6 +50,8 @@ struct QueueState {
     manual: bool,
     stop_waiting: bool,
     cancellation: Option<Cancellation>,
+    #[cfg(windows)]
+    was_reachable: bool,
 }
 
 impl QueueState {
@@ -64,6 +66,10 @@ impl QueueState {
     }
 
     fn finish(&mut self, result: Result<QueueStatus, String>, explicit: bool) -> bool {
+        #[cfg(windows)]
+        if result.is_ok() {
+            self.was_reachable = true;
+        }
         self.checking = false;
         self.checked_at = Some(Instant::now());
         if explicit {
@@ -108,6 +114,40 @@ impl QueueView {
         }
     }
 
+    #[cfg(all(test, windows))]
+    pub(crate) fn screenshot_fixture(state: &str) -> Self {
+        let mut view = Self::new(String::new());
+        let mut queue = QueueStatus {
+            running: 0,
+            queued: 0,
+            running_ids: Vec::new(),
+            pending_ids: Vec::new(),
+        };
+        let snapshot = match state {
+            "running" | "running-wide" => {
+                queue.running = 1;
+                queue.running_ids.push("14b2c827-a".into());
+                queue.pending_ids = vec!["7f62a19c-b".into(), "329d5a11-c".into()];
+                if state == "running-wide" {
+                    queue.pending_ids.extend(
+                        (3..=jobs::PANEL_PENDING_JOBS).map(|index| format!("a92d{index:04}-q")),
+                    );
+                }
+                queue.queued = queue.pending_ids.len();
+                view.progress = Some(Observer::screenshot_fixture(&queue.running_ids[0]));
+                Ok(queue)
+            }
+            "empty" => Ok(queue),
+            "error" => Err(
+                "Could not verify the ComfyUI queue. Check that ComfyUI is running, then refresh."
+                    .into(),
+            ),
+            _ => panic!("Unknown queue fixture: {state}"),
+        };
+        view.state.lock().unwrap().finish(snapshot, false);
+        view
+    }
+
     pub fn with_progress(url: String, ctx: &egui::Context) -> Self {
         #[cfg(windows)]
         return Self {
@@ -126,10 +166,22 @@ impl QueueView {
     }
 
     #[cfg(windows)]
+    pub(crate) fn progress_reader(
+        &self,
+    ) -> Option<impl Fn(&str) -> Option<crate::job_progress::Progress> + Send + use<>> {
+        self.progress.as_ref().map(Observer::reader)
+    }
+
+    #[cfg(windows)]
     pub fn has_active_work(&self) -> bool {
         self.state.lock().is_ok_and(
             |state| matches!(state.snapshot.as_deref(), Some(Ok(queue)) if !queue.is_idle()),
         )
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn was_reachable(&self) -> bool {
+        self.state.lock().is_ok_and(|state| state.was_reachable)
     }
 
     fn start_worker(&mut self, ctx: &egui::Context, mut explicit: bool) {
@@ -146,7 +198,7 @@ impl QueueView {
                     };
                     snapshot.checking = true;
                     drop(snapshot);
-                    let result = jobs::check(&url);
+                    let result = jobs::check_for_panel(&url);
                     let changed = state
                         .lock()
                         .is_ok_and(|mut state| state.finish(result, explicit));
@@ -253,11 +305,13 @@ impl QueueView {
         match snapshot.as_deref() {
             Some(Ok(queue)) => self.queue_snapshot(ui, queue, dashboard),
             Some(Err(message)) => {
-                status(ui, "Queue status unavailable", message, CAUTION);
-                ui.horizontal_wrapped(|ui| self.show_refresh(ui));
+                queue_frame(ui, 12, |ui| {
+                    self.queue_header(ui, "Queue status unavailable", ERROR, dashboard);
+                    caption(ui, message);
+                });
                 self.show_cancel_status(ui);
             }
-            None => queue_frame(ui, 12, |ui| caption(ui, "Checking the ComfyUI queue…")),
+            None => queue_frame(ui, 12, |ui| caption(ui, "Checking the queue…")),
         }
         if self.state.lock().is_ok_and(|state| state.manual) {
             caption(ui, "Refreshing queue…");
@@ -298,26 +352,64 @@ impl QueueView {
     }
 
     fn queue_snapshot(&mut self, ui: &mut Ui, queue: &QueueStatus, dashboard: bool) {
+        // Jobs uses the same queue and controls as the compact panel when resized.
+        // The confirmation dialog always uses the compact summary by itself.
+        if dashboard && !queue.is_idle() && ui.available_width() >= 720.0 {
+            let available = ui.available_width();
+            ui.horizontal_top(|ui| {
+                let gap = ui.spacing().item_spacing.x;
+                let summary = ((available - gap) * 0.5).min(610.0);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(summary, 0.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(summary);
+                        self.queue_summary(ui, queue, true);
+                        self.show_cancel_status(ui);
+                    },
+                );
+                ui.vertical(|ui| {
+                    queue_frame(ui, 12, |ui| {
+                        theme::heading(ui, "Queued jobs", 19.0);
+                        if queue.queued == 0 {
+                            caption(ui, "No jobs waiting.");
+                        } else if queue.pending_ids.is_empty() {
+                            caption(ui, "Job details are unavailable.");
+                        } else {
+                            self.queued_jobs(ui, queue);
+                        }
+                    });
+                });
+            });
+            return;
+        }
+
+        self.queue_summary(ui, queue, dashboard);
+        if dashboard {
+            self.show_cancel_status(ui);
+            self.queued_jobs(ui, queue);
+        }
+    }
+
+    fn queue_summary(&mut self, ui: &mut Ui, queue: &QueueStatus, dashboard: bool) {
         let (title, tone, shape) = if queue.running > 0 {
             ("Render in progress", GREEN, QueueGlyph::Active)
         } else if queue.queued > 0 {
             ("Waiting to render", VIOLET, QueueGlyph::Layers)
         } else {
-            ("Queue idle", GREEN, QueueGlyph::Ready)
+            ("Queue is empty", GREEN, QueueGlyph::Ready)
         };
-        queue_frame(ui, if dashboard { 8 } else { 12 }, |ui| {
+        queue_frame(ui, if dashboard { 6 } else { 12 }, |ui| {
             ui.horizontal_top(|ui| {
                 if dashboard {
                     queue_glyph(ui, shape, tone, 49.0);
                     ui.add_space(5.0);
                 }
                 ui.vertical(|ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        theme::heading(ui, title, if dashboard { 19.0 } else { 16.0 });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            self.show_refresh(ui);
-                        });
-                    });
+                    if dashboard {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                    }
+                    self.queue_header(ui, title, crate::INK, dashboard);
                     let active_job = if queue.running > 0 {
                         self.show_progress(ui, queue, dashboard)
                     } else {
@@ -337,35 +429,61 @@ impl QueueView {
                 });
             });
         });
-        if dashboard {
-            self.show_cancel_status(ui);
-            for id in &queue.pending_ids {
-                queue_frame(ui, 5, |ui| {
-                    ui.horizontal(|ui| {
-                        queue_glyph(ui, QueueGlyph::Layers, VIOLET, 22.0);
-                        let short: String = id.chars().take(10).collect();
-                        let title = theme::strong(format!("Job {short}"), 13.0);
-                        ui.add(egui::Label::new(title).truncate()).on_hover_text(id);
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            queue_tag(ui, "Queued", VIOLET);
-                        });
-                    });
+    }
+
+    fn queued_jobs(&self, ui: &mut Ui, queue: &QueueStatus) {
+        let roomy = ui.available_width() >= 700.0 && ui.clip_rect().height() >= 480.0;
+        let limit = if roomy {
+            jobs::PANEL_PENDING_JOBS
+        } else {
+            jobs::COMPACT_PENDING_JOBS
+        };
+        let displayed = &queue.pending_ids[..queue.pending_ids.len().min(limit)];
+        let columns = ((ui.available_width() / 360.0) as usize)
+            .clamp(1, 3)
+            .min(displayed.len().max(1));
+        if columns == 1 {
+            for id in displayed {
+                queued_job(ui, id, roomy);
+            }
+        } else {
+            for row in displayed.chunks(columns) {
+                ui.columns(columns, |cells| {
+                    for (id, cell) in row.iter().zip(cells) {
+                        queued_job(cell, id, roomy);
+                    }
                 });
             }
-            let unlisted = queue.queued.saturating_sub(queue.pending_ids.len());
-            if unlisted > 0 && !queue.pending_ids.is_empty() {
-                caption(ui, &format!("{unlisted} more queued"));
-            }
+        }
+        let unlisted = queue.queued.saturating_sub(displayed.len());
+        if unlisted > 0 && !displayed.is_empty() {
+            caption(ui, &format!("{unlisted} more queued"));
         }
     }
 
-    fn show_refresh(&mut self, ui: &mut Ui) {
+    fn queue_header(&mut self, ui: &mut Ui, title: &str, tone: egui::Color32, dashboard: bool) {
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 34.0),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                self.show_refresh(ui, dashboard);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let title = theme::strong(title, if dashboard { 19.0 } else { 16.0 })
+                        .color(theme::color(ui.ctx(), tone));
+                    ui.add(egui::Label::new(title).wrap());
+                });
+            },
+        );
+    }
+
+    fn show_refresh(&mut self, ui: &mut Ui, dashboard: bool) {
         let (available, manual) = self
             .state
             .lock()
             .map(|state| (state.snapshot.is_some(), state.manual))
             .unwrap_or_default();
-        if monitor_button(ui, "Refresh", available && !manual, SURFACE)
+        let fill = if dashboard { LIME } else { SURFACE };
+        if monitor_button(ui, "Refresh", available && !manual, fill)
             .on_hover_text("Check the queue now. The queue also refreshes automatically.")
             .clicked()
         {
@@ -543,6 +661,28 @@ fn short_job_id(id: &str) -> Option<&str> {
     jobs::valid_prompt_id(id).then(|| &id[..id.len().min(10)])
 }
 
+fn queued_job(ui: &mut Ui, id: &str, roomy: bool) {
+    queue_frame(ui, if roomy { 12 } else { 3 }, |ui| {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                queue_tag(ui, "Queued", VIOLET);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    queue_glyph(
+                        ui,
+                        QueueGlyph::Layers,
+                        VIOLET,
+                        if roomy { 26.0 } else { 18.0 },
+                    );
+                    let short: String = id.chars().take(10).collect();
+                    let title =
+                        theme::strong(format!("Job {short}"), if roomy { 17.0 } else { 13.0 });
+                    ui.add(egui::Label::new(title).truncate()).on_hover_text(id);
+                });
+            });
+        });
+    });
+}
+
 fn queue_frame(ui: &mut Ui, margin: i8, content: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
         .fill(theme::color(ui.ctx(), SURFACE))
@@ -564,7 +704,7 @@ fn queue_tag(ui: &mut Ui, title: &str, tone: egui::Color32) {
     egui::Frame::new()
         .stroke(egui::Stroke::new(1.0_f32, theme::color(ui.ctx(), LINE)))
         .corner_radius(6)
-        .inner_margin(egui::Margin::symmetric(8, 3))
+        .inner_margin(egui::Margin::symmetric(8, 1))
         .show(ui, |ui| {
             ui.label(theme::strong(title, 12.0).color(theme::color(ui.ctx(), tone)));
         });
@@ -624,6 +764,29 @@ fn queue_glyph(ui: &mut Ui, shape: QueueGlyph, tone: egui::Color32, size: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn running_job_progress_stays_visible_in_the_compact_queue() {
+        let ctx = egui::Context::default();
+        theme::configure_for(&ctx, egui::ThemePreference::Dark, None);
+        let mut queue = QueueView::screenshot_fixture("running");
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(380.0, 170.0),
+                )),
+                ..Default::default()
+            },
+            |ui| queue.show_card(ui),
+        );
+        assert!(output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text)
+                if text.galley.job.text == "70% of node"
+                    && shape.clip_rect.contains_rect(text.visual_bounding_rect()))
+        }));
+    }
 
     #[cfg(windows)]
     #[test]

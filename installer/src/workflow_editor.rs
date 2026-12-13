@@ -828,6 +828,64 @@ pub fn submit_test(
         .ok_or_else(|| "The test queue response could not be confirmed. Check ComfyUI Jobs.".into())
 }
 
+pub(crate) fn check_agent_test(editor: &WorkflowEditor) -> Result<(), String> {
+    // Keep unattended tests to known local nodes with bounded file inputs.
+    const LOCAL_TEST_NODES: &[&str] = &[
+        "CheckpointLoaderSimple",
+        "UNETLoader",
+        "CLIPLoader",
+        "DualCLIPLoader",
+        "VAELoader",
+        "LoraLoader",
+        "LoraLoaderModelOnly",
+        "CLIPTextEncode",
+        "EmptyLatentImage",
+        "EmptySD3LatentImage",
+        "KSampler",
+        "KSamplerAdvanced",
+        "VAEDecode",
+        "VAEEncode",
+        "LoadImage",
+        "ModelSamplingAuraFlow",
+        "ModelSamplingSD3",
+        "SaveImage",
+    ];
+    for (id, node) in &editor.nodes {
+        if !LOCAL_TEST_NODES.contains(&node.class_type.as_str()) {
+            return Err(format!("Node {id} is outside the local agent test set."));
+        }
+        for (field, value) in &node.inputs {
+            let Some(value) = value.as_str() else {
+                continue;
+            };
+            if node.class_type == "CLIPTextEncode" && field == "text" {
+                continue;
+            }
+            let safe_component = |part: &str| {
+                !part.is_empty()
+                    && !part.ends_with(['.', ' '])
+                    && part != "."
+                    && !part.chars().any(|ch| {
+                        ch.is_control()
+                            || matches!(
+                                ch,
+                                ':' | '<' | '>' | '|' | '"' | '?' | '*' | '[' | ']' | '%'
+                            )
+                    })
+            };
+            if !value.split(['/', '\\']).all(safe_component)
+                || (matches!(field.as_str(), "image" | "filename_prefix")
+                    && value.contains(['/', '\\']))
+            {
+                return Err(format!(
+                    "Node {id} has an unsafe file or selector value in {field}."
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

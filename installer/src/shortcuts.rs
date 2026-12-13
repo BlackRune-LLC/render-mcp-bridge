@@ -10,7 +10,7 @@ const DESKTOP_LINK_NAME: &str = "Render Bridge Gaming Mode.lnk";
 #[cfg(windows)]
 pub(crate) const MONITOR_DIR: &str = "monitor";
 #[cfg(windows)]
-const MONITOR_EXECUTABLE: &str = "RenderBridgeMonitor.exe";
+pub(crate) const MONITOR_EXECUTABLE: &str = "RenderBridgeMonitor.exe";
 
 /// Where setup installs the app for the installation in `data`.
 #[cfg(windows)]
@@ -18,9 +18,9 @@ pub(crate) fn monitor_executable(data: &Path) -> PathBuf {
     data.join(MONITOR_DIR).join(MONITOR_EXECUTABLE)
 }
 #[cfg(windows)]
-const MONITOR_OWNER: &str = "render-bridge-monitor.owner";
+pub(crate) const MONITOR_OWNER: &str = "render-bridge-monitor.owner";
 #[cfg(windows)]
-const MONITOR_OWNER_CONTENTS: &[u8] = b"Render Bridge monitor directory v1\n";
+pub(crate) const MONITOR_OWNER_CONTENTS: &[u8] = b"Render Bridge monitor directory v1\n";
 #[cfg(windows)]
 const MONITOR_CONFLICT: &str = "Existing files in the Render Bridge monitor location could not be verified. The files were kept.";
 
@@ -36,7 +36,7 @@ pub fn create_gaming_shortcut(installed: &Installed) -> Result<PathBuf, String> 
     }
     #[cfg(windows)]
     {
-        let executable = install_current_monitor(data_dir)?;
+        let executable = installed_or_legacy_app(data_dir)?;
         create_native_shortcut(
             data_dir,
             &[
@@ -100,7 +100,7 @@ pub fn create_monitor_shortcut(installed: &Installed) -> Result<PathBuf, String>
         &FOLDERID_Programs,
         "The current user's Windows app menu could not be located.",
     )?;
-    let executable = install_current_monitor(&installed.data_dir)?;
+    let executable = installed_or_legacy_app(&installed.data_dir)?;
     app_menu_link_at(&programs, &installed.data_dir, &executable)
 }
 
@@ -116,7 +116,7 @@ pub fn start_monitor(installed: &Installed) -> Result<(), String> {
 
 #[cfg(windows)]
 fn launch_monitor(installed: &Installed, option: Option<&str>) -> Result<(), String> {
-    let executable = install_current_monitor(&installed.data_dir)?;
+    let executable = installed_or_legacy_app(&installed.data_dir)?;
     crate::setup::quiet_command(&executable)
         .args(["--job-monitor", "--data-dir"])
         .arg(&installed.data_dir)
@@ -127,24 +127,16 @@ fn launch_monitor(installed: &Installed, option: Option<&str>) -> Result<(), Str
     Ok(())
 }
 
-/// The Render Bridge app program, built separately from setup so Windows
-/// lists it under its own name. A development build of setup without an
-/// embedded app installs a copy of itself, as releases before 0.3.0 did.
-#[cfg(all(windows, render_bridge_embedded_app))]
-static EMBEDDED_APP: &[u8] = include_bytes!(env!("RENDER_BRIDGE_APP_EXE"));
+#[cfg(windows)]
+pub(crate) fn installed_or_legacy_app(data: &Path) -> Result<PathBuf, String> {
+    crate::app_image::installed(data).or_else(|_| existing_monitor_executable(data))
+}
 
 #[cfg(windows)]
-pub(crate) fn install_current_monitor(data: &Path) -> Result<PathBuf, String> {
-    #[cfg(render_bridge_embedded_app)]
-    {
-        install_monitor_image(data, EMBEDDED_APP)
-    }
-    #[cfg(not(render_bridge_embedded_app))]
-    {
-        let source = std::env::current_exe()
-            .map_err(|_| "The running Render Bridge app could not be located.")?;
-        install_monitor_from(data, &source)
-    }
+pub(crate) fn install_current_app(data: &Path) -> Result<PathBuf, String> {
+    let source = std::env::current_exe()
+        .map_err(|_| "The running Render Bridge app could not be located.")?;
+    crate::app_image::install(data, &source)
 }
 
 #[cfg(windows)]
@@ -163,34 +155,133 @@ pub(crate) fn existing_monitor_executable(data: &Path) -> Result<PathBuf, String
 }
 
 #[cfg(windows)]
-pub(crate) fn remove_monitor_links(data: &Path, executable: &Path) -> Result<(), String> {
-    use std::ffi::OsString;
+pub(crate) fn legacy_monitor_image(
+    path: &Path,
+) -> Result<crate::windows_migration::LegacyImage, String> {
+    use windows::Win32::Storage::FileSystem::{
+        FILE_SHARE_READ, GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    use windows::core::HSTRING;
+
+    let error = || {
+        format!(
+            "Could not verify the old Render Bridge executable at {}. The file was kept.",
+            path.display()
+        )
+    };
+    // Deny writes and renames while this handle measures the file and
+    // Version.dll reads its metadata, so both describe the same bytes.
+    let file = crate::app_image::open_image(path, FILE_SHARE_READ.0).map_err(|_| error())?;
+    let image = crate::windows_migration::LegacyImage::measure(&file).map_err(|_| error())?;
+    let path = HSTRING::from(path.as_os_str());
+    // The path is an absolute, verified local executable path.
+    let size = unsafe { GetFileVersionInfoSizeW(&path, None) };
+    if size == 0 || size > 64 * 1024 {
+        return Err(error());
+    }
+    let mut resource = vec![0_u32; (size as usize).div_ceil(4)];
+    // The aligned buffer owns at least size bytes for both calls.
+    unsafe { GetFileVersionInfoW(&path, None, size, resource.as_mut_ptr().cast()) }
+        .map_err(|_| error())?;
+    let read = |field| {
+        let field = HSTRING::from(format!(r"\StringFileInfo\040904B0\{field}"));
+        let mut pointer = std::ptr::null_mut();
+        let mut count = 0;
+        // Windows returns a UTF-16 string inside the owned resource data.
+        let found =
+            unsafe { VerQueryValueW(resource.as_ptr().cast(), &field, &mut pointer, &mut count) };
+        let offset = (pointer as usize).checked_sub(resource.as_ptr() as usize)?;
+        if !found.as_bool()
+            || count == 0
+            || offset % 2 != 0
+            || offset.checked_add(count as usize * 2)? > size as usize
+        {
+            return None;
+        }
+        let units = unsafe { std::slice::from_raw_parts(pointer.cast::<u16>(), count as usize) };
+        Some(
+            String::from_utf16_lossy(units)
+                .trim_end_matches('\0')
+                .to_owned(),
+        )
+    };
+    let company = read("CompanyName");
+    let product = read("ProductName");
+    let version = read("ProductVersion").ok_or_else(error)?;
+    let mut components = version.split('.').map(str::parse::<u32>);
+    let major = components.next();
+    let minor = components.next();
+    let patch = components.next();
+    let name = read("OriginalFilename");
+    let description = read("FileDescription");
+    let legacy = match (major, minor, patch, components.next()) {
+        (Some(Ok(0)), Some(Ok(2)), Some(Ok(0 | 1)), None) => {
+            name.as_deref() == Some("RenderBridgeSetup.exe")
+                && description.as_deref() == Some("Render Bridge Setup")
+        }
+        (Some(Ok(0)), Some(Ok(3 | 4)), Some(Ok(_)), None) => {
+            name.as_deref() == Some("RenderBridgeMonitor.exe")
+                && description.as_deref() == Some("Render Bridge")
+        }
+        _ => false,
+    };
+    if company.as_deref() != Some("BlackRune LLC")
+        || product.as_deref() != Some("Render Bridge")
+        || !legacy
+    {
+        return Err(error());
+    }
+    drop(file);
+    Ok(image)
+}
+
+#[cfg(windows)]
+pub(crate) fn legacy_monitor_marker(data: &Path) -> PathBuf {
+    data.join(MONITOR_DIR).join(MONITOR_OWNER)
+}
+
+#[cfg(windows)]
+pub(crate) fn monitor_links_for_removal(
+    data: &Path,
+    executables: &[&Path],
+) -> Result<Vec<std::fs::File>, String> {
     use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Programs, FOLDERID_Startup};
 
-    let mut arguments = vec![
-        OsString::from("--job-monitor"),
-        OsString::from("--data-dir"),
-        data.as_os_str().to_owned(),
-    ];
-    for (folder, name, starts_hidden) in [
-        (FOLDERID_Programs, MONITOR_LINK_NAME, false),
-        (FOLDERID_Desktop, DESKTOP_LINK_NAME, false),
-        (FOLDERID_Startup, MONITOR_LINK_NAME, true),
+    let folders = [FOLDERID_Programs, FOLDERID_Desktop, FOLDERID_Startup].map(|folder| {
+        windows_known_folder(&folder, "A Windows shortcut folder is unavailable.").ok()
+    });
+    monitor_links_for_removal_in(data, executables, folders.each_ref().map(Option::as_deref))
+}
+
+#[cfg(windows)]
+pub(crate) fn monitor_links_for_removal_in(
+    data: &Path,
+    executables: &[&Path],
+    [programs, desktop, startup]: [Option<&Path>; 3],
+) -> Result<Vec<std::fs::File>, String> {
+    use crate::startup::link_for_removal;
+    use crate::windows_migration::{LEGACY_STARTUP, legacy_startup_args, open_args};
+
+    let mut links = Vec::new();
+    for (folder, name, args) in [
+        (programs, MONITOR_LINK_NAME, open_args(data, false)),
+        (desktop, DESKTOP_LINK_NAME, open_args(data, false)),
+        (startup, MONITOR_LINK_NAME, open_args(data, true)),
+        (startup, LEGACY_STARTUP, legacy_startup_args(data)),
     ] {
-        let Ok(folder) =
-            windows_known_folder(&folder, "The per-user shortcut folder is unavailable.")
-        else {
+        let Some(folder) = folder else { continue };
+        if matches!(std::fs::symlink_metadata(folder), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
             continue;
-        };
-        let Ok(_parents) = crate::uninstall::pin_local_directories(&folder) else {
-            continue;
-        };
-        if starts_hidden {
-            arguments.push(OsString::from("--start-in-tray"));
         }
-        crate::startup::remove_matching_link(&folder.join(name), executable, &arguments)?;
+        let _pins = match crate::uninstall::pin_local_directories(folder) {
+            Ok(pins) => pins,
+            Err(_) if name == DESKTOP_LINK_NAME => continue,
+            Err(error) => return Err(error),
+        };
+        links.extend(link_for_removal(&folder.join(name), executables, &args)?);
     }
-    Ok(())
+    Ok(links)
 }
 
 /// Point the Render Bridge shortcuts of a moved installation at its new
@@ -210,26 +301,20 @@ pub(crate) fn repoint_moved_links(old: &Path, new: &Path) -> Vec<String> {
         ];
     };
     let mut problems = Vec::new();
-    for (folder, name, tray, description) in [
-        (
-            FOLDERID_Programs,
-            MONITOR_LINK_NAME,
-            false,
-            "Open Render Bridge",
-        ),
-        (
-            FOLDERID_Desktop,
-            DESKTOP_LINK_NAME,
-            false,
-            "Check ComfyUI jobs and control Render Bridge Gaming Mode",
-        ),
+    for (folder, name, tray, dedicated) in [
+        (FOLDERID_Programs, MONITOR_LINK_NAME, false, false),
+        (FOLDERID_Desktop, DESKTOP_LINK_NAME, false, false),
+        (FOLDERID_Startup, MONITOR_LINK_NAME, true, false),
         (
             FOLDERID_Startup,
-            MONITOR_LINK_NAME,
+            crate::windows_migration::LEGACY_STARTUP,
             true,
-            "Start Render Bridge hidden in the notification area",
+            true,
         ),
     ] {
+        if dedicated && !crate::setup::attach_only(new) {
+            continue;
+        }
         let Ok(folder) = windows_known_folder(&folder, "") else {
             continue;
         };
@@ -241,7 +326,13 @@ pub(crate) fn repoint_moved_links(old: &Path, new: &Path) -> Vec<String> {
             }
             arguments
         }
-        let arguments = |data| link_arguments(data, tray);
+        let arguments = |data| {
+            if dedicated {
+                vec!["--start-attached-if-enabled", data]
+            } else {
+                link_arguments(data, tray)
+            }
+        };
         let old_arguments: Vec<OsString> = arguments(old_text)
             .into_iter()
             .map(OsString::from)
@@ -276,16 +367,45 @@ pub(crate) fn repoint_moved_links(old: &Path, new: &Path) -> Vec<String> {
         };
         let staged = staging.path().join(name);
         let retired = staging.path().join("previous.lnk");
-        if write_windows_link(&staged, &new_executable, directory, &command, description).is_err()
-            || std::fs::rename(&link, &retired).is_err()
+        let Ok(_parents) = crate::uninstall::pin_install_directories(&folder) else {
+            problems.push(failed());
+            continue;
+        };
+        let Ok(Some(old_link)) =
+            crate::startup::open_owned_link_for_move(&link, &old_executable, &old_arguments)
+        else {
+            problems.push(failed());
+            continue;
+        };
+        if write_windows_link(
+            &staged,
+            &new_executable,
+            directory,
+            &command,
+            crate::APP_DESCRIPTION,
+        )
+        .is_err()
+            || crate::app_image::rename_without_replacing(&old_link, &retired).is_err()
         {
             problems.push(failed());
             continue;
         }
         if std::fs::rename(&staged, &link).is_err() {
-            // Put the old link back; the staging folder removes the rest.
-            let _ = std::fs::rename(&retired, &link);
+            if crate::app_image::rename_without_replacing(&old_link, &link).is_err() {
+                // Keep the exact old verified link if a different file now owns the destination.
+                let _ = staging.keep();
+                problems.push(format!(
+                    "The previous shortcut was kept at {}.",
+                    retired.display()
+                ));
+            }
             problems.push(failed());
+        } else if crate::startup::delete_by_handle(&old_link).is_err() {
+            let _ = staging.keep();
+            problems.push(format!(
+                "The previous shortcut was kept at {}.",
+                retired.display()
+            ));
         }
     }
     problems.extend(foreign_startup_links(old, new));
@@ -349,6 +469,11 @@ pub(crate) fn existing_installations() -> Vec<PathBuf> {
             candidates.extend(crate::startup::linked_installation(&folder.join(name)));
         }
     }
+    if let Ok(folder) = windows_known_folder(&FOLDERID_Startup, "") {
+        candidates.extend(crate::startup::linked_installation(
+            &folder.join(crate::windows_migration::LEGACY_STARTUP),
+        ));
+    }
     candidates.extend(crate::setup::data_dir().ok());
     candidates.extend(crate::setup::default_data_dir().ok());
     let mut found: Vec<PathBuf> = Vec::new();
@@ -389,7 +514,7 @@ fn app_menu_link_at(programs: &Path, data: &Path, executable: &Path) -> Result<P
         executable,
         data,
         &arguments,
-        "Open Render Bridge",
+        crate::APP_DESCRIPTION,
     );
     if written.is_err()
         && crate::startup::matches_existing_link(&destination, executable, &expected)?
@@ -401,68 +526,7 @@ fn app_menu_link_at(programs: &Path, data: &Path, executable: &Path) -> Result<P
 }
 
 #[cfg(windows)]
-#[cfg_attr(render_bridge_embedded_app, allow(dead_code))]
-fn install_monitor_from(data: &Path, source: &Path) -> Result<PathBuf, String> {
-    let image =
-        std::fs::read(source).map_err(|_| "Could not install the Render Bridge monitor.")?;
-    install_monitor_image(data, &image)
-}
-
-#[cfg(windows)]
-fn install_monitor_image(data: &Path, image: &[u8]) -> Result<PathBuf, String> {
-    use std::fs;
-
-    const PREPARE: &str = "Could not prepare the Render Bridge monitor folder.";
-    const WRITE: &str = "Could not install the Render Bridge monitor.";
-    if !data.is_absolute() || !data.is_dir() {
-        return Err(PREPARE.into());
-    }
-    let directory = data.join(MONITOR_DIR);
-    match fs::symlink_metadata(&directory) {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let staged = tempfile::tempdir_in(data).map_err(|_| PREPARE)?;
-            fs::write(staged.path().join(MONITOR_OWNER), MONITOR_OWNER_CONTENTS)
-                .map_err(|_| PREPARE)?;
-            if fs::rename(staged.path(), &directory).is_err() && !directory.exists() {
-                return Err(PREPARE.into());
-            }
-        }
-        Err(_) => return Err(PREPARE.into()),
-    }
-    verify_monitor_directory(&directory)?;
-
-    let executable = directory.join(MONITOR_EXECUTABLE);
-    let exists = match fs::symlink_metadata(&executable) {
-        Ok(metadata) if metadata.is_file() && !is_reparse(&metadata) => {
-            if same_contents(image, &executable, metadata.len()).map_err(|_| WRITE)? {
-                return Ok(executable);
-            }
-            true
-        }
-        Ok(_) => return Err(MONITOR_CONFLICT.into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(_) => return Err(WRITE.into()),
-    };
-    let mut staged = NamedTempFile::new_in(directory).map_err(|_| WRITE)?;
-    staged.write_all(image).map_err(|_| WRITE)?;
-    staged.as_file().sync_all().map_err(|_| WRITE)?;
-    if exists {
-        staged.persist(&executable).map_err(|error| {
-            if matches!(error.error.raw_os_error(), Some(5 | 32 | 33)) {
-                "Exit Render Bridge from the notification area, then retry the monitor update."
-            } else {
-                WRITE
-            }
-        })?;
-    } else {
-        staged.persist_noclobber(&executable).map_err(|_| WRITE)?;
-    }
-    Ok(executable)
-}
-
-#[cfg(windows)]
-fn verify_monitor_directory(directory: &Path) -> Result<(), String> {
+pub(crate) fn verify_monitor_directory(directory: &Path) -> Result<(), String> {
     use std::fs;
 
     let metadata = fs::symlink_metadata(directory).map_err(|_| MONITOR_CONFLICT)?;
@@ -482,29 +546,11 @@ fn verify_monitor_directory(directory: &Path) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn is_reparse(entry: &std::fs::Metadata) -> bool {
+pub(crate) fn is_reparse(entry: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
     entry.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0
-}
-
-#[cfg(windows)]
-fn same_contents(image: &[u8], executable: &Path, length: u64) -> io::Result<bool> {
-    use std::io::Read;
-
-    if image.len() as u64 != length {
-        return Ok(false);
-    }
-    let mut current = std::fs::File::open(executable)?;
-    let mut installed = [0; 8192];
-    for expected in image.chunks(installed.len()) {
-        current.read_exact(&mut installed[..expected.len()])?;
-        if installed[..expected.len()] != *expected {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 fn path_text(path: &Path) -> Result<&str, String> {
@@ -624,7 +670,7 @@ fn write_windows_shortcut(
         Path::new(command[0]),
         app_dir,
         &arguments,
-        "Check ComfyUI jobs and control Render Bridge Gaming Mode",
+        crate::APP_DESCRIPTION,
     )
 }
 
@@ -636,14 +682,35 @@ pub(crate) fn write_windows_link(
     arguments: &str,
     description: &str,
 ) -> Result<PathBuf, String> {
+    let directory = destination
+        .parent()
+        .ok_or("Windows could not create the Render Bridge shortcut.")?;
+    let contents = windows_link_bytes(
+        directory,
+        executable,
+        working_directory,
+        arguments,
+        description,
+    )?;
+    save_shortcut(destination, &contents, false)
+}
+
+/// The bytes of a shell link, built in a temporary folder inside `staging`.
+#[cfg(windows)]
+pub(crate) fn windows_link_bytes(
+    staging: &Path,
+    executable: &Path,
+    working_directory: &Path,
+    arguments: &str,
+    description: &str,
+) -> Result<Vec<u8>, String> {
     use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
     use windows::core::{HSTRING, Interface};
 
     let _apartment = ComApartment::initialize()?;
     let save_error = "Windows could not create the Render Bridge shortcut.";
-    let directory = destination.parent().ok_or(save_error)?;
-    let staging = tempfile::tempdir_in(directory).map_err(|_| save_error)?;
+    let staging = tempfile::tempdir_in(staging).map_err(|_| save_error)?;
     let shortcut = staging.path().join("Render Bridge.lnk");
     let native = |error: windows::core::Error| format!("{save_error} ({})", error.code());
     // This thread owns a COM apartment. Each HSTRING is NUL-terminated.
@@ -663,8 +730,7 @@ pub(crate) fn write_windows_link(
             .Save(&HSTRING::from(shortcut.as_os_str()), true)
             .map_err(native)?;
     };
-    let contents = std::fs::read(shortcut).map_err(|_| save_error)?;
-    save_shortcut(destination, &contents, false)
+    std::fs::read(shortcut).map_err(|_| save_error.to_owned())
 }
 
 #[cfg(any(windows, test))]
@@ -842,14 +908,17 @@ mod tests {
         let programs = fixture.path().join("Programs");
         let source = fixture.path().join("setup.exe");
         std::fs::create_dir(&state).unwrap();
+        crate::uninstall::mark_install(&state).unwrap();
         std::fs::create_dir(&programs).unwrap();
         std::fs::write(&source, b"version 1").unwrap();
 
-        let first = install_monitor_from(&state, &source).unwrap();
+        let first = crate::app_image::install(&state, &source).unwrap();
+        assert_eq!(first, state.join("RenderBridge.exe"));
+        assert!(!state.join("monitor").exists());
         let link = app_menu_link_at(&programs, &state, &first).unwrap();
         let original_link = std::fs::read(&link).unwrap();
         std::fs::write(&source, b"version 2").unwrap();
-        assert_eq!(install_monitor_from(&state, &source).unwrap(), first);
+        assert_eq!(crate::app_image::install(&state, &source).unwrap(), first);
         assert_eq!(std::fs::read(&first).unwrap(), b"version 2");
         assert_eq!(app_menu_link_at(&programs, &state, &first).unwrap(), link);
         assert_eq!(std::fs::read(link).unwrap(), original_link);
@@ -865,8 +934,16 @@ mod tests {
         let state = fixture.path().join("state");
         let source = fixture.path().join("setup.exe");
         std::fs::create_dir(&state).unwrap();
+        crate::uninstall::mark_install(&state).unwrap();
+        std::fs::write(state.join("RenderBridge.exe"), b"unrelated").unwrap();
+        assert!(crate::app_image::install(&state, &source).is_err());
+        assert_eq!(
+            std::fs::read(state.join("RenderBridge.exe")).unwrap(),
+            b"unrelated"
+        );
+        std::fs::remove_file(state.join("RenderBridge.exe")).unwrap();
         std::fs::write(&source, b"first version").unwrap();
-        let executable = install_monitor_from(&state, &source).unwrap();
+        let executable = crate::app_image::install(&state, &source).unwrap();
         let unrelated_link = fixture.path().join(MONITOR_LINK_NAME);
         std::fs::write(&unrelated_link, b"personal shortcut").unwrap();
         assert!(app_menu_link_at(fixture.path(), &state, &executable).is_err());
@@ -878,13 +955,13 @@ mod tests {
             .open(&executable)
             .unwrap();
         std::fs::write(&source, b"updated version").unwrap();
-        let error = install_monitor_from(&state, &source).unwrap_err();
+        let error = crate::app_image::install(&state, &source).unwrap_err();
         assert!(error.contains("Exit Render Bridge"), "{error}");
         assert_eq!(std::fs::read(&executable).unwrap(), b"first version");
         drop(locked);
 
-        std::fs::remove_file(state.join(MONITOR_DIR).join(MONITOR_OWNER)).unwrap();
-        assert!(install_monitor_from(&state, &source).is_err());
+        std::fs::remove_file(state.join(crate::app_image::OWNER)).unwrap();
+        assert!(crate::app_image::install(&state, &source).is_err());
         assert_eq!(std::fs::read(executable).unwrap(), b"first version");
     }
 
